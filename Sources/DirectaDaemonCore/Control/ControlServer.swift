@@ -1090,6 +1090,11 @@ public actor Router {
                 ) { $0.phase = .stopped }
                 continue
             }
+            guard FileManager.default.fileExists(atPath: item.project),
+                await registry.isTrusted(project: item.project)
+            else { continue }
+            let id = serverID(project: item.project, name: item.spec.name)
+            let wasResident = supervisors[id] != nil
             let supervisor = await self.supervisor(project: item.project, spec: item.spec)
             let reason = "recover"
             let prepared: PrepareOutcome
@@ -1098,10 +1103,12 @@ public actor Router {
                     target: ServerTargetParams(name: item.spec.name, project: item.project),
                     supervisor: supervisor, trigger: .autonomous(reason: reason))
             } catch let error as WireError {
+                if !wasResident { supervisors.removeValue(forKey: id) }
                 DirectaLog.daemon.error(
                     "\(reason) skip \(item.spec.name)@\(item.project): \(error.message)")
                 continue
             } catch {
+                if !wasResident { supervisors.removeValue(forKey: id) }
                 DirectaLog.daemon.error(
                     "\(reason) skip \(item.spec.name)@\(item.project): \(error.localizedDescription)")
                 continue

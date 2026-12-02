@@ -1926,6 +1926,8 @@ private func makeEnv() throws -> RouterEnv {
 
         let serverScript = """
             import http.server, ssl, sys
+            class S(http.server.HTTPServer):
+                allow_reuse_address = True
             class H(http.server.BaseHTTPRequestHandler):
                 def do_GET(self):
                     self.send_response(200)
@@ -1933,21 +1935,28 @@ private func makeEnv() throws -> RouterEnv {
                     self.wfile.write(b'ok')
                 def log_message(self, *args):
                     pass
-            httpd = http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H)
+            httpd = S(('127.0.0.1', int(sys.argv[1])), H)
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.load_cert_chain(sys.argv[2], sys.argv[3])
             httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
             httpd.serve_forever()
             """
+        let errLog = URL(fileURLWithPath: certPath).deletingLastPathComponent()
+            .appending(path: "https-server.err").path
         let serverPid = try spawnReapedSessionLeader([
-            "/usr/bin/python3", "-c", serverScript, "\(port)", certPath, keyPath,
+            "/bin/sh", "-c",
+            "exec /usr/bin/python3 -c \"$1\" \"$2\" \"$3\" \"$4\" 2>\"$5\"",
+            "_", serverScript, "\(port)", certPath, keyPath, errLog,
         ])
         defer { kill(serverPid, SIGKILL) }
 
-        let listening = try await eventually(within: .seconds(5)) {
+        let listening = try await eventually(within: .seconds(15)) {
             await PortGuard.isListening(port: port)
         }
-        try #require(listening, "self-signed HTTPS test server never opened port \(port)")
+        let serverErr = (try? String(contentsOfFile: errLog, encoding: .utf8)) ?? ""
+        try #require(
+            listening,
+            "self-signed HTTPS test server never opened port \(port) (stderr: \(serverErr))")
 
         let prober = NetworkHealthProber()
         let strictOutcome = await prober.probe(.http(url: url, timeoutMs: 2000, insecure: false))

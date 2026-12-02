@@ -122,6 +122,7 @@ import Testing
         let logFile = env.paths.structuredLogFile(project: canonical, server: "api")
         let store = LogStore(currentURL: logFile)
         await store.append(stream: .out, text: "hello before")
+        try await Task.sleep(for: .milliseconds(5))
         let mark = await store.appendMark(label: "test", text: "checkpoint")
         await store.append(stream: .out, text: "hello after")
 
