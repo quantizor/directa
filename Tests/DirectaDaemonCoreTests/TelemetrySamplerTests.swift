@@ -40,7 +40,7 @@ private let fastPolicy = TelemetryCadence.Policy(
     baselineSeconds: 0.02, burstSeconds: 0.02, burstThreadFraction: 0.5, burstTailSeconds: 60,
     thresholdCooldownSeconds: 60, thresholdThreadFraction: 0.75)
 
-@Suite(.temporaryTree) struct TelemetrySamplerTests {
+@Suite(.serialized, .temporaryTree) struct TelemetrySamplerTests {
     /** Also holds a width-1 lane with one job running and two queued, so the
         snapshot's lane pressure is a known answer. The jobs reach the lane
         from tasks, which a busy cooperative pool can start late, so every
@@ -130,38 +130,45 @@ private let fastPolicy = TelemetryCadence.Policy(
     @Test func keepsSamplingWhileTheCooperativePoolIsBlocked() async throws {
         let directory = try temporaryDirectory()
         let log = TelemetryLog(directory: directory)
+        let starvationPolicy = TelemetryCadence.Policy(
+            baselineSeconds: 0.01, burstSeconds: 0.01, burstThreadFraction: 0.5, burstTailSeconds: 60,
+            thresholdCooldownSeconds: 60, thresholdThreadFraction: 0.75)
         let sampler = TelemetrySampler(
             configuration: .init(
-                activity: DaemonActivity(), exitWatches: { 0 }, lanes: [], log: log, policy: fastPolicy,
+                activity: DaemonActivity(), exitWatches: { 0 }, lanes: [], log: log, policy: starvationPolicy,
                 threadLimit: { nil }))
         let blockers = ProcessInfo.processInfo.activeProcessorCount * 2
         let gate = DispatchSemaphore(value: 0)
         let probeRan = OSAllocatedUnfairLock(initialState: false)
         for _ in 0..<blockers {
-            Task.detached { holdPoolThread(until: gate) }
+            Task.detached(priority: .background) { holdPoolThread(until: gate) }
         }
-        Task.detached { probeRan.withLock { $0 = true } }
+        Task.detached(priority: .background) { probeRan.withLock { $0 = true } }
         let (during, probeRanDuringWindow) = try await offPool {
             defer {
                 for _ in 0..<blockers { gate.signal() }
                 sampler.stop()
             }
             sampler.start()
-            usleep(250_000)
-            return (try snapshots(in: directory), probeRan.withLock { $0 })
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            var collected = try snapshots(in: directory)
+            while collected.count < 3, ContinuousClock.now < deadline {
+                usleep(5_000)
+                collected = try snapshots(in: directory)
+            }
+            return (collected, probeRan.withLock { $0 })
         }
         #expect(probeRanDuringWindow == false)
         #expect(during.count >= 3)
-        let cooperative = during.last?.threads?.byName
-            .filter { $0.key.hasSuffix(".cooperative") }
-            .map(\.value)
-            .reduce(0, +) ?? 0
-        #expect(cooperative >= 1)
+        let threads = try #require(during.last?.threads)
+        #expect(try #require(threads.byName[TelemetrySampler.threadName]) >= 1)
+        #expect(try #require(threads.byName["(unnamed)"]) >= 1)
+        #expect(threads.byName.values.reduce(0, +) == threads.total)
     }
 
     @Test func bootWritesMarksAndAnIncidentFromThePreviousRun() async throws {
         let root = try temporaryDirectory()
-        let paths = DirectaPaths(dataDir: root.appending(path: "data"), logsDir: root.appending(path: "logs"))
+        let paths = DirectaPaths.scratch(in: root)
         let previousLog = TelemetryLog(directory: paths.daemonTelemetryDir)
         let lastAt = JSONCoding.canonicalMs(Date().addingTimeInterval(-30))
         let previousMarks = (0..<5).map { index in
@@ -297,5 +304,83 @@ private let fastPolicy = TelemetryCadence.Policy(
         #expect(DaemonTelemetry.isEnabled(environment: ["DIRECTA_TELEMETRY": "on"]))
         #expect(!DaemonTelemetry.isEnabled(environment: ["DIRECTA_TELEMETRY": "off"]))
         #expect(!DaemonTelemetry.isEnabled(environment: ["DIRECTA_TELEMETRY": "OFF"]))
+    }
+
+    @Test func routineHelperKindsStayOnBaselineWhileStopAndRestartBurst() async throws {
+        let directory = try temporaryDirectory()
+        let log = TelemetryLog(directory: directory)
+        let activity = DaemonActivity()
+        let policy = TelemetryCadence.Policy(
+            baselineSeconds: 60, burstSeconds: 0.02, burstThreadFraction: 0.5, burstTailSeconds: 15,
+            thresholdCooldownSeconds: 60, thresholdThreadFraction: 0.75)
+        let sampler = TelemetrySampler(
+            configuration: .init(
+                activity: activity, exitWatches: { 0 }, lanes: [], log: log, policy: policy,
+                threadLimit: { 10_000 }))
+        activity.setObserver { event in
+            if case .began(let token) = event, token.triggersBurst {
+                sampler.wakeNow()
+            }
+        }
+        sampler.start()
+        do {
+            let sawInitial = try await eventually(within: .seconds(5)) {
+                try !snapshots(in: directory).isEmpty
+            }
+            try #require(sawInitial)
+            for kind in [ActivityKind.git, .lsof, .launchctl, .ps, .subprocess] {
+                activity.measure(kind, label: kind.rawValue) {}
+            }
+            let sawRoutineBurst = try await eventually(within: .milliseconds(200)) {
+                try snapshots(in: directory).contains { $0.reason == .burst }
+            }
+            #expect(sawRoutineBurst == false)
+
+            let stop = activity.begin(.stop, label: "/p::web: stop")
+            let sawStopBurst = try await eventually(within: .seconds(5)) {
+                try snapshots(in: directory).contains { $0.reason == .burst }
+            }
+            activity.end(stop)
+            #expect(sawStopBurst)
+
+            let countBeforeRestart = try snapshots(in: directory).count
+            let restart = activity.begin(.restart, label: "/p::web: restart")
+            let sawRestartBurst = try await eventually(within: .seconds(5)) {
+                let current = try snapshots(in: directory)
+                return current.count > countBeforeRestart
+                    && current.dropFirst(countBeforeRestart).contains { $0.reason == .burst }
+            }
+            activity.end(restart)
+            #expect(sawRestartBurst)
+        } catch {
+            activity.setObserver(nil)
+            await offPool { sampler.stop() }
+            throw error
+        }
+        activity.setObserver(nil)
+        await offPool { sampler.stop() }
+    }
+
+    @Test func processSamplerReadsNamedThreadsWithoutQueueProbing() async throws {
+        let threadName = "dev.quantizor.directa.test.named-\(UUID().uuidString.prefix(8))"
+        let started = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let worker = Thread {
+            started.signal()
+            release.wait()
+        }
+        worker.name = threadName
+        worker.start()
+        let result = await offPool { () -> ProcessSampler.Threads? in
+            defer { release.signal() }
+            guard started.wait(timeout: .now() + 5) == .success else { return nil }
+            let sampler = ProcessSampler()
+            return sampler.threads(limit: 32)
+        }
+        let threads = try #require(result)
+        #expect(threads.sample.byName[threadName] == 1)
+        #expect(threads.detail.contains { $0.name == threadName })
+        #expect(threads.sample.total == threads.detail.count)
+        #expect(threads.sample.byName.values.reduce(0, +) == threads.sample.total)
     }
 }

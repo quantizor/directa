@@ -232,7 +232,7 @@ private func decoded<T: Decodable>(_ lines: [String], as type: T.Type) throws ->
         #expect(ActivityKind.forExecutable("/usr/bin/log") == .logShow)
         #expect(ActivityKind.forExecutable("/bin/zsh") == .subprocess)
         #expect(ActivityKind.allCases.filter(\.triggersBurst).map(\.rawValue).sorted()
-            == ["git", "launchctl", "lsof", "ps", "restart", "spawn-wait", "stop", "stop-wait", "subprocess"])
+            == ["restart", "spawn-wait", "stop", "stop-wait"])
     }
 }
 
@@ -291,33 +291,60 @@ private func decoded<T: Decodable>(_ lines: [String], as type: T.Type) throws ->
         let activity = DaemonActivity()
         #expect(activity.triggerState().inFlight == false)
         #expect(activity.triggerState().lastAt == nil)
-        let request = activity.begin(.request, label: "server.status")
-        #expect(activity.triggerState().inFlight == false)
-        #expect(activity.triggerState().lastAt == nil)
-        let stop = activity.begin(.stop, label: "x")
-        #expect(activity.triggerState().inFlight == true)
-        let began = try #require(activity.triggerState().lastAt)
-        activity.end(stop)
-        activity.end(request)
-        let state = activity.triggerState()
-        #expect(state.inFlight == false)
-        #expect(try #require(state.lastAt) >= began)
+        let nonBurstKinds: [ActivityKind] = [.git, .launchctl, .logShow, .lsof, .ps, .request, .subprocess]
+        for kind in nonBurstKinds {
+            let token = activity.begin(kind, label: kind.rawValue)
+            #expect(token.triggersBurst == false)
+            #expect(activity.triggerState().inFlight == false)
+            #expect(activity.triggerState().lastAt == nil)
+            activity.end(token)
+            #expect(activity.triggerState().lastAt == nil)
+        }
+        let burstKinds: [ActivityKind] = [.restart, .spawnWait, .stop, .stopWait]
+        for kind in burstKinds {
+            let token = activity.begin(kind, label: kind.rawValue)
+            #expect(token.triggersBurst == true)
+            #expect(activity.triggerState().inFlight == true)
+            let began = try #require(activity.triggerState().lastAt)
+            activity.end(token)
+            let state = activity.triggerState()
+            #expect(state.inFlight == false)
+            #expect(try #require(state.lastAt) >= began)
+        }
     }
 
-    /** The boot incident's `launchctl print` is a trigger kind, but it reads
-        the daemon itself, so inside `selfDirected` it neither counts as in
-        flight nor starts the burst tail; the same kind outside still does. */
+    /** Work begun inside `selfDirected` never counts as burst-triggering in
+        flight or starts the burst tail, even for a burst kind or past the slow
+        threshold; the same kind outside still does. */
     @Test func selfDirectedWorkNeverTriggersTheBurst() throws {
         let activity = DaemonActivity()
-        let token = DaemonActivity.selfDirected { activity.begin(.launchctl, label: "launchctl print") }
+        let token = DaemonActivity.selfDirected { activity.begin(.stop, label: "self stop") }
         #expect(token.triggersBurst == false)
         #expect(activity.triggerState().inFlight == false)
+        #expect(activity.triggerState(now: token.startedAt.advanced(by: .seconds(10))).inFlight == false)
         activity.end(token)
         #expect(activity.triggerState().lastAt == nil)
-        let outside = activity.begin(.launchctl, label: "launchctl bootout")
+        let outside = activity.begin(.stop, label: "real stop")
         #expect(outside.triggersBurst == true)
         #expect(activity.triggerState().inFlight == true)
         activity.end(outside)
+        #expect(activity.triggerState().lastAt != nil)
+    }
+
+    @Test func longRunningRoutineOperationAndLaneWaitTriggerBurst() {
+        let activity = DaemonActivity()
+        let git = activity.begin(.git, label: "git fetch")
+        #expect(activity.triggerState(now: git.startedAt.advanced(by: .seconds(2))).inFlight == false)
+        #expect(activity.triggerState(now: git.startedAt.advanced(by: .seconds(2.1))).inFlight == true)
+        activity.end(git)
+        #expect(activity.triggerState().inFlight == false)
+
+        let request = activity.begin(.request, label: "server.awaitChange")
+        #expect(activity.triggerState(now: request.startedAt.advanced(by: .seconds(10))).inFlight == false)
+        activity.end(request)
+
+        #expect(activity.triggerState().lastAt == nil)
+        activity.recordLaneWait(lane: "system", seconds: 2.5)
         #expect(activity.triggerState().lastAt != nil)
     }
 
@@ -414,15 +441,15 @@ private final class LockedArray: Sendable {
     @Test func baselineWhenIdle() {
         #expect(
             TelemetryCadence.decide(input())
-                == .init(aboveThreshold: false, nextSampleSeconds: 10, reason: .interval, threadsTrigger: false))
+                == .init(aboveThreshold: false, nextSampleSeconds: 60, reason: .interval, threadsTrigger: false))
         #expect(TelemetryCadence.decide(input(threads: nil)).reason == .interval)
     }
 
     @Test func burstWhileWorkIsInFlightAndForTheTail() {
         #expect(TelemetryCadence.decide(input(inFlight: true)).nextSampleSeconds == 1)
         #expect(TelemetryCadence.decide(input(inFlight: true)).reason == .burst)
-        #expect(TelemetryCadence.decide(input(sinceTrigger: 59.9)).nextSampleSeconds == 1)
-        #expect(TelemetryCadence.decide(input(sinceTrigger: 60)).nextSampleSeconds == 10)
+        #expect(TelemetryCadence.decide(input(sinceTrigger: 14.9)).nextSampleSeconds == 1)
+        #expect(TelemetryCadence.decide(input(sinceTrigger: 15)).nextSampleSeconds == 60)
         #expect(TelemetryCadence.decide(input(sinceTrigger: 600)).reason == .interval)
     }
 
@@ -432,7 +459,7 @@ private final class LockedArray: Sendable {
         #expect(TelemetryCadence.Policy.standard.burstThreads(limit: 5) == 3)
         #expect(
             TelemetryCadence.decide(input(threads: 15))
-                == .init(aboveThreshold: false, nextSampleSeconds: 10, reason: .interval, threadsTrigger: false))
+                == .init(aboveThreshold: false, nextSampleSeconds: 60, reason: .interval, threadsTrigger: false))
         #expect(
             TelemetryCadence.decide(input(threads: 16))
                 == .init(aboveThreshold: false, nextSampleSeconds: 1, reason: .burst, threadsTrigger: true))
