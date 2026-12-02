@@ -153,12 +153,12 @@ import Testing
         #expect(
             !FileManager.default.fileExists(
                 atPath: env.paths.projectLogDir(project: env.project).path))
-        /** The stop finished, so its own recordOutcome cleared the boot intent
-            and posted the one `stopped` event; unregister adds nothing twice. */
+        /** The stop finished, so its own recordOutcome posted the one `stopped`
+            event and unregister removes the ad-hoc state row rather than
+            leaving an orphan behind. */
         let persisted = await registry.persistedState(
             serverID: serverID(project: env.project, name: "web"))
-        #expect(persisted?.phase == .stopped)
-        #expect(persisted?.resumeOnBoot == nil)
+        #expect(persisted == nil)
         let events = try await router.call(
             .eventsQuery, EventsQueryParams(project: env.project), EventsQueryResult.self)
         #expect(events.events.filter { $0.kind == .stopped }.map(\.detail) == ["unregistered"])
@@ -306,9 +306,7 @@ import Testing
             .serverUnregister, ServerTargetParams(name: "web", project: env.project),
             WireEmpty.self)
 
-        let row = try #require(await registry.persistedState(serverID: id))
-        #expect(row.resumeOnBoot == nil)
-        #expect(row.phase == .crashed)
+        #expect(await registry.persistedState(serverID: id) == nil)
     }
 
     /** Retiring a hung server's row covers only that supervisor: a server of

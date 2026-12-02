@@ -3,6 +3,7 @@ import DirectaKit
 import Foundation
 import IOKit
 import IOKit.pwr_mgt
+import os
 
 /** ddirecta: the daemon. Runs identically under launchd and --foreground; the only
     difference is who started it. Exits nonzero on startup failure so launchd's
@@ -187,6 +188,8 @@ let router = Router(launcher: launcher, paths: paths, registry: registry)
 enum PowerMessage {
     static let canSystemSleep: natural_t = 0xE000_0270
     static let systemHasPoweredOn: natural_t = 0xE000_0300
+    static let systemWillNotSleep: natural_t = 0xE000_0290
+    static let systemWillPowerOn: natural_t = 0xE000_0320
     static let systemWillSleep: natural_t = 0xE000_0280
 }
 final class PowerContext {
@@ -204,12 +207,13 @@ powerContext.rootPort = IORegisterForSystemPower(
         switch messageType {
         case PowerMessage.canSystemSleep, PowerMessage.systemWillSleep:
             if messageType == PowerMessage.systemWillSleep {
-                Task { await PowerState.shared.recordSleep() }
+                PowerState.shared.recordSleep()
             }
             /** Sleep is never vetoed; failing to acknowledge stalls the system. */
             IOAllowPowerChange(context.rootPort, Int(bitPattern: argument))
-        case PowerMessage.systemHasPoweredOn:
-            Task { await PowerState.shared.recordWake() }
+        case PowerMessage.systemHasPoweredOn, PowerMessage.systemWillNotSleep,
+            PowerMessage.systemWillPowerOn:
+            PowerState.shared.recordWake()
         default:
             break
         }
@@ -234,30 +238,43 @@ do {
     teardown path (except after a handoff exit began, which leaves them
     running), unregister power notifications, then exit 0 (a deliberate stop
     must not trigger KeepAlive). */
-let terminationSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-signal(SIGTERM, SIG_IGN)
-terminationSource.setEventHandler {
-    Task { @MainActor in
-        await router.drainOnTermination()
-        if let port = powerPort {
-            IONotificationPortSetDispatchQueue(port, nil)
+let terminationBegun = OSAllocatedUnfairLock(initialState: false)
+let terminationSources: [any DispatchSourceSignal] = [(SIGTERM, "SIGTERM"), (SIGINT, "SIGINT")].map {
+    signalNumber, name in
+    let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: .main)
+    signal(signalNumber, SIG_IGN)
+    source.setEventHandler {
+        let first = terminationBegun.withLock { begun -> Bool in
+            if begun { return false }
+            begun = true
+            return true
         }
-        if powerNotifier != 0 {
-            IODeregisterForSystemPower(&powerNotifier)
-            powerNotifier = 0
+        guard first else { return }
+        Task { @MainActor in
+            await router.drainOnTermination(initiator: name)
+            if let port = powerPort {
+                IONotificationPortSetDispatchQueue(port, nil)
+            }
+            if powerNotifier != 0 {
+                IODeregisterForSystemPower(&powerNotifier)
+                powerNotifier = 0
+            }
+            if powerContext.rootPort != 0 {
+                IOServiceClose(powerContext.rootPort)
+                powerContext.rootPort = 0
+            }
+            if let port = powerPort {
+                IONotificationPortDestroy(port)
+                powerPort = nil
+            }
+            DaemonTelemetry.exit(code: 0, reason: name)
         }
-        if powerContext.rootPort != 0 {
-            IOServiceClose(powerContext.rootPort)
-            powerContext.rootPort = 0
-        }
-        if let port = powerPort {
-            IONotificationPortDestroy(port)
-            powerPort = nil
-        }
-        DaemonTelemetry.exit(code: 0, reason: "SIGTERM")
     }
+    return source
 }
-terminationSource.resume()
+for source in terminationSources {
+    source.resume()
+}
 
 /** Accept before restore, but serve nothing but identity until restore is done.
     Refusing with a reason and finishing restore before any real work are both

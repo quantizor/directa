@@ -27,7 +27,9 @@ enum WhyEngine {
             let finding = describe(
                 status: status, evidenceLines: evidenceLines, lastStopDetail: lastStopDetail)
             findings.append(finding)
-            let broken = status.phase != .running && status.phase != .stopped
+            let broken =
+                (status.phase != .running && status.phase != .stopped)
+                || status.lastHealthCheck?.failureNote != nil
             if broken || status.phase == .stopped {
                 /** A broken or stopped dependency deeper in the chain supersedes
                     the target's own symptom as root cause. */
@@ -89,9 +91,13 @@ enum WhyEngine {
             summary = "shutting down"
         case .running:
             /** `running` holds until enough checks fail to turn the server
-                unhealthy, so only a passing latest check earns "healthy". */
+                unhealthy, so only a passing latest check earns "healthy", and
+                a server with healthcheck `none` has nothing verified to call
+                healthy. */
             if let note = status.lastHealthCheck?.failureNote {
                 summary = "running; \(note)"
+            } else if status.healthcheck == .none {
+                summary = "running (no healthcheck)"
             } else {
                 summary = "running and healthy"
             }

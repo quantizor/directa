@@ -13,10 +13,6 @@ import Testing
     drop trust and delete logs for something still live), and must refuse a
     path directa never registered rather than silently succeeding. */
 @Suite(.temporaryTree) struct ProjectForgetTests {
-    private func makeEnv() throws -> RouterEnv {
-        try makeRouterEnv(named: "project-forget")
-    }
-
     /** Never binds a port and exits only on signal, so starting it proves
         nothing about health or port ownership, only that a supervisor exists. */
     private func sleeperSpec(name: String) -> ServerSpec {
@@ -29,7 +25,7 @@ import Testing
         harm the daemon's automatic sweep avoids by checking `fileExists`
         before ever calling `forgetMissingProject`. */
     @Test func refusesAProjectWhosePathStillExists() async throws {
-        let env = try makeEnv()
+        let env = try makeRouterEnv(named: "project-forget")
         let registry = Registry(paths: env.paths)
         try await registry.register(project: env.project, spec: sleeperSpec(name: "web"))
         try await registry.setTrusted(project: env.project)
@@ -54,7 +50,7 @@ import Testing
         success: `doctor --fix` must learn its `project` string was wrong
         instead of reporting a fix that never happened. */
     @Test func refusesAProjectDirectaNeverRegistered() async throws {
-        let env = try makeEnv()
+        let env = try makeRouterEnv(named: "project-forget")
         let registry = Registry(paths: env.paths)
         let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
 
@@ -75,7 +71,7 @@ import Testing
         and log directory together, not just the ad hoc entries `serverUnregister`
         is limited to. */
     @Test func fullyForgetsAStaleTrustedProjectWithAConfigDeclaredServer() async throws {
-        let env = try makeEnv()
+        let env = try makeRouterEnv(named: "project-forget")
         try Data(
             #"{"servers":{"api":{"command":["/bin/sh","-c","sleep 60"]}},"version":1}"#.utf8
         ).write(to: URL(fileURLWithPath: env.project).appending(path: "devservers.json"))
@@ -108,7 +104,7 @@ import Testing
         and its supervisor, lock, and log directory go with the row, not only
         the registry entries that normalize the path themselves. */
     @Test func forgetsEveryPieceOfAProjectGivenATrailingSlashSpelling() async throws {
-        let env = try makeEnv()
+        let env = try makeRouterEnv(named: "project-forget")
         let registry = Registry(paths: env.paths)
         try await registry.register(project: env.project, spec: sleeperSpec(name: "web"))
         let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
@@ -145,7 +141,7 @@ import Testing
         recorded under `/private/var` while the checkout existed, so its row
         and trust go rather than the request being refused as unknown. */
     @Test func forgetsAVanishedProjectGivenItsVarSpelling() async throws {
-        let env = try makeEnv()
+        let env = try makeRouterEnv(named: "project-forget")
         let registry = Registry(paths: env.paths)
         try await registry.register(project: env.project, spec: sleeperSpec(name: "web"))
         try await registry.setTrusted(project: env.project)
@@ -166,7 +162,7 @@ import Testing
         recorded key, so the one key every status read caches and looks up by
         stays the canonical one. */
     @Test func aVarSpellingOfARecordedProjectResolvesToTheCanonicalKey() async throws {
-        let env = try makeEnv()
+        let env = try makeRouterEnv(named: "project-forget")
         let registry = Registry(paths: env.paths)
         try await registry.register(project: env.project, spec: sleeperSpec(name: "web"))
         let recorded = canonicalProjectPath(env.project)
@@ -181,7 +177,7 @@ import Testing
         second teardown: the project's servers are stopped and unregistered
         once, and the late request reports nothing it did. */
     @Test func aForgetLandingDuringTheSweepsForgetTearsDownOnce() async throws {
-        let env = try makeEnv()
+        let env = try makeRouterEnv(named: "project-forget")
         let registry = Registry(paths: env.paths)
         try await registry.register(project: env.project, spec: sleeperSpec(name: "web"))
         let gate = AdoptGate()
@@ -224,7 +220,7 @@ import Testing
         forgotten the same way: trust is not a precondition for the teardown,
         only a thing it also drops when present. */
     @Test func fullyForgetsAnAdHocOnlyStaleProject() async throws {
-        let env = try makeEnv()
+        let env = try makeRouterEnv(named: "project-forget")
         let registry = Registry(paths: env.paths)
         try await registry.register(project: env.project, spec: sleeperSpec(name: "web"))
         let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
@@ -239,5 +235,49 @@ import Testing
 
         #expect(await registry.project(canonicalProject) == nil)
         #expect(await registry.isTrusted(project: canonicalProject) == false)
+    }
+
+    @Test func projectForgetAcceptsOrphanedStateOnlyProject() async throws {
+        let env = try makeRouterEnv(named: "project-forget")
+        let registry = Registry(paths: env.paths)
+        let canonicalProject = canonicalProjectPath(env.project)
+        let id = serverID(project: canonicalProject, name: "orphan")
+        try await registry.updateState(serverID: id, writer: .router) { entry in
+            entry.phase = .crashed
+            entry.resumeOnBoot = true
+        }
+        #expect(await registry.project(canonicalProject) == nil)
+        let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
+
+        try FileManager.default.removeItem(atPath: env.project)
+        let result = try await router.call(
+            .projectForget, ProjectOnlyParams(project: canonicalProject),
+            ProjectForgetResult.self)
+        #expect(result.servers == ["orphan"])
+        #expect(await registry.persistedState(serverID: id) == nil)
+    }
+
+    @Test func serverUnregisterRemovesStateRowWhenNotDeclaredInConfig() async throws {
+        let env = try makeRouterEnv(named: "project-forget")
+        let registry = Registry(paths: env.paths)
+        let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
+        let canonicalProject = canonicalProjectPath(env.project)
+        let id = serverID(project: canonicalProject, name: "adhoc")
+
+        _ = try await router.call(
+            .serverRegister, RegisterParams(project: env.project, spec: sleeperSpec(name: "adhoc")),
+            ServerResult.self)
+        _ = try await router.call(
+            .serverStart, ServerTargetParams(name: "adhoc", project: env.project),
+            ServerResult.self)
+        _ = try await router.call(
+            .serverStop, ServerTargetParams(name: "adhoc", project: env.project),
+            ServerResult.self)
+        #expect(await registry.persistedState(serverID: id) != nil)
+
+        _ = try await router.call(
+            .serverUnregister, ServerTargetParams(name: "adhoc", project: env.project),
+            WireEmpty.self)
+        #expect(await registry.persistedState(serverID: id) == nil)
     }
 }

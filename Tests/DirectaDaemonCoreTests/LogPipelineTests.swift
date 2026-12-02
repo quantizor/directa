@@ -632,10 +632,14 @@ private func floodWriter(
     }
 
     /** The identity a handoff records for `url`, with `bytesRead` as its offset. */
-    private func position(of url: URL, bytesRead: UInt64, inodeShift: UInt64 = 0) throws -> SpoolPosition {
+    private func position(
+        of url: URL, bytesRead: UInt64, discarding: Bool? = false, inodeShift: UInt64 = 0
+    ) throws -> SpoolPosition {
         var info = stat()
         try #require(stat(url.path, &info) == 0)
-        return SpoolPosition(bytesRead: bytesRead, device: Int(info.st_dev), inode: UInt64(info.st_ino) + inodeShift)
+        return SpoolPosition(
+            bytesRead: bytesRead, device: Int(info.st_dev), discarding: discarding,
+            inode: UInt64(info.st_ino) + inodeShift)
     }
 
     private func ingested(_ store: LogStore) async -> [String] {
@@ -657,6 +661,147 @@ private func floodWriter(
 
         #expect(paused == (try position(of: spool, bytesRead: 8)))
         #expect(await ingested(store) == ["one", "two"])
+    }
+
+    /** When a catch-up skip lands in the middle of a line and `pause()` runs
+        before that line's newline arrives, resuming from the recorded position
+        must drop the remainder of that cut line instead of logging a fragment
+        as a whole line, while still ingesting complete lines written after it. */
+    @Test func pauseDuringAMidLineCatchUpSkipDoesNotLogTheDroppedFragmentOnResume() async throws {
+        let dir = try tempDir()
+        let spool = dir.appending(path: "out.spool")
+        let skippedLineStart = "old\n" + String(repeating: "x", count: 200)
+        try Data(skippedLineStart.utf8).write(to: spool)
+        let store = LogStore(currentURL: dir.appending(path: "current.log"))
+        let first = SpoolTailer(maxCatchUpBytes: 50, store: store, stream: .out, url: spool)
+        await first.start()
+        let paused = try #require(await first.pause())
+        #expect(paused.bytesRead == UInt64(skippedLineStart.utf8.count))
+        #expect(await ingested(store).isEmpty)
+
+        /** Child finishes the skipped line during the bounce and writes a fresh
+            complete line after it. */
+        let handle = try FileHandle(forWritingTo: spool)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("tail-of-skipped-line\ncomplete-after-skip\n".utf8))
+        try handle.close()
+
+        let resumed = SpoolTailer(
+            resumeFrom: paused, startAtEnd: true, store: store, stream: .out, url: spool)
+        await resumed.start()
+        await resumed.stop()
+        #expect(await ingested(store) == ["complete-after-skip"])
+    }
+
+    /** When the dropped line's newline is already on disk after a catch-up
+        skip (past a chunk/limit boundary), `pause()` advances its recorded
+        resume offset past that newline so the adopting daemon starts cleanly
+        on the next line. */
+    @Test func pauseAdvancesOffsetPastADiscardedLineWhoseNewlineHasArrived() async throws {
+        let dir = try tempDir()
+        let spool = dir.appending(path: "out.spool")
+        let prefix = "old\n" + String(repeating: "a", count: 200)
+        try Data(prefix.utf8).write(to: spool)
+        let store = LogStore(currentURL: dir.appending(path: "current.log"))
+        let first = SpoolTailer(maxCatchUpBytes: 50, store: store, stream: .out, url: spool)
+        await first.start()
+        await first.catchUp()
+
+        /** Append the rest of the skipped line plus a new line before pause. */
+        let tailOfCut = "rest-of-cut\n"
+        let handle = try FileHandle(forWritingTo: spool)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data((tailOfCut + "fresh-line\n").utf8))
+        try handle.close()
+
+        let paused = try #require(await first.pause())
+        #expect(paused.bytesRead == UInt64(prefix.utf8.count + tailOfCut.utf8.count + "fresh-line\n".utf8.count))
+        #expect(await ingested(store) == ["fresh-line"])
+    }
+
+    /** Pausing after a line longer than 16 KiB already flushed its first
+        segment leaves `bytesRead` mid-line (not preceded by `0x0A`) while
+        `discarding` is false. Resuming must keep ingesting the rest of that
+        line instead of discarding it. */
+    @Test func pauseAfterA16KiBSegmentKeepsTheRemainderOnResume() async throws {
+        let dir = try tempDir()
+        let spool = dir.appending(path: "out.spool")
+        let firstSegment = String(repeating: "a", count: 16 * 1024)
+        let partialTail = "continued-after-16k"
+        try Data((firstSegment + partialTail).utf8).write(to: spool)
+        let store = LogStore(currentURL: dir.appending(path: "current.log"))
+        let first = SpoolTailer(maxCatchUpBytes: 0, store: store, stream: .out, url: spool)
+        await first.start()
+        let paused = try #require(await first.pause())
+        #expect(paused.bytesRead == UInt64(16 * 1024))
+        #expect(await ingested(store) == [firstSegment])
+
+        let handle = try FileHandle(forWritingTo: spool)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("-finished\nnext-line\n".utf8))
+        try handle.close()
+
+        let resumed = SpoolTailer(
+            resumeFrom: paused, startAtEnd: true, store: store, stream: .out, url: spool)
+        await resumed.start()
+        await resumed.stop()
+        #expect(await ingested(store) == [firstSegment, "continued-after-16k-finished", "next-line"])
+    }
+
+    /** A mid-line catch-up skip whose last byte before `pause()` is a literal
+        `0x00` must still discard the remainder of that cut line on resume, not
+        mistake the NUL byte for a hole-punched line boundary. */
+    @Test func pauseDuringMidLineCatchUpSkipEndingWithNULStillDiscardsOnResume() async throws {
+        let dir = try tempDir()
+        let spool = dir.appending(path: "out.spool")
+        var payload = Data("old\n".utf8)
+        payload.append(Data(repeating: 0x78, count: 199))
+        payload.append(0x00)
+        try payload.write(to: spool)
+        let store = LogStore(currentURL: dir.appending(path: "current.log"))
+        let first = SpoolTailer(maxCatchUpBytes: 50, store: store, stream: .out, url: spool)
+        await first.start()
+        let paused = try #require(await first.pause())
+        #expect(paused.bytesRead == UInt64(payload.count))
+
+        let handle = try FileHandle(forWritingTo: spool)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("dropped-after-nul\nkept-line\n".utf8))
+        try handle.close()
+
+        let resumed = SpoolTailer(
+            resumeFrom: paused, startAtEnd: true, store: store, stream: .out, url: spool)
+        await resumed.start()
+        await resumed.stop()
+        #expect(await ingested(store) == ["kept-line"])
+    }
+
+    /** A legacy `state.json` entry without `discarding` decodes with
+        `discarding == nil` and falls back to the byte-before check (`0x0A`),
+        discarding mid-line even when preceded by `0x00`. */
+    @Test func legacySpoolPositionWithoutDiscardingFallsBackToByteBeforeCheck() async throws {
+        let dir = try tempDir()
+        let spool = dir.appending(path: "out.spool")
+        var payload = Data("old\n".utf8)
+        payload.append(0x00)
+        try payload.write(to: spool)
+        var info = stat()
+        try #require(stat(spool.path, &info) == 0)
+        let legacyJSON = #"{"bytesRead":\#(payload.count),"device":\#(info.st_dev),"inode":\#(info.st_ino)}"#
+        let decoded = try JSONCoding.decoder().decode(SpoolPosition.self, from: Data(legacyJSON.utf8))
+        #expect(decoded.discarding == nil)
+
+        let handle = try FileHandle(forWritingTo: spool)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("fragment-after-nul\nnext-clean\n".utf8))
+        try handle.close()
+
+        let store = LogStore(currentURL: dir.appending(path: "current.log"))
+        let resumed = SpoolTailer(
+            resumeFrom: decoded, startAtEnd: true, store: store, stream: .out, url: spool)
+        await resumed.start()
+        await resumed.stop()
+        #expect(await ingested(store) == ["next-clean"])
     }
 
     @Test func pauseOfAMissingSpoolAnswersNothing() async throws {
@@ -1388,13 +1533,23 @@ private func floodWriter(
     }
 
     @Test func healthyTargetHasNoRootCause() {
-        let result = WhyEngine.diagnose(
+        let noCheck = WhyEngine.diagnose(
             target: "web",
             statuses: ["web": status("web", .running)],
             specs: ["web": ServerSpec(command: ["w"], name: "web")],
             evidenceLines: { _ in [] })
-        #expect(result.rootCause == nil)
-        #expect(result.findings.first?.summary == "running and healthy")
+        #expect(noCheck.rootCause == nil)
+        #expect(noCheck.findings.first?.summary == "running (no healthcheck)")
+
+        var checked = status("web", .running)
+        checked.healthcheck = .http
+        let healthy = WhyEngine.diagnose(
+            target: "web",
+            statuses: ["web": checked],
+            specs: ["web": ServerSpec(command: ["w"], name: "web")],
+            evidenceLines: { _ in [] })
+        #expect(healthy.rootCause == nil)
+        #expect(healthy.findings.first?.summary == "running and healthy")
     }
 
     /** `running` holds until enough checks fail to turn the server unhealthy.
@@ -1402,6 +1557,7 @@ private func floodWriter(
     @Test func aRunningServerIsHealthyOnlyWhileItsLatestCheckPasses() {
         func summary(_ check: HealthCheckResult?) -> String? {
             var running = status("web", .running)
+            running.healthcheck = .http
             running.lastHealthCheck = check
             return WhyEngine.diagnose(
                 target: "web",
@@ -1421,6 +1577,37 @@ private func floodWriter(
         #expect(
             summary(HealthCheckResult(at: at, failures: 2, passed: false))
                 == "running; 2 health checks failed in a row")
+    }
+
+    /** A running server whose latest check failed counts as broken in the
+        dependency root-cause walk, both as the target itself and as a
+        dependency deeper in the chain. */
+    @Test func aRunningServerWithAFailingLatestCheckIsNamedAsRootCause() {
+        let at = Date(timeIntervalSince1970: 1_700_000_000)
+        var failingApi = status("api", .running)
+        failingApi.healthcheck = .http
+        failingApi.lastHealthCheck = HealthCheckResult(
+            at: at, detail: "HTTP 500", failures: 2, passed: false)
+
+        let direct = WhyEngine.diagnose(
+            target: "api",
+            statuses: ["api": failingApi],
+            specs: ["api": ServerSpec(command: ["a"], name: "api")],
+            evidenceLines: { _ in [] })
+        #expect(direct.rootCause == "api: running; 2 health checks failed in a row (HTTP 500)")
+
+        let downstream = WhyEngine.diagnose(
+            target: "web",
+            statuses: [
+                "web": status("web", .unhealthy),
+                "api": failingApi,
+            ],
+            specs: [
+                "web": ServerSpec(command: ["w"], dependsOn: ["api"], name: "web"),
+                "api": ServerSpec(command: ["a"], name: "api"),
+            ],
+            evidenceLines: { _ in [] })
+        #expect(downstream.rootCause == "api: running; 2 health checks failed in a row (HTTP 500)")
     }
 
     @Test func anUnhealthyServerNamesItsLatestFailure() {

@@ -5,13 +5,16 @@ import Testing
 
 @testable import DirectaDaemonCore
 
-private func writeLockDevservers(project: String) throws {
+private func writeLockDevservers(project: String, port: Int) throws {
+    let fixture = try #require(fixtureServerExecutable())
     let body = """
     {
       "servers": {
         "db": {
-          "command": ["/bin/sh", "-c", "sleep 60"],
-          "locks": ["data"]
+          "command": ["\(fixture)", "--listen-tcp", "\(port)"],
+          "healthcheck": { "intervalMs": 50, "port": \(port), "type": "tcp" },
+          "locks": ["data"],
+          "port": \(port)
         }
       },
       "version": 1
@@ -37,12 +40,12 @@ private func phaseOf(router: Router, project: String, name: String) async throws
     return server.phase
 }
 
-@Suite(.serialized, .temporaryTree) struct ResourceLockTests {
+@Suite(.temporaryTree) struct ResourceLockTests {
     /** Acquire pauses the declaring server, refuses ensure, release brings it
         back. Pause is non-retiring so boot intent survives the hold. */
     @Test func acquirePausesReleaseResumesAndPreservesBootIntent() async throws {
         let env = try makeRouterEnv(named: "lock")
-        try writeLockDevservers(project: env.project)
+        try writeLockDevservers(project: env.project, port: TestPorts.port(801))
         let registry = Registry(paths: env.paths)
         try await registry.setTrusted(project: env.project)
         let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
@@ -85,7 +88,7 @@ private func phaseOf(router: Router, project: String, name: String) async throws
         exit code the pause itself caused. */
     @Test func acquirePauseLogsAndEventsTheResourceAsTheReason() async throws {
         let env = try makeRouterEnv(named: "lock")
-        try writeLockDevservers(project: env.project)
+        try writeLockDevservers(project: env.project, port: TestPorts.port(802))
         let registry = Registry(paths: env.paths)
         try await registry.setTrusted(project: env.project)
         let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
@@ -121,7 +124,7 @@ private func phaseOf(router: Router, project: String, name: String) async throws
         someone kills the run that is making progress. */
     @Test func lockStatusNamesTheLiveHolderAndForgetsADeadOne() async throws {
         let env = try makeRouterEnv(named: "lock")
-        try writeLockDevservers(project: env.project)
+        try writeLockDevservers(project: env.project, port: TestPorts.port(803))
         let registry = Registry(paths: env.paths)
         try await registry.setTrusted(project: env.project)
         let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
@@ -162,7 +165,7 @@ private func phaseOf(router: Router, project: String, name: String) async throws
         daemon default: an absent flag must not stop a declarer. */
     @Test func defaultAcquireRecordsTheServersItLeftRunning() async throws {
         let env = try makeRouterEnv(named: "lock")
-        try writeLockDevservers(project: env.project)
+        try writeLockDevservers(project: env.project, port: TestPorts.port(804))
         let registry = Registry(paths: env.paths)
         try await registry.setTrusted(project: env.project)
         let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
@@ -198,7 +201,7 @@ private func phaseOf(router: Router, project: String, name: String) async throws
         resume the paused set from locks.json. */
     @Test func recoverResumesWhenHolderIsDead() async throws {
         let env = try makeRouterEnv(named: "lock")
-        try writeLockDevservers(project: env.project)
+        try writeLockDevservers(project: env.project, port: TestPorts.port(805))
         let registry = Registry(paths: env.paths)
         try await registry.setTrusted(project: env.project)
         let id = serverID(project: env.project, name: "db")
@@ -288,7 +291,7 @@ private func phaseOf(router: Router, project: String, name: String) async throws
         paused server down and keep the lock so ensure stays refused. */
     @Test func recoverLeavesPausedWhenHolderStillAlive() async throws {
         let env = try makeRouterEnv(named: "lock")
-        try writeLockDevservers(project: env.project)
+        try writeLockDevservers(project: env.project, port: TestPorts.port(806))
         let registry = Registry(paths: env.paths)
         try await registry.setTrusted(project: env.project)
         let id = serverID(project: env.project, name: "db")
@@ -330,7 +333,7 @@ private func phaseOf(router: Router, project: String, name: String) async throws
 
     @Test func defaultLeavesDeclarerRunning() async throws {
         let env = try makeRouterEnv(named: "lock")
-        try writeLockDevservers(project: env.project)
+        try writeLockDevservers(project: env.project, port: TestPorts.port(807))
         let registry = Registry(paths: env.paths)
         try await registry.setTrusted(project: env.project)
         let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
@@ -366,13 +369,13 @@ private func phaseOf(router: Router, project: String, name: String) async throws
         /** Inside the block TestPorts leases, so a failure here leaves a
             fixture the next run's reaper finds, and clear of scripts/smoke.sh,
             which draws its project-phase ports from elsewhere. */
-        let port = TestPorts.port(500 + Int.random(in: 0..<250))
+        let port = TestPorts.port(810)
         let body = """
         {
           "servers": {
             "db": {
               "command": ["\(fixture)", "--listen-tcp", "\(port)"],
-              "healthcheck": { "type": "tcp", "port": \(port) },
+              "healthcheck": { "intervalMs": 50, "port": \(port), "type": "tcp" },
               "locks": ["data"],
               "port": \(port)
             }
@@ -427,13 +430,13 @@ private func phaseOf(router: Router, project: String, name: String) async throws
     @Test func rapidAcquireReleaseWithGrandchildNeverLeavesCrashed() async throws {
         let fixture = try #require(fixtureServerPath())
         let env = try makeRouterEnv(named: "lock")
-        let port = TestPorts.port(750 + Int.random(in: 0..<250))
+        let port = TestPorts.port(811)
         let body = """
         {
           "servers": {
             "db": {
               "command": ["\(fixture)", "--listen-tcp", "\(port)", "--spawn-grandchild"],
-              "healthcheck": { "type": "tcp", "port": \(port) },
+              "healthcheck": { "intervalMs": 50, "port": \(port), "type": "tcp" },
               "locks": ["data"],
               "port": \(port)
             }
@@ -754,11 +757,18 @@ private struct StuckOrRealLauncher: NeverAdopts {
         refused with `resource-locked` naming the second, the first is back up,
         and no hold is left recorded. */
     @Test func aDeclarerWhoseStopGivesUpRefusesTheLockAndResumesTheOthers() async throws {
+        let fixture = try #require(fixtureServerExecutable())
+        let port = TestPorts.port(812)
         let env = try makeRouterEnv(named: "lock-stuck")
         try writeDevservers(
             project: env.project,
             servers: """
-                "a-cache": { "command": ["/bin/sh", "-c", "sleep 60"], "locks": ["data"] },
+                "a-cache": {
+                  "command": ["\(fixture)", "--listen-tcp", "\(port)"],
+                  "healthcheck": { "intervalMs": 50, "port": \(port), "type": "tcp" },
+                  "locks": ["data"],
+                  "port": \(port)
+                },
                 "db": { "command": ["/bin/sh", "-c", "sleep 60", "stuck"], "locks": ["data"] }
                 """)
         let registry = Registry(paths: env.paths)
@@ -804,6 +814,35 @@ private struct StuckOrRealLauncher: NeverAdopts {
             try await phaseOf(router: router, project: env.project, name: "db") == .stopped
         }
         #expect(settled, "the stuck declarer never settled after its run was released")
+    }
+
+    @Test func lockKeyContainingDoubleColonInProjectPathRehydratesAndReleasesOrphanedLock() async throws {
+        let env = try makeRouterEnv(named: "lock-colon", project: "repo::v2")
+        try writeLockDevservers(project: env.project, port: TestPorts.port(813))
+        let registry = Registry(paths: env.paths)
+        try await registry.setTrusted(project: env.project)
+        let canonical = canonicalProjectPath(env.project)
+        let deadPid = Int(Int32.max - 1)
+        let persisted = LocksFile(locks: [
+            "\(canonical)::data": LockHolder(
+                live: nil, pause: true, paused: ["db"], pid: deadPid, resumeTimeoutSeconds: 10,
+                since: Date())
+        ])
+        try AtomicFile.write(JSONCoding.encoder().encode(persisted), to: env.paths.locksFile)
+
+        let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
+        let status = try await router.call(
+            .lockStatus, LockStatusParams(project: env.project, resource: "data"),
+            LockStatusResult.self)
+        #expect(status.holder == nil)
+
+        let resumed = try await eventually(within: .seconds(5), every: .milliseconds(50)) {
+            [.starting, .running].contains(
+                try await phaseOf(router: router, project: env.project, name: "db"))
+        }
+        #expect(resumed, "paused server under a project path containing :: was not resumed")
+        _ = try await router.call(
+            .serverStop, ServerTargetParams(name: "db", project: env.project), ServerResult.self)
     }
 }
 

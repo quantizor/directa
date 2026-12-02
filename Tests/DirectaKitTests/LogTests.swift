@@ -103,18 +103,24 @@ private func parsedRecord(_ line: some StringProtocol) -> LogRecord? {
         dropped however many feeds it spans, and nothing after it is. */
     @Test func discardDropsThroughTheNextNewlineAcrossFeeds() {
         var framer = LineFramer(maxPartialBytes: 4)
+        #expect(!framer.isDiscarding)
         #expect(framer.feed(Data("held".utf8)).isEmpty)
         framer.discardThroughNextNewline()
+        #expect(framer.isDiscarding)
         #expect(framer.pendingByteCount == 0)
         #expect(framer.feed(Data("rest of a long cut line".utf8)).isEmpty)
+        #expect(framer.isDiscarding)
         #expect(texts(framer.feed(Data(" still\nkept\nnext".utf8))) == ["kept"])
+        #expect(!framer.isDiscarding)
         #expect(framer.flush() == Data("next".utf8))
     }
 
     @Test func resetDropsTheHeldLineAndEndsADiscard() {
         var framer = LineFramer()
         framer.discardThroughNextNewline()
+        #expect(framer.isDiscarding)
         framer.reset()
+        #expect(!framer.isDiscarding)
         #expect(texts(framer.feed(Data("whole\n".utf8))) == ["whole"])
         #expect(framer.feed(Data("held".utf8)).isEmpty)
         framer.reset()

@@ -59,13 +59,16 @@ public enum PortMaterializer {
         } else if let effectivePort, let host {
             next.url = "http://\(host):\(effectivePort)/"
         }
+        /** Ad-hoc specs with a port but no host or explicit url still resolve
+            root-relative heads and healthcheck paths against loopback. */
+        let relativeBase = next.url ?? effectivePort.map { "http://127.0.0.1:\($0)/" }
         if let heads = next.heads {
             var rewritten: [String: String] = [:]
             for (name, url) in heads {
                 rewritten[name] =
                     rewriteURL(url, port: effectivePort, host: host, matchHost: previousHost)
                     ?? resolveRelative(
-                        substitute(url, port: portText, host: hostText), base: next.url)
+                        substitute(url, port: portText, host: hostText), base: relativeBase)
                     ?? substitute(url, port: portText, host: hostText)
             }
             next.heads = rewritten
@@ -75,7 +78,7 @@ public enum PortMaterializer {
                 health.url =
                     rewriteURL(healthURL, port: effectivePort, host: host, matchHost: previousHost)
                     ?? resolveRelative(
-                        substitute(healthURL, port: portText, host: hostText), base: next.url)
+                        substitute(healthURL, port: portText, host: hostText), base: relativeBase)
                     ?? substitute(healthURL, port: portText, host: hostText)
             }
             if let effectivePort, health.port != nil {

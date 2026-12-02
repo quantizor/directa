@@ -85,7 +85,7 @@ private func makeSupervisor(
     let base = try TemporaryTree.directory(named: "health")
     let project = base.appending(path: "proj")
     try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
-    let paths = DirectaPaths(dataDir: base.appending(path: "data"), logsDir: base.appending(path: "logs"))
+    let paths = DirectaPaths.scratch(in: base)
     let spec = ServerSpec(command: command, healthcheck: healthcheck, name: "web", port: port)
     let supervisor = ServerSupervisor(
         events: events, launcher: SubprocessLauncher(), paths: paths, prober: prober, projectPath: project.path,
@@ -819,5 +819,84 @@ final class TestHTTPResponder: @unchecked Sendable {
             try await router.call(.serverWhy, target, WhyResult.self).findings.first?.summary
                 == "running and healthy")
         _ = try await router.call(.serverStop, target, ServerResult.self)
+    }
+}
+
+@Suite(.temporaryTree) struct PowerStateTests {
+    @Test func powerStateTransitionsBetweenSleepWakeGraceAndNormal() {
+        let power = PowerState()
+        #expect(!power.isAsleep)
+        #expect(power.probePolicy() == .normal)
+
+        power.recordSleep()
+        #expect(power.isAsleep)
+        #expect(power.probePolicy() == .skip)
+
+        power.recordWake(graceSeconds: 5)
+        #expect(!power.isAsleep)
+        #expect(power.probePolicy() == .ignoreFailures)
+
+        power.recordWake(graceSeconds: 0)
+        #expect(!power.isAsleep)
+        #expect(power.probePolicy() == .normal)
+    }
+
+    @Test func wireTrafficWakesAsleepPowerState() async throws {
+        let env = try makeRouterEnv(named: "power-wire-wake")
+        let power = PowerState()
+        let router = Router(
+            launcher: SubprocessLauncher(), paths: env.paths, powerState: power,
+            registry: Registry(paths: env.paths))
+
+        power.recordSleep()
+        #expect(power.isAsleep)
+
+        _ = try await router.call(.daemonInfo, WireEmpty(), DaemonInfo.self)
+        #expect(!power.isAsleep)
+        #expect(power.probePolicy() == .ignoreFailures)
+    }
+
+    @Test func waitSettlesOnTransitionAndCancellationWithoutBusyPolling() async throws {
+        let gate = ProbeGate()
+        let (supervisor, _, _) = try makeSupervisor(
+            command: ["/bin/sh", "-c", "sleep 30"],
+            healthcheck: HealthCheckSpec(
+                healthyAfter: 1, intervalMs: 30, port: 1, timeoutMs: 100, type: .tcp,
+                unhealthyAfter: 3),
+            prober: GateProber(gate: gate))
+        do {
+            _ = await supervisor.start()
+            try await waitForProbe(after: 0, gate: gate)
+
+            /** Zero timeout returns immediately without parking. */
+            #expect(await supervisor.wait(for: .healthy, timeoutSeconds: 0) == .timeout)
+
+            /** Cancelling a parked wait exits promptly. */
+            let cancelledWait = Task {
+                await supervisor.wait(for: .healthy, timeoutSeconds: 30)
+            }
+            try await Task.sleep(for: .milliseconds(20))
+            cancelledWait.cancel()
+            #expect(await cancelledWait.value == .timeout)
+
+            /** A passing probe settles a parked wait without waiting for a 100ms poll tick. */
+            let waitTask = Task {
+                await supervisor.wait(for: .healthy, timeoutSeconds: 10)
+            }
+            try await Task.sleep(for: .milliseconds(20))
+            let releaseTime = ContinuousClock.now
+            await gate.releaseOldest(true)
+            let reason = await waitTask.value
+            let elapsed = releaseTime.duration(to: ContinuousClock.now)
+            #expect(reason == nil)
+            #expect(elapsed < .milliseconds(500))
+
+            await gate.releaseAll(false)
+            _ = await supervisor.stop(graceSeconds: 1, reason: "test cleanup")
+        } catch {
+            await gate.releaseAll(false)
+            _ = await supervisor.stop(graceSeconds: 1, reason: "test cleanup")
+            throw error
+        }
     }
 }

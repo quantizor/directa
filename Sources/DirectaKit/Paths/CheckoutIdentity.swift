@@ -127,8 +127,8 @@ public enum CheckoutIdentity {
 
     /** Display identity of a linked worktree: its sanitized checkout-directory
         label and the main checkout's slug, shown together ("myproj · review")
-        so a worktree server reads as part of the project family in status,
-        Spotlight, and the app. The label never touches the host: every
+        so a worktree server reads as part of the project family in status and
+        the app. The label never touches the host: every
         `*.localhost` name resolves to loopback, so the host disambiguated
         nothing, and a third-level subdomain breaks apps whose auth config
         (callback allow lists, cookie domains, trusted origins) pins one

@@ -344,7 +344,11 @@ import os
         #expect(try await exits.firstReason() == "daemon.shutdown request")
         #expect(try await awaitExit(pid, within: .seconds(10)))
         let stopped = try await eventKinds(router, env.project).filter { $0.kind == .stopped }
-        #expect(stopped.map(\.detail) == ["daemon shutting down"])
+        let expectedDetail =
+            handoff == true
+            ? "daemon shutting down: daemon.shutdown (handoff)"
+            : "daemon shutting down: daemon.shutdown"
+        #expect(stopped.map(\.detail) == [expectedDetail])
         #expect(stoppedIntentExists(env))
         let row = try #require(
             await registry.persistedState(serverID: serverID(project: env.project, name: "web")))
@@ -398,6 +402,8 @@ import os
         await router.drainOnTermination()
 
         #expect(try await awaitExit(pid, within: .seconds(10)))
+        let stopped = try await eventKinds(router, env.project).filter { $0.kind == .stopped }
+        #expect(stopped.map(\.detail) == ["daemon shutting down: SIGTERM"])
     }
 
     /** The order of a restart against a real socket: the old daemon is asked to

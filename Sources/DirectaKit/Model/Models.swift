@@ -60,6 +60,9 @@ public struct HealthCheckSpec: Codable, Equatable, Sendable {
     public static let durationRange = 1...600_000
 
     public var healthyAfter: Int?
+    /** When true on an `http` healthcheck, skips TLS certificate verification
+        so local HTTPS dev servers with untrusted CAs can pass. */
+    public var insecure: Bool?
     public var intervalMs: Int?
     public var port: Int?
     public var timeoutMs: Int?
@@ -95,6 +98,7 @@ public struct HealthCheckSpec: Codable, Equatable, Sendable {
 
     public init(
         healthyAfter: Int? = nil,
+        insecure: Bool? = nil,
         intervalMs: Int? = nil,
         port: Int? = nil,
         timeoutMs: Int? = nil,
@@ -103,6 +107,7 @@ public struct HealthCheckSpec: Codable, Equatable, Sendable {
         url: String? = nil
     ) {
         self.healthyAfter = healthyAfter
+        self.insecure = insecure
         self.intervalMs = intervalMs
         self.port = port
         self.timeoutMs = timeoutMs
@@ -214,7 +219,7 @@ public struct ServerSpec: Codable, Equatable, Sendable {
         the project file. Optional so older ad-hoc registry entries keep parsing. */
     public var host: String?
     /** Absolute path to an icon image (resolved from the config's
-        project-relative path); used for Spotlight thumbnails. */
+        project-relative path). */
     public var icon: String?
     /** Named mutable resources this server holds while running (a local
         database, a fixture directory). `directa lock <resource> -- cmd` takes
@@ -308,6 +313,12 @@ public struct ServerSpec: Codable, Equatable, Sendable {
         }
         for error in healthcheck?.validationErrors() ?? [] {
             errors.append("server '\(name)': \(error)")
+        }
+        if let healthURL = healthcheck?.url {
+            let checked = ProjectConfigLoader.checkURLValue(
+                hasBase: port != nil || url != nil, label: "healthcheck url", recommendedHost: "",
+                server: name, value: healthURL)
+            errors.append(contentsOf: checked.errors)
         }
         errors.append(contentsOf: PortClaim.configErrors(spec: self))
         return errors
@@ -415,8 +426,8 @@ public struct ServerStatus: Codable, Equatable, Sendable {
     public var logPath: String
     /** Slug of the main checkout when this server runs from a linked git
         worktree; nil for a main checkout. Display only: the app composes it
-        with `worktree` ("myproj · review") so family relation survives
-        Spotlight and the menu bar. */
+        with `worktree` ("myproj · review") so family relation survives in
+        the menu bar. */
     public var mainProject: String?
     public var observedPort: Int?
     public var phase: ServerPhase

@@ -6,7 +6,7 @@ import Foundation
 public struct ProjectFileConfig: Codable, Equatable, Sendable {
     public var host: String?
     /** Project-relative path to an icon image (png/svg/anything NSImage reads);
-        servers may override with their own `icon`. Spotlight thumbnails use it. */
+        servers may override with their own `icon`. */
     public var icon: String?
     /** Named command playbooks (argv arrays, run sequentially from the project
         root). `switch` runs between a branch change and the servers coming back
@@ -98,12 +98,17 @@ public struct ProjectFileServer: Codable, Equatable, Sendable {
 public struct ProjectConfigView: Equatable, Sendable {
     public var errors: [String]
     public var host: String
+    public var lifecycle: [String: [[String]]]
     public var specs: [ServerSpec]
     public var warnings: [String]
 
-    public init(errors: [String] = [], host: String, specs: [ServerSpec] = [], warnings: [String] = []) {
+    public init(
+        errors: [String] = [], host: String, lifecycle: [String: [[String]]] = [:],
+        specs: [ServerSpec] = [], warnings: [String] = []
+    ) {
         self.errors = errors
         self.host = host
+        self.lifecycle = lifecycle
         self.specs = specs
         self.warnings = warnings
     }
@@ -169,7 +174,7 @@ public enum ProjectConfigLoader {
             /** A head or healthcheck url resolves against the server's own base
                 only when there is a base to resolve against. Without one the value
                 materializes to `//:port/path`, which reads as a URL everywhere it
-                lands (the menu bar, Spotlight, `directa open`, agent context) and
+                lands (the menu bar, `directa open`, agent context) and
                 works nowhere. */
             let hasBase = entry.port != nil || entry.url != nil
             for (headName, headValue) in (entry.heads ?? [:]).sorted(by: { $0.key < $1.key }) {
@@ -183,7 +188,9 @@ public enum ProjectConfigLoader {
                 let checked = checkURLValue(
                     hasBase: hasBase, label: "healthcheck url", recommendedHost: recommendedHost,
                     server: name, value: healthURL)
-                view.errors.append(contentsOf: checked.errors)
+                /** Errors for `healthcheck.url` are enforced in
+                    `ServerSpec.validationErrors()` so raw `server.register`
+                    shares the same gate without duplicating errors here. */
                 warnings.append(contentsOf: checked.warnings)
             }
             var iconPath: String?
@@ -269,6 +276,7 @@ public enum ProjectConfigLoader {
                 }
             }
         }
+        view.lifecycle = config.lifecycle ?? [:]
         view.specs = specs
         view.warnings = warnings
         return view
@@ -282,7 +290,6 @@ public enum ProjectConfigLoader {
     static func checkURLValue(
         hasBase: Bool, label: String, recommendedHost: String, server: String, value: String
     ) -> (errors: [String], warnings: [String]) {
-        if value.contains("{host}") || value.contains("{port}") { return ([], []) }
         if value.isEmpty { return (["server '\(server)': \(label) is empty"], []) }
         if value.hasPrefix("/") {
             guard hasBase else {
@@ -294,7 +301,8 @@ public enum ProjectConfigLoader {
             }
             return ([], [])
         }
-        guard let host = URLComponents(string: value)?.host else {
+        if value.contains("{host}") || value.contains("{port}") { return ([], []) }
+        guard let host = URLComponents(string: value)?.host, !host.isEmpty else {
             return (
                 [
                     "server '\(server)': \(label) is '\(value)', which is neither an absolute URL nor a path starting with '/'; write 'http://host:port/\(value)' or '/\(value)'"
