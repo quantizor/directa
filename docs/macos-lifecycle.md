@@ -40,7 +40,7 @@ What and where (all under the daemon's logs dir, `~/Library/Logs/directa` unless
 
 Snapshot line (`entry: snapshot`):
 
-- `threads`: `total` from `task_threads`; `byState` from `thread_info(THREAD_EXTENDED_INFO)`, one read per thread that also yields the name and the detail below; `byName` from the pthread name, else the label of the dispatch queue the thread is running (a cooperative-pool thread reads `com.apple.root.<qos>.cooperative`), else `(unnamed)` (an idle pool thread, or a plain thread with no name); `limit` is launchd's `jetsam thread limit`, read once at boot and present only under the agent; `workqueue` is `PROC_PIDWORKQUEUEINFO` (pool threads total, running, blocked, and which kernel thread limits are exceeded).
+- `threads`: `total` from `task_threads`; `byState` from `thread_info(THREAD_EXTENDED_INFO)`, one read per thread that also yields the name and the detail below; `byName` from the pthread name (`pth_name` in `THREAD_EXTENDED_INFO`), else `(unnamed)`; `limit` is launchd's `jetsam thread limit`, read once at boot and present only under the agent; `workqueue` is `PROC_PIDWORKQUEUEINFO` (pool threads total, running, blocked, and which kernel thread limits are exceeded).
 - `threadDetail` (threshold snapshots only, from the same sweep as `threads`): per thread name, run state, user and system seconds, CPU percent.
 - `memory`: `footprint` and `footprintLifetimePeak` (`proc_pid_rusage` v6), `resident`, and `TASK_VM_INFO` `compressed`, `compressedPeak`, `compressedLifetime`, `internal`, `internalPeak`. `compressed` is the process's own compressed memory, the figure to hold against a `killing largest compressed process` ledger number.
 - `fileDescriptors`: `PROC_PIDLISTFDS` count.
@@ -54,12 +54,12 @@ Snapshot line (`entry: snapshot`):
 In-flight work (`DaemonActivity`, one unfair lock, readable without awaiting any actor):
 
 - Kinds: `git`, `launchctl`, `lsof`, `ps`, `subprocess`, `log-show` (every helper command `HelperCommand` runs, kind by executable name; timed inside the synchronous call a lane runs, so the age is the blocking run itself, never the lane queue; git, launchctl, lsof, and ps each run under a deadline, named in `HelperCommand`, past which the command's process group is killed and the work ends with outcome `timed out`), `stop` (ServerSupervisor.stop from the signal to its return), `stop-wait` and `spawn-wait` (a caller waiting on a phase change), `restart` (Router restart per server, stop through ensure), `request` (a wire request from the moment its line arrives, including time spent waiting for a pool thread).
-- Every kind but `request` and `log-show` triggers the fast cadence, except work the boot incident thread runs on the daemon itself (its `launchctl print`), which never does.
+- `stop`, `restart`, `spawn-wait`, and `stop-wait` switch the sampler to the fast cadence on begin (unless begun inside `DaemonActivity.selfDirected`, such as the boot incident thread's own reads). Routine helper commands (`git`, `launchctl`, `lsof`, `ps`, `subprocess`) stay on the baseline cadence unless they run past 2 s (`TelemetryMark.slowOperationSeconds`). `request` and `log-show` never trigger a burst.
 
 Cadence (`TelemetryCadence.decide`, pure):
 
-- Baseline every 10 s.
-- Every 1 s while trigger work is in flight, any lane has queued work, or threads are at 50% of the limit (16 of 32), and for 60 s after the last of these. A trigger beginning wakes the sampler at once.
+- Baseline every 60 s.
+- Every 1 s while burst-triggering work is in flight, a non-self-directed operation past 2 s is in flight, any lane has queued work, or threads are at 50% of the limit (16 of 32), and for 15 s after the last of these. A burst trigger beginning, a slow operation ending past 2 s, or a slow lane wait wakes the sampler at once.
 - The limit is launchd's when known, else 32.
 - Threshold: the first sample at or above 75% of the limit (24 of 32) on a rising edge, at most once per 60 s, carries `threadDetail`, writes a `threads-high` mark, and logs one error-level OSLog line (persisted by macOS) naming the count and the three longest in-flight items.
 - The sampler is a dedicated thread (`dev.quantizor.directa.telemetry`, userInitiated QoS), never the cooperative pool; `TelemetrySamplerTests` blocks the whole pool and asserts samples keep arriving.
@@ -76,7 +76,7 @@ Boot incident (written by a utility-QoS background thread, never delaying the so
 
 Reading it: `scripts/daemon-deaths.sh [incidents-dir]` prints one summary per death (launchd fields, kernel lines, the last stop or restart and whether it ended, peak threads with their names and the workqueue in the final 60 s, memory in the final 60 s, CPU seconds spent in the final 60 s, peak lane queue depth and longest queue wait in the final 60 s, lane state and what was in flight at the last snapshot, the last marks). What the record can and cannot tell:
 
-- Thread exhaustion reads as a thread total near the limit with blocked workqueue threads named by queue label, and in-flight blocking work with its age.
+- Thread exhaustion reads as a thread total near the limit with blocked workqueue threads, pthread names where set, and in-flight blocking work with its age.
 - A lane backlog (queued jobs and a growing oldest wait while every lane thread runs a blocking call) names which kind of blocking work stalled callers, since the lanes cap their own threads.
 - Memory reads as footprint or compressed growth in the final minute, or a memory pressure level above normal.
 - The time of death is known only to within one sampling interval after the last line.
