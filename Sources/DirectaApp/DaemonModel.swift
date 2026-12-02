@@ -143,8 +143,8 @@ final class DaemonModel {
 
         /** One home for the group's display name. A linked worktree reads as
             "myproj · review" so its relation to the main project survives
-            everywhere the name flows: menu bar, dashboard, and Spotlight
-            titles. A main checkout keeps its directory name. */
+            everywhere the name flows: menu bar and dashboard. A main checkout
+            keeps its directory name. */
         static func displayName(path: String, servers: [ServerStatus]) -> String {
             guard let status = servers.first,
                 let worktree = status.worktree,
@@ -314,7 +314,7 @@ final class DaemonModel {
                     path: path,
                     servers: servers)
             }
-            SpotlightIndexer.sync(projects: projects)
+            HeadPins.shared.reconcile(projects: projects)
             daemonRecoveryError = nil
             daemonRestoring = false
             lastRecoveryAttempt = nil
@@ -353,40 +353,7 @@ final class DaemonModel {
             lastAttempt: lastRecoveryAttempt)
         guard decision == .recover else { return false }
         lastRecoveryAttempt = Date()
-        daemonRecovering = true
-        let recovered = await recoverAgent()
-        daemonRecovering = false
-        if recovered {
-            daemonRecoveryError = nil
-        } else if daemonNeedsApproval {
-            daemonRecoveryError = AgentService.Failure.needsApproval.localizedDescription
-        } else {
-            daemonRecoveryError = "could not start the daemon automatically"
-        }
-        return recovered
-    }
-
-    /** Prefer SMAppService inside this app process; fall back to the legacy home
-        LaunchAgent only when this bundle cannot host an agent. Falling back while
-        approval is pending would write back the very `~/Library/LaunchAgents`
-        job the migration removed, and Login Items would name it `ddirecta` again. */
-    private func recoverAgent() async -> Bool {
-        if AgentService.agent.bundleHasPlist {
-            do {
-                try await AgentService.ensureRunning()
-                daemonNeedsApproval = false
-                return true
-            } catch AgentService.Failure.needsApproval {
-                daemonNeedsApproval = true
-                DirectaLog.app.error("agent awaiting approval in Login Items")
-                return false
-            } catch {
-                DirectaLog.app.error("SMAppService recover failed: \(error.localizedDescription)")
-                return false
-            }
-        }
-        return await LaunchdAdmin.attemptBootstrap(
-            extraDaemonCandidates: Self.bundledDaemonCandidates(), forceLegacy: true)
+        return await ensureDaemonRunning(explicitStart: false)
     }
 
     /** Explicit Start from the popover: clears a deliberate-stop marker, so it
@@ -394,28 +361,53 @@ final class DaemonModel {
     func startDaemon() {
         guard !daemonRecovering else { return }
         Task {
-            daemonRecovering = true
-            daemonRecoveryError = nil
-            do {
-                if AgentService.agent.bundleHasPlist {
-                    try await AgentService.ensureRunning()
-                } else {
-                    try await LaunchdAdmin.startOrInstall(
-                        extraDaemonCandidates: Self.bundledDaemonCandidates(),
-                        forceLegacy: true)
-                }
-                daemonNeedsApproval = false
-                daemonStoppedOnPurpose = false
-            } catch AgentService.Failure.needsApproval {
-                daemonNeedsApproval = true
-                daemonRecoveryError = AgentService.Failure.needsApproval.localizedDescription
-            } catch let error as WireError {
-                daemonRecoveryError = error.message
-            } catch {
-                daemonRecoveryError = error.localizedDescription
-            }
-            daemonRecovering = false
+            _ = await ensureDaemonRunning(explicitStart: true)
             await refresh()
+        }
+    }
+
+    /** Shared start/recovery path. Prefers SMAppService inside this app process
+        and falls back to the legacy home LaunchAgent only when this bundle
+        cannot host an agent. */
+    private func ensureDaemonRunning(explicitStart: Bool) async -> Bool {
+        daemonRecovering = true
+        if explicitStart { daemonRecoveryError = nil }
+        defer { daemonRecovering = false }
+        do {
+            if AgentService.agent.bundleHasPlist {
+                try await AgentService.ensureRunning()
+            } else if explicitStart {
+                try await LaunchdAdmin.startOrInstall(
+                    extraDaemonCandidates: Self.bundledDaemonCandidates(),
+                    forceLegacy: true)
+            } else {
+                let started = await LaunchdAdmin.attemptBootstrap(
+                    extraDaemonCandidates: Self.bundledDaemonCandidates(),
+                    forceLegacy: true)
+                if !started {
+                    daemonRecoveryError = "could not start the daemon automatically"
+                    return false
+                }
+            }
+            daemonNeedsApproval = false
+            if explicitStart { daemonStoppedOnPurpose = false }
+            daemonRecoveryError = nil
+            return true
+        } catch BundledAgent.Failure.needsApproval {
+            daemonNeedsApproval = true
+            daemonRecoveryError = BundledAgent.Failure.needsApproval.localizedDescription
+            DirectaLog.app.error("agent awaiting approval in Login Items")
+            return false
+        } catch let error as WireError {
+            daemonRecoveryError = explicitStart ? error.message : "could not start the daemon automatically"
+            DirectaLog.app.error("SMAppService start failed: \(error.message)")
+            return false
+        } catch {
+            daemonRecoveryError = explicitStart
+                ? error.localizedDescription
+                : "could not start the daemon automatically"
+            DirectaLog.app.error("SMAppService start failed: \(error.localizedDescription)")
+            return false
         }
     }
 

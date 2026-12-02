@@ -16,24 +16,14 @@ enum AppAgentService {
         mid-uninstall. */
     static var uninstallInProgress = false
 
-    enum Failure: Error, LocalizedError, Sendable {
-        case needsApproval
-
-        var errorDescription: String? {
-            switch self {
-            case .needsApproval:
-                "macOS is waiting for you to allow directa to start automatically. Turn on quantizor/directa in System Settings > General > Login Items & Extensions."
-            }
-        }
-    }
-
     /** Register the agent and answer the status registration ended in,
-        throwing `Failure.needsApproval` when that is `requiresApproval`. */
+        throwing `BundledAgent.Failure.needsApproval` when that is
+        `requiresApproval`. */
     @discardableResult
     nonisolated static func register() throws -> AppAgentPolicy.RegistrationStatus {
         let status = try agent.registerTolerant()
         if status == .requiresApproval {
-            throw Failure.needsApproval
+            throw BundledAgent.Failure.needsApproval
         }
         return status
     }
@@ -150,9 +140,9 @@ enum AppAgentService {
         try? FileManager.default.removeItem(at: paths.appAutostartDisabledFile)
         do {
             try register()
-        } catch Failure.needsApproval {
+        } catch BundledAgent.Failure.needsApproval {
             SMAppService.openSystemSettingsLoginItems()
-            throw Failure.needsApproval
+            throw BundledAgent.Failure.needsApproval
         }
     }
 

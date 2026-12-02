@@ -1,5 +1,4 @@
 import AppKit
-import CoreSpotlight
 import DirectaKit
 import ServiceManagement
 import SwiftUI
@@ -141,7 +140,6 @@ final class KeyNavModel {
             switch sel.action {
             case .open:
                 ProjectAccessLog.shared.record(projectPath: project)
-                SpotlightIndexer.noteOpened(identifier: "\(project)::\(name)")
                 if let url = server.url.flatMap(URL.init(string:)) { NSWorkspace.shared.open(url) }
             case .start: daemon?.startServer(server)
             case .stop: daemon?.stopServer(server)
@@ -153,23 +151,18 @@ final class KeyNavModel {
             switch sel.action {
             case .open:
                 ProjectAccessLog.shared.record(projectPath: project)
-                SpotlightIndexer.noteOpened(identifier: "\(project)::\(name)::\(head)")
                 if let parsed = URL(string: url) { NSWorkspace.shared.open(parsed) }
             case .pin:
-                let identifier = "\(project)::\(name)::\(head)"
-                let wasPinned = HeadPins.shared.isPinned(project: project, server: name, head: head)
                 HeadPins.shared.toggle(project: project, server: name, head: head)
-                if !wasPinned { SpotlightIndexer.noteOpened(identifier: identifier) }
             default: break
             }
         }
     }
 }
 
-/** Handles Spotlight, `directa://` URL opens, and notification action taps. A
-    background (LSUIElement) app receives these through the app delegate, not a
-    scene view: the popover's view tree may not exist when Launch Services or
-    Spotlight launches us. */
+/** Handles `directa://` URL opens and notification action taps. A background
+    (LSUIElement) app receives these through the app delegate, not a scene view:
+    the popover's view tree may not exist when Launch Services launches us. */
 final class AppActivationDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         /** GetURL first, even on the volume copy: the installer and
@@ -216,31 +209,16 @@ final class AppActivationDelegate: NSObject, NSApplicationDelegate, UNUserNotifi
         _ event: NSAppleEventDescriptor, withReplyEvent _: NSAppleEventDescriptor
     ) {
         guard let raw = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue,
-            let url = URL(string: raw)
+            let url = URL(string: raw),
+            url.scheme?.lowercased() == DeepLink.scheme
         else { return }
         AppDeepLinkDispatch.run(url)
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        for url in urls where url.scheme?.lowercased() == "directa" {
+        for url in urls where url.scheme?.lowercased() == DeepLink.scheme {
             AppDeepLinkDispatch.run(url)
         }
-    }
-
-    func application(
-        _ application: NSApplication,
-        continue userActivity: NSUserActivity,
-        restorationHandler: @escaping ([any NSUserActivityRestoring]) -> Void
-    ) -> Bool {
-        let fromSpotlight = userActivity.activityType == CSSearchableItemActionType
-        let fromDonation = userActivity.activityType == SpotlightIndexer.activityType
-        guard fromSpotlight || fromDonation,
-            let identifier = userActivity.userInfo?[CSSearchableItemActivityIdentifier] as? String,
-            let url = SpotlightIndexer.url(forIdentifier: identifier)
-        else { return false }
-        SpotlightIndexer.noteOpened(identifier: identifier)
-        NSWorkspace.shared.open(url)
-        return true
     }
 
     /** MenuBarExtra is often foreground; without willPresent the SDK drops the
@@ -717,7 +695,6 @@ struct ServerRow: View {
                     the signature is a one-click browser origin. */
                 Button {
                     ProjectAccessLog.shared.record(projectPath: server.project)
-                    SpotlightIndexer.noteOpened(identifier: "\(server.project)::\(server.server)")
                     if let url = server.url.flatMap(URL.init(string:)) {
                         NSWorkspace.shared.open(url)
                     }
@@ -1034,19 +1011,25 @@ final class HeadPins {
         var next = pinned
         for key in pinned where !valid.contains(key) {
             next.remove(key)
-            let parts = key.split(separator: "::", maxSplits: 2, omittingEmptySubsequences: false)
-                .map(String.init)
-            guard parts.count == 3 else { continue }
-            let project = parts[0]
-            let head = parts[2]
-            let candidates = byProjectHead[project]?[head] ?? []
+            guard let parsed = Self.parsePinKey(key) else { continue }
+            let candidates = byProjectHead[parsed.project]?[parsed.head] ?? []
             if candidates.count == 1, let server = candidates.first {
-                next.insert("\(project)::\(server)::\(head)")
+                next.insert("\(parsed.project)::\(server)::\(parsed.head)")
             }
         }
         guard next != pinned else { return }
         pinned = next
         persist()
+    }
+
+    /** Parse `project::server::head` from the right so project paths containing
+        `::` round-trip safely. */
+    static func parsePinKey(_ key: String) -> (head: String, project: String, server: String)? {
+        guard let headSeparator = key.range(of: "::", options: .backwards) else { return nil }
+        let head = String(key[headSeparator.upperBound...])
+        let prefix = String(key[key.startIndex..<headSeparator.lowerBound])
+        guard let parsed = parseServerID(prefix) else { return nil }
+        return (head: head, project: parsed.project, server: parsed.name)
     }
 
     private func persist() {
@@ -1072,7 +1055,6 @@ struct HeadRow: View {
         HStack(spacing: 0) {
             Button {
                 onOpen()
-                SpotlightIndexer.noteOpened(identifier: rowID)
                 if let parsed = URL(string: url) {
                     NSWorkspace.shared.open(parsed)
                 }
@@ -1105,7 +1087,6 @@ struct HeadRow: View {
                 if pinned || hovering {
                     Button {
                         onTogglePin()
-                        if !pinned { SpotlightIndexer.noteOpened(identifier: rowID) }
                     } label: {
                         Image(systemName: pinned ? "pin.fill" : "pin")
                             .font(.system(size: 9))

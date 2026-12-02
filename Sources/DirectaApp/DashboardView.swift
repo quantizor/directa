@@ -19,7 +19,7 @@ struct DashboardView: View {
         NavigationSplitView {
             List(selection: $selection) {
                 ForEach(model.projects) { project in
-                    Section((project.path as NSString).lastPathComponent) {
+                    Section(project.name) {
                         ForEach(project.servers, id: \.server) { server in
                             HStack(spacing: 8) {
                                 TallyDot(phase: server.phase)
@@ -81,7 +81,6 @@ struct ServerDetail: View {
                         model: model, reserveSlot: false, server: server, size: 16)
                     if let url = server.url {
                         Button {
-                            SpotlightIndexer.noteOpened(identifier: "\(server.project)::\(server.server)")
                             openURL(url)
                         } label: {
                             Image(systemName: "safari")
@@ -107,8 +106,6 @@ struct ServerDetail: View {
                         Menu {
                             ForEach(heads.sorted(by: { $0.key < $1.key }), id: \.key) { name, url in
                                 Button("\(name) · \(url)") {
-                                    SpotlightIndexer.noteOpened(
-                                        identifier: "\(server.project)::\(server.server)::\(name)")
                                     openURL(url)
                                 }
                             }
@@ -204,14 +201,24 @@ struct ServerDetail: View {
     }
 }
 
-/** Live log tail: polls logs.query (restart-safe), filters by stream/regex,
-    jumps to a recent marker by turning it into a since-bound. */
+/** Live log tail: polls logs.query incrementally via `after` cursor
+    (restart-safe), filters by stream/regex, and jumps to a recent marker by
+    turning it into a since-bound. */
 struct LogsPane: View {
+    private static let maxRows = 400
+
+    private struct LogRow: Identifiable {
+        let id: Int
+        let record: LogRecord
+    }
+
     let server: ServerStatus
 
+    @State private var cursor: LogCursor?
     @State private var grep = ""
     @State private var marks: [LogRecord] = []
-    @State private var records: [LogRecord] = []
+    @State private var nextRowID = 0
+    @State private var rows: [LogRow] = []
     @State private var sinceMark: String?
     @State private var stream: String = "all"
 
@@ -228,14 +235,14 @@ struct LogsPane: View {
                     .frame(maxWidth: 220)
                 Menu(sinceMark.map { "since \($0)" } ?? "since: all") {
                     Button("all") { sinceMark = nil }
-                    ForEach(marks, id: \.at) { mark in
+                    ForEach(Array(marks.enumerated()), id: \.offset) { _, mark in
                         let id = mark.text.split(separator: "\t").first.map(String.init) ?? mark.text
                         Button("\(id) · \(JSONCoding.formatISO8601(mark.at))") { sinceMark = id }
                     }
                 }
                 .frame(maxWidth: 240)
                 Spacer()
-                Text("\(records.count) lines")
+                Text("\(rows.count) lines")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -244,24 +251,26 @@ struct LogsPane: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 1) {
-                        ForEach(Array(records.enumerated()), id: \.offset) { index, record in
+                        ForEach(rows) { row in
                             HStack(alignment: .top, spacing: 6) {
-                                Text(JSONCoding.formatISO8601(record.at).suffix(13).dropLast())
+                                Text(JSONCoding.formatISO8601(row.record.at).suffix(13).dropLast())
                                     .foregroundStyle(.tertiary)
-                                Text(record.stream.rawValue)
-                                    .foregroundStyle(streamColor(record.stream))
+                                Text(row.record.stream.rawValue)
+                                    .foregroundStyle(streamColor(row.record.stream))
                                     .frame(width: 32, alignment: .leading)
-                                Text(record.text)
+                                Text(row.record.text)
                                     .textSelection(.enabled)
                             }
                             .font(.system(size: 11, design: .monospaced))
-                            .id(index)
+                            .id(row.id)
                         }
                     }
                     .padding(8)
                 }
-                .onChange(of: records.count) {
-                    proxy.scrollTo(records.count - 1, anchor: .bottom)
+                .onChange(of: rows.last?.id) { _, lastID in
+                    if let lastID {
+                        proxy.scrollTo(lastID, anchor: .bottom)
+                    }
                 }
             }
         }
@@ -270,6 +279,9 @@ struct LogsPane: View {
             this task running against the first, tailing the wrong logs under the
             right header. */
         .task(id: "\(server.project)|\(server.server)|\(stream)|\(grep)|\(sinceMark ?? "")") {
+            cursor = nil
+            rows = []
+            marks = []
             while !Task.isCancelled {
                 await refresh()
                 try? await Task.sleep(for: .seconds(1))
@@ -289,19 +301,46 @@ struct LogsPane: View {
     private func refresh() async {
         let client = AppDaemon.client
         let streams: [LogStream]? = stream == "all" ? nil : LogStream(rawValue: stream).map { [$0] }
+        let isIncremental = cursor != nil
         let params = LogsQueryParams(
+            after: cursor,
             grep: grep.isEmpty ? nil : grep,
             name: server.server,
             project: server.project,
-            sinceMark: sinceMark,
+            sinceMark: isIncremental ? nil : sinceMark,
             streams: streams,
-            tail: 400)
-        if let result = try? await client.request(.logsQuery, params: params, expecting: LogsQueryResult.self) {
-            records = result.lines
+            tail: Self.maxRows)
+        let result = try? await client.request(.logsQuery, params: params, expecting: LogsQueryResult.self)
+        guard !Task.isCancelled else { return }
+        if let result {
+            if isIncremental {
+                if !result.lines.isEmpty {
+                    let appended = result.lines.map { record -> LogRow in
+                        let id = nextRowID
+                        nextRowID += 1
+                        return LogRow(id: id, record: record)
+                    }
+                    rows.append(contentsOf: appended)
+                    if rows.count > Self.maxRows {
+                        rows.removeFirst(rows.count - Self.maxRows)
+                    }
+                }
+            } else {
+                rows = result.lines.map { record -> LogRow in
+                    let id = nextRowID
+                    nextRowID += 1
+                    return LogRow(id: id, record: record)
+                }
+            }
+            if let nextCursor = result.cursor {
+                cursor = nextCursor
+            }
         }
         let markParams = LogsQueryParams(
             name: server.server, project: server.project, streams: [.mark], tail: 15)
-        if let found = try? await client.request(.logsQuery, params: markParams, expecting: LogsQueryResult.self) {
+        let found = try? await client.request(.logsQuery, params: markParams, expecting: LogsQueryResult.self)
+        guard !Task.isCancelled else { return }
+        if let found {
             marks = found.lines.reversed()
         }
     }
@@ -341,7 +380,7 @@ struct TimelinePane: View {
             }
             .padding(10)
             Divider()
-            List(events.reversed(), id: \.at) { event in
+            List(Array(events.reversed().enumerated()), id: \.offset) { _, event in
                 HStack(spacing: 8) {
                     Text(JSONCoding.formatISO8601(event.at))
                         .font(.system(size: 11, design: .monospaced))
@@ -358,10 +397,12 @@ struct TimelinePane: View {
         }
         .task(id: "\(project)|\(changeCount)") {
             let client = AppDaemon.client
-            if let result = try? await client.request(
+            let result = try? await client.request(
                 .eventsQuery,
                 params: EventsQueryParams(project: project, since: Date().addingTimeInterval(-window)),
-                expecting: EventsQueryResult.self) {
+                expecting: EventsQueryResult.self)
+            guard !Task.isCancelled else { return }
+            if let result {
                 events = result.events
             }
         }
@@ -467,7 +508,7 @@ struct ConfigEditor: View {
             }
             .padding(8)
         }
-        .onAppear { load() }
+        .task(id: project) { load() }
     }
 
     private func load() {

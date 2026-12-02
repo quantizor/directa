@@ -7,25 +7,11 @@ import ServiceManagement
 enum AgentService {
     nonisolated static let agent = BundledAgent(plistName: "dev.quantizor.directa.plist")
 
-    /** Why registration could not finish. `needsApproval` is not a malfunction:
-        macOS registered the job and is waiting for the user to switch it on, so
-        callers must say so rather than retry or fall back to another install. */
-    enum Failure: Error, LocalizedError, Sendable {
-        case needsApproval
-
-        var errorDescription: String? {
-            switch self {
-            case .needsApproval:
-                "macOS is waiting for you to allow directa to run in the background. Turn on quantizor/directa in System Settings > General > Login Items & Extensions."
-            }
-        }
-    }
-
     /** Register the agent. Writes agent.path first so the daemon inherits the
         login-shell PATH after start. Registering often lands in
         `requiresApproval`, which reads as success from `register()` alone, so
-        that status is reported as `Failure.needsApproval`. Answers the status
-        registration ended in. */
+        that status is reported as `BundledAgent.Failure.needsApproval`. Answers
+        the status registration ended in. */
     @discardableResult
     nonisolated static func register() throws -> AppAgentPolicy.RegistrationStatus {
         guard agent.bundleHasPlist else { throw BundledAgent.Failure.missingPlist(agent.plistName) }
@@ -34,7 +20,7 @@ enum AgentService {
         let status = try agent.registerTolerant()
         if status == .requiresApproval {
             SMAppService.openSystemSettingsLoginItems()
-            throw Failure.needsApproval
+            throw BundledAgent.Failure.needsApproval
         }
         return status
     }
@@ -97,7 +83,7 @@ enum AgentService {
         }
         if status == .requiresApproval {
             SMAppService.openSystemSettingsLoginItems()
-            throw Failure.needsApproval
+            throw BundledAgent.Failure.needsApproval
         }
     }
 
@@ -185,7 +171,7 @@ enum AgentService {
             }
             let status = try await register()
             DirectaLog.app.info("agent register at launch: \(status)")
-            if AgentRebindPolicy.shouldForceReregisterAfterHelloMiss(rebindNeeded: rebind) {
+            if rebind {
                 let spawnMiss = await helloMiss(
                     paths: paths, timeoutSeconds: AgentRebindPolicy.postReplaceHelloSeconds)
                 if let spawnMiss {
@@ -209,18 +195,20 @@ enum AgentService {
                 await bounceStaleDaemon(paths: paths)
                 try await waitForHelloOrEscalate(paths: paths, escalate: true)
             }
-        } catch Failure.needsApproval {
+        } catch BundledAgent.Failure.needsApproval {
             DirectaLog.app.error("agent awaiting approval in Login Items")
         } catch {
             DirectaLog.app.error("agent register at launch: \(error.localizedDescription)")
         }
     }
 
-    /** Wait for the socket, escalating only when needed.
+    /** Wait for the socket, escalating only when the daemon is confirmed
+        unreachable.
         Fast path (~2s): covers a clean RunAtLoad spawn.
-        Missing job: re-register immediately (register was a no-op on a ghost).
-        Spawn scheduled / silent job: wait out launchd's ~10s throttle before
-        another unregister+register, which would reset that window. */
+        Missing job: confirm with a patient re-poll before re-registering so a
+        transient 2s miss on a live daemon never triggers an unregister+register.
+        Spawn scheduled / running pid / silent job: wait out launchd's ~10s
+        throttle and confirm silence before another unregister+register. */
     nonisolated static func waitForHelloOrEscalate(
         paths: DirectaPaths = DirectaPaths(), escalate: Bool
     ) async throws {
@@ -233,10 +221,24 @@ enum AgentService {
         }
         guard !LaunchdAdmin.deliberatelyStopped(paths: paths) else { return }
 
+        let rebindNeeded = LaunchdAdmin.agentRebindNeeded(paths: paths)
         let loaded = await LaunchdAdmin.isAgentLoaded()
         if !loaded {
-            guard escalate else { return }
-            try await reregister(because: .notLoaded, pollError: firstMiss, paths: paths)
+            guard escalate else {
+                throw WireError(
+                    code: .daemonUnreachable,
+                    message: "the daemon is not loaded in launchd: \(firstMiss)")
+            }
+            let confirmedMiss: String
+            if rebindNeeded {
+                confirmedMiss = firstMiss
+            } else {
+                guard let patientMiss = await helloMiss(paths: paths, timeoutSeconds: 4) else {
+                    return
+                }
+                confirmedMiss = patientMiss
+            }
+            try await reregister(because: .notLoaded, pollError: confirmedMiss, paths: paths)
             try await LaunchdAdmin.pollHello(paths: paths, timeoutSeconds: 12)
             return
         }
@@ -244,26 +246,29 @@ enum AgentService {
         /** KeepAlive's in-place LWCR repair after a Launch Constraint Violation
             fails for ad-hoc helpers (`Unable to update LWCR with smd: 22`) and
             only burns another ThrottleInterval. Prefer a fresh register. */
-        let rebindNeeded = LaunchdAdmin.agentRebindNeeded(paths: paths)
-        var slowToSpawn = rebindNeeded
-        if !slowToSpawn {
-            slowToSpawn = await BlockingLane.system.run { LaunchdAdmin.agentSpawnScheduled() }
-        }
-        if slowToSpawn {
-            if rebindNeeded {
-                guard escalate else { return }
-                try await reregister(because: .silentAfterReplace, pollError: firstMiss, paths: paths)
-                try await LaunchdAdmin.pollHello(paths: paths, timeoutSeconds: 12)
-                LaunchdAdmin.clearAgentRebindMarker(paths: paths)
-                return
+        if rebindNeeded {
+            guard escalate else {
+                throw WireError(
+                    code: .daemonUnreachable,
+                    message: "the daemon never answered after rebind: \(firstMiss)")
             }
+            try await reregister(because: .silentAfterReplace, pollError: firstMiss, paths: paths)
+            try await LaunchdAdmin.pollHello(paths: paths, timeoutSeconds: 12)
+            LaunchdAdmin.clearAgentRebindMarker(paths: paths)
+            return
+        }
+
+        let jobStatus = await BlockingLane.system.run { LaunchdJobs.loadAgentStatus() }
+        if jobStatus?.state?.contains("spawn scheduled") == true {
             DirectaLog.app.info("agent spawn scheduled (launchd throttle); waiting")
+        } else if let pid = jobStatus?.pid {
+            DirectaLog.app.info("agent already has pid=\(pid); waiting for hello before escalating")
         } else {
-            /** Loaded with no spawn scheduled: a clean exit (a handoff, a
-                stop) that KeepAlive's SuccessfulExit rule leaves down, so no
-                wait starts it and the throttle escalation below would only
-                re-register late. A kickstart without -k leaves a running job
-                alone. */
+            /** Loaded with no live pid and no spawn scheduled: a clean exit
+                (a handoff, a stop) that KeepAlive's SuccessfulExit rule leaves
+                down, so no wait starts it and the throttle escalation below
+                would only re-register late. A kickstart without -k leaves a
+                running job alone. */
             let kickstart = await LaunchdAdmin.shell(
                 "/bin/launchctl", ["kickstart", "\(LaunchdJobs.guiDomain)/\(LaunchdAdmin.label)"])
             if kickstart.status != 0 {
@@ -273,8 +278,15 @@ enum AgentService {
         guard let throttleMiss = await helloMiss(paths: paths, timeoutSeconds: 12) else {
             return
         }
-        guard escalate else { return }
-        try await reregister(because: .silentAfterThrottle, pollError: throttleMiss, paths: paths)
+        guard escalate else {
+            throw WireError(
+                code: .daemonUnreachable,
+                message: "the daemon never answered: \(throttleMiss)")
+        }
+        guard let finalMiss = await helloMiss(paths: paths, timeoutSeconds: 2) else {
+            return
+        }
+        try await reregister(because: .silentAfterThrottle, pollError: finalMiss, paths: paths)
         try await LaunchdAdmin.pollHello(paths: paths, timeoutSeconds: 12)
     }
 

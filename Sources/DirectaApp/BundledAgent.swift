@@ -14,11 +14,14 @@ import ServiceManagement
 struct BundledAgent: Sendable {
     enum Failure: Error, LocalizedError, Sendable {
         case missingPlist(String)
+        case needsApproval
 
         var errorDescription: String? {
             switch self {
             case .missingPlist(let name):
                 "This copy of directa.app is missing \(name). Reinstall from the DMG or run make app."
+            case .needsApproval:
+                "macOS is waiting for you to allow directa to run in the background. Turn on quantizor/directa in System Settings > General > Login Items & Extensions."
             }
         }
     }

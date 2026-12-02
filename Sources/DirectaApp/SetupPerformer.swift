@@ -24,25 +24,21 @@ enum SetupPerformer: Sendable {
     }
 
     enum Failure: Error, LocalizedError, Sendable {
-        case missingResources
-        case commandFailed(command: String, status: Int32, output: String)
-        case appInstallFailed(String)
         case agentRegisterFailed(String)
+        case appInstallFailed(String)
+        case harnessInstallFailed(String)
+        case missingResources
 
         var errorDescription: String? {
             switch self {
-            case .missingResources:
-                return "This copy of directa.app is missing its bundled CLI and daemon. Reinstall from the DMG or run make app."
-            case .commandFailed(let command, let status, let output):
-                let detail = output.trimmingCharacters(in: .whitespacesAndNewlines)
-                if detail.isEmpty {
-                    return "\(command) failed (exit \(status))."
-                }
-                return "\(command) failed (exit \(status)): \(detail)"
-            case .appInstallFailed(let message):
-                return message
             case .agentRegisterFailed(let message):
                 return message
+            case .appInstallFailed(let message):
+                return message
+            case .harnessInstallFailed(let message):
+                return message
+            case .missingResources:
+                return "This copy of directa.app is missing its bundled CLI and daemon. Reinstall from the DMG or run make app."
             }
         }
     }
@@ -183,10 +179,10 @@ enum SetupPerformer: Sendable {
                 }
                 try await LaunchdAdmin.pollHello(paths: paths, timeoutSeconds: 8)
                 notes.append("Daemon registered via Login Items.")
-            } catch AgentService.Failure.needsApproval {
+            } catch BundledAgent.Failure.needsApproval {
                 /** Not a failed install: the job is registered and one switch
                     away from running, and Login Items is already open. */
-                notes.append(AgentService.Failure.needsApproval.localizedDescription)
+                notes.append(BundledAgent.Failure.needsApproval.localizedDescription)
             } catch {
                 throw Failure.agentRegisterFailed(
                     "Could not register the background agent: \(error.localizedDescription). Check System Settings > General > Login Items & Extensions.")
@@ -196,16 +192,22 @@ enum SetupPerformer: Sendable {
                 "The copy in Applications registers the daemon when it launches. If macOS asks, allow quantizor/directa in Login Items.")
         }
 
+        let adaptersByName = Dictionary(
+            uniqueKeysWithValues: harnessAdapters().map { ($0.name, $0) })
         var harnessSummaries: [String] = []
         for harness in selectedHarnesses.sorted() {
-            /** `--cli-path` pins the command the hook records to this owner's
-                CLI path. Without it the invoked CLI resolves its own symlink back
-                into the bundle, so a brew install would record the internal
-                Resources path instead of the stable shim in brew's bin. */
-            let out = try runCLI(
-                cliDest,
-                arguments: ["hook", "install", "--harness", harness, "--cli-path", cliDest.path])
-            harnessSummaries.append(out.isEmpty ? "Installed \(harness) hook" : out)
+            guard let adapter = adaptersByName[harness] else {
+                throw Failure.harnessInstallFailed("Unknown harness: \(harness)")
+            }
+            do {
+                let summary = try adapter.install(cliPath: cliDest.path)
+                harnessSummaries.append(summary.isEmpty ? "Installed \(harness) hook" : summary)
+            } catch let error as WireError {
+                throw Failure.harnessInstallFailed(error.message)
+            } catch {
+                throw Failure.harnessInstallFailed(
+                    "Could not install \(harness) hook: \(error.localizedDescription)")
+            }
         }
 
         try SetupPlanner.writeStamp(
@@ -426,17 +428,5 @@ enum SetupPerformer: Sendable {
         guard result.status == 0 else { return nil }
         let text = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? nil : text
-    }
-
-    nonisolated private static func runCLI(_ cli: URL, arguments: [String]) throws -> String {
-        let result = LaunchdAdmin.shell(cli.path, arguments)
-        let combined = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard result.status == 0 else {
-            throw Failure.commandFailed(
-                command: ([cli.path] + arguments).joined(separator: " "),
-                status: result.status,
-                output: combined)
-        }
-        return combined
     }
 }
