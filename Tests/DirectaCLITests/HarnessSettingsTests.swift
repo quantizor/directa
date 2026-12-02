@@ -1291,4 +1291,257 @@ import os
         #expect(sessionCwd("garbage", environment: ["CURSOR_PROJECT_DIR": "/cp"]) == "/cp")
         #expect(sessionCwd("garbage") == FileManager.default.currentDirectoryPath)
     }
+
+    @Test func antigravityUninstallRemovesPostInvocationEvenWithoutPreInvocation() throws {
+        try inScratchDir { dir in
+            let settings = dir.appending(path: "hooks.json")
+            let adapter = AntigravityAdapter(settingsURLOverride: settings)
+            try adapter.writeSettings([
+                "directa": [
+                    "PostInvocation": [
+                        ["command": "/old/directa hook antigravity-post-invocation", "type": "command"]
+                    ]
+                ]
+            ])
+            let summary = try adapter.uninstall()
+            #expect(summary.contains("removed"))
+            #expect(try adapter.loadSettings()["directa"] == nil)
+        }
+    }
+
+    @Test func cursorUninstallRemovesPostToolUseEvenWithoutSessionStart() throws {
+        try inScratchDir { dir in
+            let settings = dir.appending(path: "hooks.json")
+            let adapter = CursorAdapter(settingsURLOverride: settings)
+            try adapter.writeSettings([
+                "hooks": [
+                    "postToolUse": [
+                        ["command": "/old/directa hook cursor-post-tool"]
+                    ]
+                ],
+                "version": 1,
+            ])
+            let summary = try adapter.uninstall()
+            #expect(summary.contains("removed"))
+            #expect(try adapter.loadSettings()["hooks"] == nil)
+        }
+    }
+
+    @Test func claudeUninstallRemovesPostToolUseEvenWithoutSessionStart() throws {
+        try inScratchDir { dir in
+            let settings = dir.appending(path: "settings.json")
+            let adapter = ClaudeCodeAdapter(settingsURLOverride: settings)
+            try adapter.writeSettings([
+                "hooks": [
+                    "PostToolUse": [
+                        [
+                            "hooks": [
+                                ["command": "/old/directa hook claude-post-tool", "type": "command"]
+                            ],
+                            "matcher": "*",
+                        ]
+                    ]
+                ]
+            ])
+            let summary = try adapter.uninstall()
+            #expect(summary.contains("removed"))
+            #expect(try adapter.loadSettings()["hooks"] == nil)
+        }
+    }
+
+    @Test func antigravityInstallRepairsBothHookPathsWithoutDuplicates() throws {
+        try inScratchDir { dir in
+            let settings = dir.appending(path: "hooks.json")
+            let adapter = AntigravityAdapter(settingsURLOverride: settings)
+            try adapter.writeSettings([
+                "directa": [
+                    "PostInvocation": [
+                        ["command": "/old/directa hook antigravity-post-invocation", "type": "command"]
+                    ],
+                    "PreInvocation": [
+                        ["command": "/old/directa hook antigravity-session-start", "type": "command"]
+                    ],
+                ]
+            ])
+            let newPath = dir.appending(path: "bin/directa").path
+            let summary = try adapter.install(cliPath: newPath)
+            #expect(summary.contains("repaired"))
+            let directa = try #require(try adapter.loadSettings()["directa"] as? [String: Any])
+            let pre = try #require(directa["PreInvocation"] as? [[String: Any]])
+            let post = try #require(directa["PostInvocation"] as? [[String: Any]])
+            #expect(pre.compactMap { $0["command"] as? String } == ["\(newPath) hook antigravity-session-start"])
+            #expect(post.compactMap { $0["command"] as? String } == ["\(newPath) hook antigravity-post-invocation"])
+        }
+    }
+
+    @Test func cursorInstallRepairsBothHookPathsWithoutDuplicates() throws {
+        try inScratchDir { dir in
+            let settings = dir.appending(path: "hooks.json")
+            let adapter = CursorAdapter(settingsURLOverride: settings)
+            try adapter.writeSettings([
+                "hooks": [
+                    "postToolUse": [["command": "/old/directa hook cursor-post-tool"]],
+                    "sessionStart": [["command": "/old/directa hook cursor-session-start"]],
+                ],
+                "version": 1,
+            ])
+            let newPath = dir.appending(path: "bin/directa").path
+            let summary = try adapter.install(cliPath: newPath)
+            #expect(summary.contains("repaired"))
+            let hooks = try #require(try adapter.loadSettings()["hooks"] as? [String: Any])
+            let start = try #require(hooks["sessionStart"] as? [[String: Any]])
+            let post = try #require(hooks["postToolUse"] as? [[String: Any]])
+            #expect(start.compactMap { $0["command"] as? String } == ["\(newPath) hook cursor-session-start"])
+            #expect(post.compactMap { $0["command"] as? String } == ["\(newPath) hook cursor-post-tool"])
+        }
+    }
+
+    @Test func claudeInstallRepairsBothHookPathsWithoutDuplicates() throws {
+        try inScratchDir { dir in
+            let settings = dir.appending(path: "settings.json")
+            let adapter = ClaudeCodeAdapter(settingsURLOverride: settings)
+            try adapter.writeSettings([
+                "hooks": [
+                    "PostToolUse": [
+                        [
+                            "hooks": [["command": "/old/directa hook claude-post-tool", "type": "command"]],
+                            "matcher": "*",
+                        ]
+                    ],
+                    "SessionStart": [
+                        [
+                            "hooks": [["command": "/old/directa hook claude-session-start", "type": "command"]],
+                            "matcher": "startup|resume|clear|compact",
+                        ]
+                    ],
+                ]
+            ])
+            let newPath = dir.appending(path: "bin/directa").path
+            let summary = try adapter.install(cliPath: newPath)
+            #expect(summary.contains("repaired"))
+            let hooks = try #require(try adapter.loadSettings()["hooks"] as? [String: Any])
+            let startGroups = try #require(hooks["SessionStart"] as? [[String: Any]])
+            let postGroups = try #require(hooks["PostToolUse"] as? [[String: Any]])
+            #expect(startGroups.count == 1)
+            #expect(postGroups.count == 1)
+            let postCommands = (postGroups.first?["hooks"] as? [[String: Any]])?.compactMap { $0["command"] as? String } ?? []
+            #expect(postCommands == ["\(newPath) hook claude-post-tool"])
+        }
+    }
+
+    @Test func hookStateRequiresBothSessionStartAndPostHookPathsToBeExecutable() throws {
+        try inScratchDir { dir in
+            let liveBin = dir.appending(path: "live-directa")
+            try Data("#!/bin/sh\n".utf8).write(to: liveBin)
+            try FileManager.default.setAttributes(
+                [.posixPermissions: NSNumber(value: Int16(0o755))], ofItemAtPath: liveBin.path)
+            let missingBin = dir.appending(path: "gone-directa").path
+
+            let ag = AntigravityAdapter(settingsURLOverride: dir.appending(path: "ag.json"))
+            try ag.writeSettings([
+                "directa": [
+                    "PostInvocation": [["command": "\(missingBin) hook antigravity-post-invocation", "type": "command"]],
+                    "PreInvocation": [["command": "\(liveBin.path) hook antigravity-session-start", "type": "command"]],
+                ]
+            ])
+            #expect(ag.hookState() == .installed(path: missingBin, pathExists: false))
+
+            let cursor = CursorAdapter(settingsURLOverride: dir.appending(path: "cursor.json"))
+            try cursor.writeSettings([
+                "hooks": [
+                    "postToolUse": [["command": "\(missingBin) hook cursor-post-tool"]],
+                    "sessionStart": [["command": "\(liveBin.path) hook cursor-session-start"]],
+                ],
+                "version": 1,
+            ])
+            #expect(cursor.hookState() == .installed(path: missingBin, pathExists: false))
+
+            let claude = ClaudeCodeAdapter(settingsURLOverride: dir.appending(path: "claude.json"))
+            try claude.writeSettings([
+                "hooks": [
+                    "PostToolUse": [
+                        ["hooks": [["command": "\(missingBin) hook claude-post-tool", "type": "command"]], "matcher": "*"]
+                    ],
+                    "SessionStart": [
+                        ["hooks": [["command": "\(liveBin.path) hook claude-session-start", "type": "command"]], "matcher": "startup"]
+                    ],
+                ]
+            ])
+            #expect(claude.hookState() == .installed(path: missingBin, pathExists: false))
+
+            try claude.writeSettings([
+                "hooks": [
+                    "PostToolUse": [
+                        ["hooks": [["command": "\(liveBin.path) hook claude-post-tool", "type": "command"]], "matcher": "*"]
+                    ],
+                    "SessionStart": [
+                        ["hooks": [["command": "\(missingBin) hook claude-session-start", "type": "command"]], "matcher": "startup"]
+                    ],
+                ]
+            ])
+            #expect(claude.hookState() == .installed(path: missingBin, pathExists: false))
+
+            try claude.writeSettings([
+                "hooks": [
+                    "PostToolUse": [
+                        ["hooks": [["command": "\(liveBin.path) hook claude-post-tool", "type": "command"]], "matcher": "*"]
+                    ],
+                    "SessionStart": [
+                        ["hooks": [["command": "\(liveBin.path) hook claude-session-start", "type": "command"]], "matcher": "startup"]
+                    ],
+                ]
+            ])
+            #expect(claude.hookState() == .installed(path: liveBin.path, pathExists: true))
+
+            let grokSettings = dir.appending(path: "grok/hooks/directa.json")
+            try FileManager.default.createDirectory(
+                at: grokSettings.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let grok = GrokAdapter(settingsURLOverride: grokSettings)
+            try grok.writeSettings([
+                "hooks": [
+                    "PostToolUse": [
+                        ["hooks": [["command": "\(missingBin) hook grok-post-tool", "type": "command"]]]
+                    ],
+                    "PreToolUse": [
+                        ["hooks": [["command": "\(liveBin.path) hook grok-post-tool", "type": "command"]]]
+                    ],
+                ]
+            ])
+            #expect(
+                grok.hookState(events: ["PreToolUse", "PostToolUse"])
+                    == .installed(path: missingBin, pathExists: false))
+            #expect(
+                grok.hookState(events: ["PreToolUse"])
+                    == .installed(path: liveBin.path, pathExists: true))
+        }
+    }
+
+    @Test func nestedGroupRepairLeavesSubsequentForeignGroupsUntouched() throws {
+        try inScratchDir { dir in
+            let settings = dir.appending(path: "settings.json")
+            let adapter = ClaudeCodeAdapter(settingsURLOverride: settings)
+            try adapter.writeSettings([
+                "hooks": [
+                    "SessionStart": [
+                        [
+                            "hooks": [["command": "/old/directa hook claude-session-start", "type": "command"]],
+                            "matcher": "startup",
+                        ],
+                        [
+                            "hooks": [["command": "/other/tool run", "type": "command"]],
+                            "matcher": "compact",
+                        ],
+                    ]
+                ]
+            ])
+            let newPath = dir.appending(path: "bin/directa").path
+            let summary = try adapter.install(cliPath: newPath)
+            #expect(summary.contains("repaired"))
+            let hooks = try #require(try adapter.loadSettings()["hooks"] as? [String: Any])
+            let groups = try #require(hooks["SessionStart"] as? [[String: Any]])
+            #expect(groups.count == 2)
+            let secondCommands = (groups[1]["hooks"] as? [[String: Any]])?.compactMap { $0["command"] as? String } ?? []
+            #expect(secondCommands == ["/other/tool run"])
+        }
+    }
 }

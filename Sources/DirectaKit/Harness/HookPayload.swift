@@ -21,9 +21,6 @@ public struct HookPayload: Decodable, Equatable {
     /** How far along Antigravity's conversation is. The count grows with the
         conversation and drops when the harness shortens it. */
     public var initialNumSteps: Int?
-    /** Antigravity's 0-indexed model call number, as a number (never a
-        boolean or a string). It restarts at 0 on each message. */
-    public var invocationNumber: Double?
     /** Claude Code's `session_id`. */
     public var sessionId: String?
     /** The statusline's `workspace.current_dir`. */
@@ -42,7 +39,6 @@ public struct HookPayload: Decodable, Equatable {
         case cursorVersion = "cursor_version"
         case cwd
         case initialNumSteps
-        case invocationNumber = "invocationNum"
         case sessionId = "session_id"
         case workspace
         case workspacePaths
@@ -66,7 +62,6 @@ public struct HookPayload: Decodable, Equatable {
         cwd = try? container.decodeIfPresent(String.self, forKey: .cwd)
         hasCursorVersion = container.contains(.cursorVersion)
         initialNumSteps = try? container.decodeIfPresent(Int.self, forKey: .initialNumSteps)
-        invocationNumber = try? container.decodeIfPresent(Double.self, forKey: .invocationNumber)
         sessionId = try? container.decodeIfPresent(String.self, forKey: .sessionId)
         workspaceCurrentDir =
             (try? container.nestedContainer(keyedBy: WorkspaceKeys.self, forKey: .workspace))
