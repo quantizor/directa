@@ -43,32 +43,59 @@ struct GlobalOptions: ParsableArguments {
         directories and submodule `.git` files are crossed, so a devservers.json
         above several repositories, or in a superproject, still applies. A git
         worktree is a real distinct path and keeps its own project identity;
-        canonicalization does not collapse sibling checkouts into one. */
-    func resolvedProject() -> String {
+        canonicalization does not collapse sibling checkouts into one.
+
+        When `allowMissing` is true (teardown and inspection commands), an
+        explicit `--project` pointing at an absolute or `~`-prefixed path whose
+        directory has vanished on disk is canonicalized through its nearest
+        existing ancestor instead of being refused. */
+    func resolvedProject(allowMissing: Bool = false) -> String {
         if let project {
-            /** An explicit `--project myproj` (a name, not a path) lands on a
-                nonexistent relative directory, and the daemon then answers an
-                empty scoped view: a stop reports success against a phantom
-                project while the real server keeps running. An explicitly
-                passed project must be an existing directory; the default
-                resolution is exempt because it is anchored to the cwd by
-                construction. */
-            var isDirectory: ObjCBool = false
-            let exists = FileManager.default.fileExists(atPath: project, isDirectory: &isDirectory)
-            guard exists, isDirectory.boolValue else {
-                CLIRunner.fail(
-                    WireError(
-                        code: .usage,
-                        hint: "run: directa status --all --json to list projects; --project takes the checkout directory",
-                        message: "--project expects a directory path, but '\(project)' does not exist as a directory"),
-                    json: json)
+            switch Self.resolveExplicitProject(project, allowMissing: allowMissing) {
+            case .success(let resolved):
+                return resolved
+            case .failure(let error):
+                CLIRunner.fail(error, json: json)
             }
-            return canonicalProjectPath(project)
         }
         guard let resolved = Self.resolveProject(from: FileManager.default.currentDirectoryPath) else {
             CLIRunner.fail(Self.goneWorkingDirectory, json: json)
         }
         return resolved
+    }
+
+    /** Validates and canonicalizes an explicit `--project` argument. A bare
+        nonexistent relative name (like `--project myproj`) is always refused so
+        a typo cannot produce phantom success against an empty project. When
+        `allowMissing` is true, an absolute or `~`-prefixed path whose directory
+        was deleted (a removed worktree) canonicalizes through its nearest
+        existing ancestor via `canonicalProjectPath`. An existing regular file
+        is always refused. */
+    static func resolveExplicitProject(
+        _ project: String,
+        allowMissing: Bool = false
+    ) -> Result<String, WireError> {
+        let expanded = (project as NSString).expandingTildeInPath
+        var isDirectory: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: expanded, isDirectory: &isDirectory)
+        if exists {
+            guard isDirectory.boolValue else {
+                return .failure(
+                    WireError(
+                        code: .usage,
+                        hint: "run: directa status --all --json to list projects; --project takes the checkout directory",
+                        message: "--project expects a directory path, but '\(project)' does not exist as a directory"))
+            }
+            return .success(canonicalProjectPath(project))
+        }
+        guard allowMissing, expanded.hasPrefix("/") else {
+            return .failure(
+                WireError(
+                    code: .usage,
+                    hint: "run: directa status --all --json to list projects; --project takes the checkout directory",
+                    message: "--project expects a directory path, but '\(project)' does not exist as a directory"))
+        }
+        return .success(canonicalProjectPath(project))
     }
 
     /** `FileManager.currentDirectoryPath` answers "" once the current
@@ -129,14 +156,25 @@ enum CLIRunner {
     }
 
     /** The `not-found` for a name `project` lacks, with the other registered
-        projects that define it read in one machine-wide status query. The
-        lookup only sharpens the hint, so a failed one answers as if no other
-        project had the name rather than hiding the not-found. */
-    static func serverNotFound(name: String, project: String) async -> WireError {
-        let everywhere = try? await client().request(
-            .serverStatus, params: ProjectParams(name: name, project: ""), expecting: ServerListResult.self,
-            responseTimeoutSeconds: ProjectConfigLoader.notFoundLookupSeconds)
+        projects that define it read in one machine-wide status query via
+        `fetchStatus`. The lookup only sharpens the hint, so a failed one answers
+        as if no other project had the name rather than hiding the not-found. */
+    static func serverNotFound(
+        name: String,
+        project: String,
+        fetchStatus: (ProjectParams, Double?) async throws -> ServerListResult
+    ) async -> WireError {
+        let everywhere = try? await fetchStatus(
+            ProjectParams(name: name, project: ""), ProjectConfigLoader.notFoundLookupSeconds)
         return ProjectConfigLoader.serverNotFound(name: name, project: project, everywhere: everywhere)
+    }
+
+    static func serverNotFound(name: String, project: String) async -> WireError {
+        await serverNotFound(name: name, project: project) { params, timeout in
+            try await client().request(
+                .serverStatus, params: params, expecting: ServerListResult.self,
+                responseTimeoutSeconds: timeout)
+        }
     }
 
     static func stdinData() -> Data {
@@ -195,6 +233,10 @@ enum CLIRunner {
         Foundation.exit(exitStatus(for: error.code))
     }
 
+    static func wireError(from error: any Error) -> WireError {
+        (error as? WireError) ?? WireError(code: .internalError, message: String(describing: error))
+    }
+
     /** A negative count for `flag` is nonsense to send to the daemon: refused
         here, before the request is built, through the same usage envelope
         every other bad flag takes, rather than reaching the daemon and
@@ -238,13 +280,8 @@ enum CLIRunner {
                     fail(WireError(code: .internalError, message: String(describing: error)), json: json)
                 }
             }
-            if FileManager.default.fileExists(atPath: DirectaPaths.fromEnvironment().stoppedIntentFile.path) {
-                fail(
-                    WireError(
-                        code: .daemonUnreachable,
-                        hint: "run: directa daemon start",
-                        message: CLINotice.daemonDeliberatelyStopped),
-                    json: json)
+            if let stoppedError = deliberateStopError() {
+                fail(stoppedError, json: json)
             }
             fail(error, json: json)
         } catch let error as WireError {
@@ -252,6 +289,18 @@ enum CLIRunner {
         } catch {
             fail(WireError(code: .internalError, message: String(describing: error)), json: json)
         }
+    }
+
+    static func deliberateStopError(paths: DirectaPaths = DirectaPaths.fromEnvironment()) -> WireError? {
+        guard
+            !AgentRebindPolicy.shouldRegisterAtLaunch(
+                deliberatelyStopped: LaunchdAdmin.deliberatelyStopped(paths: paths),
+                rebindNeeded: LaunchdAdmin.agentRebindNeeded(paths: paths))
+        else { return nil }
+        return WireError(
+            code: .daemonUnreachable,
+            hint: "run: directa daemon start",
+            message: CLINotice.daemonDeliberatelyStopped)
     }
 
     /** A daemon answering `daemon-starting` is busy, not gone, so the command
@@ -346,12 +395,41 @@ enum CLIRunner {
         return parts.joined(separator: "  ·  ")
     }
 
+    /** Exit code when every shortfall server timed out while still `.starting`:
+        `EX_TEMPFAIL` (75), distinguishing an in-progress cold boot from a real
+        failure (exit 1). */
+    static let stillStartingExitStatus: Int32 = EX_TEMPFAIL
+
+    /** Exit status for one or more ensure/wait outcomes: nil when every server
+        reached its target, `EX_TEMPFAIL` (75) when waiting for health and every
+        shortfall server timed out while still `.starting`, and 1 for any crash,
+        failure, unhealthy, or non-starting timeout. */
+    static func shortfallExitStatus(
+        for results: [EnsureResult],
+        condition: WaitCondition = .healthy
+    ) -> Int32? {
+        let shortfalls = results.filter { $0.reason != nil }
+        guard !shortfalls.isEmpty else { return nil }
+        if condition == .healthy,
+            shortfalls.allSatisfy({ $0.reason == .timeout && $0.server.phase == .starting })
+        {
+            return stillStartingExitStatus
+        }
+        return 1
+    }
+
+    static func shortfallExitStatus(
+        for result: EnsureResult,
+        condition: WaitCondition = .healthy
+    ) -> Int32? {
+        shortfallExitStatus(for: [result], condition: condition)
+    }
+
     /** What a timeout that caught the server still starting says: it is not
         failed, and the command that keeps waiting. Nil for every other
         outcome. */
     static func stillStartingNote(_ result: EnsureResult, name: String) -> String? {
-        guard result.reason == .timeout, result.server.phase == .starting else { return nil }
-        return "still starting, not failed; to keep waiting: directa wait \(ShellWord.argument(name)) --timeout <seconds>"
+        DeepLinkRunner.stillStartingNote(result, server: name)
     }
 
     /** One line per server of a group result (`up`, `restart`, `switch`): the
@@ -450,8 +528,8 @@ struct Ensure: AsyncParsableCommand {
 
     @OptionGroup var global: GlobalOptions
 
-    @Argument(help: "Server name.")
-    var name: String
+    @Argument(help: "Server name (omit when the project defines a single server).")
+    var name: String?
 
     @Option(help: "Override the declared port for this run.")
     var port: Int?
@@ -459,18 +537,59 @@ struct Ensure: AsyncParsableCommand {
     @Option(parsing: .unconditional, help: "Seconds to wait for health before giving up.")
     var timeout = TimeoutOption(seconds: 60)
 
+    /** Picks the sole server for a bare `directa ensure` (no `<name>`), or
+        returns a usage error listing the available names (or how to register
+        one when none exist). */
+    static func resolveSingleServer(from servers: [ServerStatus], project: String) -> Result<String, WireError> {
+        let names = Array(Set(servers.map(\.server))).sorted()
+        if names.count == 1 {
+            return .success(names[0])
+        }
+        if names.isEmpty {
+            return .failure(
+                WireError(
+                    code: .usage,
+                    hint: "run: directa register --name <name> -- <command>",
+                    message: "no servers configured or registered for \(project)"))
+        }
+        let listed = names.joined(separator: ", ")
+        return .failure(
+            WireError(
+                code: .usage,
+                hint: "run: directa ensure \(ShellWord.argument(names[0]))",
+                message:
+                    "directa ensure needs a server name when a project defines more than one (available: \(listed)); or run directa up for the whole project"
+            ))
+    }
+
     func run() async throws {
         let timeout = global.seconds(timeout)
+        let project = global.resolvedProject()
+        let resolvedName: String
+        if let name {
+            resolvedName = name
+        } else {
+            let list = await CLIRunner.run(json: global.json, bootstrap: !global.noBootstrap) { client in
+                try await client.request(
+                    .serverStatus, params: ProjectParams(project: project), expecting: ServerListResult.self)
+            }
+            switch Self.resolveSingleServer(from: list.servers, project: project) {
+            case .success(let only):
+                resolvedName = only
+            case .failure(let error):
+                CLIRunner.fail(error, json: global.json)
+            }
+        }
         let params = EnsureParams(
-            name: name, port: port, project: global.resolvedProject(), timeoutSeconds: timeout)
+            name: resolvedName, port: port, project: project, timeoutSeconds: timeout)
         let result = await CLIRunner.run(json: global.json, bootstrap: !global.noBootstrap) { client in
             try await client.request(
                 .serverEnsure, params: params, expecting: EnsureResult.self,
                 operationTimeoutSeconds: timeout)
         }
-        CLIRunner.emit(result, json: global.json) { Self.humanText($0, name: name) }
-        if result.reason != nil {
-            Foundation.exit(1)
+        CLIRunner.emit(result, json: global.json) { Self.humanText($0, name: resolvedName) }
+        if let status = CLIRunner.shortfallExitStatus(for: result) {
+            Foundation.exit(status)
         }
     }
 
@@ -515,8 +634,8 @@ struct Wait: AsyncParsableCommand {
                 operationTimeoutSeconds: timeout)
         }
         CLIRunner.emit(result, json: global.json) { Self.humanText($0, condition: condition, name: name) }
-        if result.reason != nil {
-            Foundation.exit(1)
+        if let status = CLIRunner.shortfallExitStatus(for: result, condition: condition) {
+            Foundation.exit(status)
         }
     }
 
@@ -549,19 +668,22 @@ struct Register: AsyncParsableCommand {
         (`--cmd --spawn-grandchild`), which agent-composed commands need. */
     @Option(
         parsing: .unconditionalSingleValue,
-        help: "Command argv, repeated per word; values may start with dashes.")
+        help: "Command argv, repeated per word; values may start with dashes (or pass -- <command...>).")
     var cmd: [String] = []
 
     @Option(help: "Working directory relative to the project root.")
     var cwd: String?
 
+    @Flag(help: "Replace an existing entry of the same name under --write.")
+    var force = false
+
     @OptionGroup var global: GlobalOptions
+
+    @Option(help: "HTTP(S) URL or root-relative path for healthchecks (implies type: http).")
+    var healthcheckUrl: String?
 
     @Option(help: "Server name.")
     var name: String
-
-    @Flag(help: "Replace an existing entry of the same name under --write.")
-    var force = false
 
     @Option(help: "Declared port.")
     var port: Int?
@@ -569,13 +691,79 @@ struct Register: AsyncParsableCommand {
     @Flag(help: "Also append this server to devservers.json.")
     var write = false
 
-    func run() async throws {
-        guard !cmd.isEmpty else {
-            CLIRunner.fail(
-                WireError(code: .usage, message: "--cmd is required (repeat it per argv word)"),
-                json: global.json)
+    /** Declaration order is load-bearing for `--help`: `.postTerminator` must
+        come last so options render before `-- <command...>`. */
+    @Argument(
+        parsing: .postTerminator,
+        help: "Command argv after `--`; alternative to repeating --cmd.")
+    var command: [String] = []
+
+    /** Combines `--cmd` and `-- <command...>` plus optional `--healthcheck-url`
+        into a validated `ServerSpec`, or returns a `.usage` refusal. */
+    static func buildSpec(
+        cmd: [String],
+        command: [String],
+        cwd: String?,
+        healthcheckUrl: String?,
+        name: String,
+        port: Int?
+    ) -> Result<ServerSpec, WireError> {
+        if !cmd.isEmpty, !command.isEmpty {
+            return .failure(
+                WireError(
+                    code: .usage,
+                    hint: "run: directa register --name \(ShellWord.argument(name)) -- <command>",
+                    message: "pass --cmd or -- <command>, not both"))
         }
-        let spec = ServerSpec(command: cmd, cwd: cwd, name: name, port: port)
+        let argv = cmd.isEmpty ? command : cmd
+        guard !argv.isEmpty else {
+            return .failure(
+                WireError(
+                    code: .usage,
+                    hint: "run: directa register --name \(ShellWord.argument(name)) -- <command>",
+                    message: "a command is required: pass -- <command> (or repeat --cmd <word>)"))
+        }
+        var healthcheck: HealthCheckSpec?
+        if let healthcheckUrl {
+            guard !healthcheckUrl.isEmpty else {
+                return .failure(
+                    WireError(code: .usage, message: "--healthcheck-url must not be empty"))
+            }
+            if healthcheckUrl.hasPrefix("/") {
+                guard port != nil else {
+                    return .failure(
+                        WireError(
+                            code: .usage,
+                            message:
+                                "--healthcheck-url '\(healthcheckUrl)' is a relative path, which needs --port; pass --port or an absolute URL"
+                        ))
+                }
+            } else if !healthcheckUrl.contains("{host}"), !healthcheckUrl.contains("{port}") {
+                guard URLComponents(string: healthcheckUrl)?.host != nil else {
+                    return .failure(
+                        WireError(
+                            code: .usage,
+                            message:
+                                "--healthcheck-url must be an absolute URL or a path starting with '/', got '\(healthcheckUrl)'"
+                        ))
+                }
+            }
+            healthcheck = HealthCheckSpec(type: .http, url: healthcheckUrl)
+        }
+        return .success(
+            ServerSpec(command: argv, cwd: cwd, healthcheck: healthcheck, name: name, port: port))
+    }
+
+    func run() async throws {
+        let spec: ServerSpec
+        switch Self.buildSpec(
+            cmd: cmd, command: command, cwd: cwd, healthcheckUrl: healthcheckUrl, name: name, port: port)
+        {
+        case .success(let built):
+            spec = built
+        case .failure(let error):
+            CLIRunner.fail(error, json: global.json)
+        }
         let project = global.resolvedProject()
         let params = RegisterParams(project: project, spec: spec)
         let result = await CLIRunner.run(json: global.json, bootstrap: !global.noBootstrap) { client in
@@ -636,7 +824,7 @@ struct Status: AsyncParsableCommand {
     var name: String?
 
     func run() async throws {
-        let project = all ? "" : global.resolvedProject()
+        let project = all ? "" : global.resolvedProject(allowMissing: true)
         let params = ProjectParams(name: name, project: project)
         let result = await CLIRunner.run(json: global.json, bootstrap: !global.noBootstrap) { client in
             try await client.request(.serverStatus, params: params, expecting: ServerListResult.self)
@@ -731,8 +919,8 @@ struct Restart: AsyncParsableCommand {
             CLIRunner.fail(WireError(code: .internalError, message: String(describing: error)), json: global.json)
         }
         CLIRunner.emit(result, json: global.json) { CLIRunner.describeGroup($0.results) }
-        if result.results.contains(where: { $0.reason != nil }) {
-            Foundation.exit(1)
+        if let status = CLIRunner.shortfallExitStatus(for: result.results) {
+            Foundation.exit(status)
         }
     }
 }
@@ -746,7 +934,7 @@ struct Stop: AsyncParsableCommand {
     var name: String
 
     func run() async throws {
-        let params = ServerTargetParams(name: name, project: global.resolvedProject())
+        let params = ServerTargetParams(name: name, project: global.resolvedProject(allowMissing: true))
         let result = await CLIRunner.run(json: global.json, bootstrap: !global.noBootstrap) { client in
             try await client.request(.serverStop, params: params, expecting: ServerResult.self)
         }
@@ -771,7 +959,7 @@ struct Unregister: AsyncParsableCommand {
     var name: String
 
     func run() async throws {
-        let params = ServerTargetParams(name: name, project: global.resolvedProject())
+        let params = ServerTargetParams(name: name, project: global.resolvedProject(allowMissing: true))
         _ = await CLIRunner.run(json: global.json, bootstrap: !global.noBootstrap) { client in
             try await client.request(.serverUnregister, params: params, expecting: WireEmpty.self)
         }
@@ -1539,8 +1727,8 @@ struct Up: AsyncParsableCommand {
                 operationTimeoutSeconds: timeout)
         }
         CLIRunner.emit(result, json: global.json) { CLIRunner.describeGroup($0.results) }
-        if result.results.contains(where: { $0.reason != nil }) {
-            Foundation.exit(1)
+        if let status = CLIRunner.shortfallExitStatus(for: result.results) {
+            Foundation.exit(status)
         }
     }
 }
@@ -1572,7 +1760,7 @@ struct Down: AsyncParsableCommand {
     }
 
     func run() async throws {
-        let request = Self.request(name: name, project: global.resolvedProject())
+        let request = Self.request(name: name, project: global.resolvedProject(allowMissing: true))
         let result = await CLIRunner.run(json: global.json, bootstrap: !global.noBootstrap) { client in
             switch request {
             case .server(let target):
@@ -1770,7 +1958,7 @@ struct ConfigInit: AsyncParsableCommand {
 
     @Option(
         parsing: .unconditionalSingleValue,
-        help: "Argv word for an extra server to declare (repeat); requires --name.")
+        help: "Argv word for an extra server to declare (repeat); requires --name (or pass -- <command...>).")
     var cmd: [String] = []
 
     @Flag(help: "Print what would be written without touching the file.")
@@ -1790,28 +1978,63 @@ struct ConfigInit: AsyncParsableCommand {
     @Option(help: "Port for the extra server.")
     var port: Int?
 
-    func run() async throws {
-        if name == nil, !cmd.isEmpty {
-            CLIRunner.fail(
+    /** Declaration order is load-bearing for `--help`: `.postTerminator` must
+        come last so options render before `-- <command...>`. */
+    @Argument(
+        parsing: .postTerminator,
+        help: "Command argv after `--` for an extra server; requires --name.")
+    var command: [String] = []
+
+    /** Resolves an optional extra server spec from `--name`, `--port`, `--cmd`,
+        and trailing `-- <command...>`, or returns a `.usage` refusal. */
+    static func resolveExtraSpec(
+        cmd: [String],
+        command: [String],
+        name: String?,
+        port: Int?
+    ) -> Result<ServerSpec?, WireError> {
+        if !cmd.isEmpty, !command.isEmpty {
+            let hintTarget = name.map { "--name \(ShellWord.argument($0)) " } ?? "--name <name> "
+            return .failure(
                 WireError(
-                    code: .usage, hint: "run: directa config init --name <name> --cmd <word>",
-                    message: "--cmd needs a --name to attach the command to"),
-                json: global.json)
+                    code: .usage,
+                    hint: "run: directa config init \(hintTarget)-- <command>",
+                    message: "pass --cmd or -- <command>, not both"))
         }
-        var extras: [ServerSpec]?
-        if let name {
-            guard !cmd.isEmpty else {
-                CLIRunner.fail(
-                    WireError(
-                        code: .usage, hint: "run: directa config init --name \(ShellWord.argument(name)) --cmd <word>",
-                        message: "--name needs a --cmd to run"),
-                    json: global.json)
-            }
-            extras = [ServerSpec(command: cmd, name: name, port: port)]
+        let argv = cmd.isEmpty ? command : cmd
+        if name == nil, !argv.isEmpty {
+            return .failure(
+                WireError(
+                    code: .usage,
+                    hint: "run: directa config init --name <name> -- <command>",
+                    message:
+                        cmd.isEmpty
+                        ? "a command after `--` needs a --name to attach it to"
+                        : "--cmd needs a --name to attach the command to"))
+        }
+        guard let name else { return .success(nil) }
+        guard !argv.isEmpty else {
+            return .failure(
+                WireError(
+                    code: .usage,
+                    hint: "run: directa config init --name \(ShellWord.argument(name)) -- <command>",
+                    message: "--name needs a command (pass -- <command> or repeat --cmd <word>)"))
+        }
+        return .success(ServerSpec(command: argv, name: name, port: port))
+    }
+
+    func run() async throws {
+        let extra: ServerSpec?
+        switch Self.resolveExtraSpec(cmd: cmd, command: command, name: name, port: port) {
+        case .success(let resolved):
+            extra = resolved
+        case .failure(let error):
+            CLIRunner.fail(error, json: global.json)
         }
         let params = InitConfigParams(
             dryRun: dryRun, force: force, fromDaemon: true, host: host,
-            mode: force ? .replace : .create, project: global.resolvedProject(), servers: extras)
+            mode: force ? .replace : .create, project: global.resolvedProject(),
+            servers: extra.map { [$0] })
         let result = await CLIRunner.run(json: global.json, bootstrap: !global.noBootstrap) { client in
             try await client.request(
                 .projectInitConfig, params: params, expecting: InitConfigResult.self)
@@ -1902,8 +2125,8 @@ struct Doctor: AsyncParsableCommand {
 
     /** One line of the report. `kind` and `severity` encode as their raw
         values, which are the `--json` contract. */
-    struct Finding: Codable, Equatable {
-        enum Kind: String, Codable {
+    struct Finding: Codable, Equatable, Sendable {
+        enum Kind: String, Codable, Sendable {
             case daemon
             case harnessHook = "harness-hook"
             case installShadow = "install-shadow"
@@ -1921,7 +2144,7 @@ struct Doctor: AsyncParsableCommand {
             case update
         }
 
-        enum Severity: String, Codable {
+        enum Severity: String, Codable, Sendable {
             case error
             case fixed
             case info
@@ -1990,16 +2213,58 @@ struct Doctor: AsyncParsableCommand {
         Finding(detail: "could not remove \(path): \(reason)", kind: .orphanLogDir, severity: .error)
     }
 
+    /** True when `info` pairs this machine's default logs directory with a
+        non-default data directory or socket: that daemon's claim set does not
+        cover the real agent's projects, so its orphan removal would delete
+        another daemon's live log directories. */
+    static func sharesDefaultLogsWithNonDefaultDaemon(
+        info: DaemonInfo,
+        defaultPaths: DirectaPaths = DirectaPaths.fromEnvironment([:])
+    ) -> Bool {
+        guard canonicalProjectPath(info.logsDir) == canonicalProjectPath(defaultPaths.logsDir.path) else {
+            return false
+        }
+        return canonicalProjectPath(info.dataDir) != canonicalProjectPath(defaultPaths.dataDir.path)
+            || canonicalProjectPath(info.socketPath) != canonicalProjectPath(defaultPaths.socketPath)
+    }
+
+    /** Whether the target of this `doctor` run is the machine's LaunchAgent.
+        False when the CLI environment overrides the layout, when the answering
+        daemon reports a non-default data dir or socket, or when a daemon
+        answered whose pid does not match the running LaunchAgent job (e.g. a
+        `--foreground` daemon). True when no daemon answered on the default
+        layout so launchd and jetsam findings still explain why the agent is
+        down. */
+    static func answeringDaemonIsLaunchAgent(
+        agentPid: pid_t?,
+        defaultPaths: DirectaPaths = DirectaPaths.fromEnvironment([:]),
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        info: DaemonInfo?
+    ) -> Bool {
+        guard !DirectaPaths.hasEnvironmentOverride(environment) else { return false }
+        guard let info else { return true }
+        guard
+            canonicalProjectPath(info.dataDir) == canonicalProjectPath(defaultPaths.dataDir.path),
+            canonicalProjectPath(info.socketPath) == canonicalProjectPath(defaultPaths.socketPath)
+        else { return false }
+        guard let agentPid, let daemonPid = pid_t(exactly: info.pid) else { return false }
+        return agentPid == daemonPid
+    }
+
     /** The `orphan-log-dir` findings for one doctor run, against `info`, the
         `daemon.info` fetched when doctor began. Report-only sizes each
         unclaimed directory. `fix` lists them and asks the daemon to remove
         each by name (`removeOrphan`, which sends `logs.removeOrphan`); the
         daemon decides against the claim set it holds at that moment, so a
         project started while doctor ran keeps its directory, and this client
-        never deletes anything itself. A daemon that predates the method gets
-        the report-only findings plus one `error` finding naming the restart. */
+        never deletes anything itself. Refuses `--fix` removal when the daemon
+        shares the default logs dir while running on a non-default data dir or
+        socket. A daemon that predates the method gets the report-only findings
+        plus one `error` finding naming the restart. */
     static func orphanLogDirFindings(
-        fix: Bool, info: DaemonInfo,
+        fix: Bool,
+        info: DaemonInfo,
+        defaultPaths: DirectaPaths = DirectaPaths.fromEnvironment([:]),
         removeOrphan: (String) async throws -> LogsRemoveOrphanResult
     ) async -> [Finding] {
         let paths = DirectaPaths(daemon: info)
@@ -2012,6 +2277,14 @@ struct Doctor: AsyncParsableCommand {
             }
         }
         guard fix else { return reportOnly() }
+        if sharesDefaultLogsWithNonDefaultDaemon(info: info, defaultPaths: defaultPaths) {
+            return [
+                Finding(
+                    detail:
+                        "refused to remove leftover log directories from \(info.logsDir): this daemon shares the default logs directory while running with a non-default data directory or socket, so its claim set may miss another daemon's live projects",
+                    kind: .orphanLogDir, severity: .error)
+            ]
+        }
         var findings: [Finding] = []
         for directory in OrphanProjectLogs.unclaimedDirectories(
             paths: paths, claimedSlugDirs: claimedSlugDirs)
@@ -2059,41 +2332,48 @@ struct Doctor: AsyncParsableCommand {
         }
     }
 
-    func run() async throws {
-        var findings: [Finding] = []
-        let client = CLIRunner.client()
-        let info = try? await client.request(.daemonInfo, params: WireEmpty(), expecting: DaemonInfo.self)
-        let paths = info.map(DirectaPaths.init(daemon:)) ?? DirectaPaths.fromEnvironment()
-        if let info {
-            findings.append(
-                Finding(detail: "v\(info.daemonVersion) pid \(info.pid) on \(info.socketPath)", kind: .daemon, severity: .ok))
-            let livePath = LaunchdAdmin.capturedPath()
-            let storedPath = LaunchdAdmin.readAgentPath(paths: paths)
-            if let daemonPath = info.searchPath, daemonPath != livePath {
-                findings.append(
-                    Finding(
-                        detail: "daemon PATH differs from the current login shell (captured at install; run: directa daemon install)",
-                        kind: .pathStaleness, severity: .warning))
-            }
-            if let storedPath, storedPath != livePath {
-                findings.append(
-                    Finding(
-                        detail: "agent.path differs from the current login shell (run: directa daemon install)",
-                        kind: .pathStaleness, severity: .warning))
-            }
-        } else {
-            findings.append(
-                Finding(detail: "daemon not responding (run: directa daemon status)", kind: .daemon, severity: .error))
+    /** Daemon identity and login-shell PATH staleness findings. */
+    static func daemonAndPathFindings(
+        info: DaemonInfo?,
+        livePath: String,
+        storedPath: String?
+    ) -> [Finding] {
+        guard let info else {
+            return [
+                Finding(detail: "daemon not responding (run: directa daemon status)", kind: .daemon, severity: .error)
+            ]
         }
-        let printed = await LaunchdAdmin.shell(
-            "/bin/launchctl", ["print", "\(LaunchdJobs.guiDomain)/\(LaunchdAdmin.label)"])
-        findings.append(
-            Finding(detail: LaunchdAdmin.launchdState(from: printed), kind: .launchd, severity: .info))
+        var findings = [
+            Finding(detail: "v\(info.daemonVersion) pid \(info.pid) on \(info.socketPath)", kind: .daemon, severity: .ok)
+        ]
+        if let daemonPath = info.searchPath, daemonPath != livePath {
+            findings.append(
+                Finding(
+                    detail: "daemon PATH differs from the current login shell (captured at install; run: directa daemon install)",
+                    kind: .pathStaleness, severity: .warning))
+        }
+        if let storedPath, storedPath != livePath {
+            findings.append(
+                Finding(
+                    detail: "agent.path differs from the current login shell (run: directa daemon install)",
+                    kind: .pathStaleness, severity: .warning))
+        }
+        return findings
+    }
+
+    /** LaunchAgent registration state and jetsam-exit findings. */
+    static func launchdFindings(
+        printed: (status: Int32, output: String),
+        restartBurstCount: Int?
+    ) -> [Finding] {
+        var findings = [
+            Finding(detail: LaunchdAdmin.launchdState(from: printed), kind: .launchd, severity: .info)
+        ]
         if printed.status == 0 {
             let agent = LaunchdJobs.parseJobPrint(printed.output)
             if agent.jetsammed {
                 let runs = agent.runs.map { " (\($0) runs)" } ?? ""
-                let burstDetail = await Self.recentRestartBurstCount(client: client).map {
+                let burstDetail = restartBurstCount.map {
                     ", \($0) daemon restart\($0 == 1 ? "" : "s") in the last 24h"
                 } ?? ""
                 findings.append(
@@ -2103,117 +2383,133 @@ struct Doctor: AsyncParsableCommand {
                         kind: .jetsam, severity: .warning))
             }
         }
-        if let all = try? await client.request(
-            .serverStatus, params: ProjectParams(project: ""), expecting: ServerListResult.self) {
-            var signatureHolders: [String: String] = [:]
-            let staleProjects = Set(all.servers.map(\.project)).filter {
-                !FileManager.default.fileExists(atPath: $0)
+        return findings
+    }
+
+    /** Declared-port collisions across non-stale projects. */
+    static func portCollisionFindings(servers: [ServerStatus], staleProjects: Set<String>) -> [Finding] {
+        /** Host-keyed signatures miss a real collision: two projects on one
+            port under different *.localhost names are different signatures
+            and the same bind. Reported from declared ports, so it lands
+            before anyone tries to start either one. */
+        PortCollision.detect(servers.filter { !staleProjects.contains($0.project) }).map {
+            Finding(detail: $0.detail, kind: .portCollision, severity: .warning)
+        }
+    }
+
+    /** Launchd child jobs whose pid no live supervised server claims. */
+    static func leftoverJobFindings(jobs: [LaunchdJobs.ChildJob], servers: [ServerStatus]) -> [Finding] {
+        let livePids = Set(
+            servers.compactMap { server -> pid_t? in
+                guard let raw = server.pid, let pid = pid_t(exactly: raw), pid > 0 else {
+                    return nil
+                }
+                return pid
+            })
+        let leftover = LaunchdJobs.stale(jobs, keepingPids: livePids).sorted { $0.label < $1.label }
+        guard !leftover.isEmpty else { return [] }
+        let example = leftover[0].label
+        return [
+            Finding(
+                detail:
+                    "\(leftover.count) leftover directa child job\(leftover.count == 1 ? "" : "s") with no live server (a jetsammed daemon never boots them out). Daemon recovery reaps them; to clear one now: launchctl bootout \(LaunchdJobs.guiDomain)/\(example)",
+                kind: .leftoverJob, severity: .warning)
+        ]
+    }
+
+    /** Servers sharing the daemon's jetsam coalition. */
+    static func jetsamCoalitionFindings(
+        daemonPid: pid_t?,
+        servers: [ServerStatus],
+        jetsamID: (pid_t) -> UInt64? = { CoalitionIDs.read(of: $0)?.jetsam }
+    ) -> [Finding] {
+        guard let daemonPid, let daemonJetsam = jetsamID(daemonPid) else { return [] }
+        return servers.compactMap { server in
+            guard let rawPid = server.pid, let childPid = pid_t(exactly: rawPid),
+                let childJetsam = jetsamID(childPid), childJetsam == daemonJetsam
+            else { return nil }
+            return Finding(
+                detail:
+                    "\(server.server) in \(server.project) shares the daemon's jetsam coalition (pid \(childPid)); under memory pressure macOS may kill the daemon instead of this server",
+                kind: .jetsamCoalition, severity: .warning)
+        }
+    }
+
+    /** Host:port signature claims and conflicts across non-stale projects. */
+    static func signatureFindings(servers: [ServerStatus], staleProjects: Set<String>) -> [Finding] {
+        var signatureHolders: [String: String] = [:]
+        var findings: [Finding] = []
+        for server in servers where !staleProjects.contains(server.project) {
+            guard let port = server.declaredPort else { continue }
+            let host = server.url.flatMap { URL(string: $0)?.host } ?? "localhost"
+            let signature = "\(host):\(port)"
+            let holder = "\(server.server) (\(server.project))"
+            if let existing = signatureHolders[signature] {
+                findings.append(
+                    Finding(
+                        detail: "signature \(signature) claimed by both \(existing) and \(holder)",
+                        kind: .signatureConflict, severity: .warning))
+            } else {
+                signatureHolders[signature] = holder
+                findings.append(
+                    Finding(
+                        detail: "\(signature) -> \(holder) [\(server.phase.rawValue)]",
+                        kind: .signature, severity: .info))
             }
-            /** Host-keyed signatures miss a real collision: two projects on one
-                port under different *.localhost names are different signatures
-                and the same bind. Reported from declared ports, so it lands
-                before anyone tries to start either one. */
-            for collision in PortCollision.detect(all.servers.filter { !staleProjects.contains($0.project) }) {
-                findings.append(Finding(detail: collision.detail, kind: .portCollision, severity: .warning))
-            }
-            let livePids = Set(
-                all.servers.compactMap { server -> pid_t? in
-                    guard let raw = server.pid, let pid = pid_t(exactly: raw), pid > 0 else {
-                        return nil
-                    }
-                    return pid
-                })
-            let leftover = LaunchdJobs.stale(LaunchdJobs.loadChildJobs(), keepingPids: livePids)
-                .sorted { $0.label < $1.label }
-            if !leftover.isEmpty {
-                let example = leftover[0].label
+        }
+        return findings
+    }
+
+    /** Stale project findings: report-only warnings, or `project.forget` under `--fix`. */
+    static func staleProjectFindings(
+        fix: Bool,
+        staleProjects: Set<String>,
+        forget: (String) async throws -> ProjectForgetResult
+    ) async -> [Finding] {
+        var findings: [Finding] = []
+        for project in staleProjects.sorted() {
+            if fix {
+                /** `project.forget` runs the same daemon-side teardown the
+                    automatic missing-project sweep uses (stop supervisors,
+                    drop locks/state/registry row/trust, remove the log
+                    directory), bypassing that sweep's elapsed-interval
+                    debounce since the caller asked explicitly for this one
+                    project. No `try?`: a failure here (the project still
+                    exists, or the daemon refused for another reason) is a
+                    real finding, not a silent no-op. */
+                let outcome: Result<ProjectForgetResult, any Error>
+                do {
+                    outcome = .success(try await forget(project))
+                } catch {
+                    outcome = .failure(error)
+                }
+                findings.append(staleProjectFixFinding(project: project, outcome: outcome))
+            } else {
                 findings.append(
                     Finding(
                         detail:
-                            "\(leftover.count) leftover directa child job\(leftover.count == 1 ? "" : "s") with no live server (a jetsammed daemon never boots them out). Daemon recovery reaps them; to clear one now: launchctl bootout \(LaunchdJobs.guiDomain)/\(example)",
-                        kind: .leftoverJob, severity: .warning))
-            }
-            if let daemonPid = info.flatMap({ pid_t(exactly: $0.pid) }),
-                let daemonJetsam = CoalitionIDs.read(of: daemonPid)?.jetsam
-            {
-                for server in all.servers {
-                    guard let rawPid = server.pid, let childPid = pid_t(exactly: rawPid),
-                        let childJetsam = CoalitionIDs.read(of: childPid)?.jetsam,
-                        childJetsam == daemonJetsam
-                    else { continue }
-                    findings.append(
-                        Finding(
-                            detail:
-                                "\(server.server) in \(server.project) shares the daemon's jetsam coalition (pid \(childPid)); under memory pressure macOS may kill the daemon instead of this server",
-                            kind: .jetsamCoalition, severity: .warning))
-                }
-            }
-            for server in all.servers where !staleProjects.contains(server.project) {
-                if let port = server.declaredPort {
-                    let host = server.url.flatMap { URL(string: $0)?.host } ?? "localhost"
-                    let signature = "\(host):\(port)"
-                    let holder = "\(server.server) (\(server.project))"
-                    if let existing = signatureHolders[signature] {
-                        findings.append(
-                            Finding(
-                                detail: "signature \(signature) claimed by both \(existing) and \(holder)",
-                                kind: .signatureConflict, severity: .warning))
-                    } else {
-                        signatureHolders[signature] = holder
-                        findings.append(
-                            Finding(
-                                detail: "\(signature) -> \(holder) [\(server.phase.rawValue)]",
-                                kind: .signature, severity: .info))
-                    }
-                }
-            }
-            findings += Self.portSquatterFindings(
-                servers: all.servers, isListening: { LoopbackProbe.isListening(port: $0) },
-                projectExists: { !staleProjects.contains($0) })
-            for project in staleProjects.sorted() {
-                if fix {
-                    /** `project.forget` runs the same daemon-side teardown the
-                        automatic missing-project sweep uses (stop supervisors,
-                        drop locks/state/registry row/trust, remove the log
-                        directory), bypassing that sweep's elapsed-interval
-                        debounce since the caller asked explicitly for this one
-                        project. No `try?`: a failure here (the project still
-                        exists, or the daemon refused for another reason) is a
-                        real finding, not a silent no-op. */
-                    let outcome: Result<ProjectForgetResult, any Error>
-                    do {
-                        outcome = .success(
-                            try await client.request(
-                                .projectForget, params: ProjectOnlyParams(project: project),
-                                expecting: ProjectForgetResult.self))
-                    } catch {
-                        outcome = .failure(error)
-                    }
-                    findings.append(Self.staleProjectFixFinding(project: project, outcome: outcome))
-                } else {
-                    findings.append(
-                        Finding(
-                            detail:
-                                "\(project) no longer exists on disk (daemon auto-prunes missing projects; doctor --fix forces leftovers)",
-                            kind: .staleProject, severity: .warning))
-                }
+                            "\(project) no longer exists on disk (daemon auto-prunes missing projects; doctor --fix forces leftovers)",
+                        kind: .staleProject, severity: .warning))
             }
         }
-        /** Update check: read the shared cache, refreshing only when stale, so a
-            machine where the menu bar app never runs still learns about a release
-            without doctor hitting the network every time. Silent on failure. */
-        if let update = await UpdateCheck.refreshIfStale(paths: paths), update.updateAvailable {
-            findings.append(
-                Finding(
-                    detail:
-                        "directa \(update.latestVersion) is available (you have \(update.currentVersion)); upgrade with `brew upgrade --cask \(DirectaDistribution.homebrewCaskToken)` or download from \(DirectaDistribution.releasesLatestURL)",
-                    kind: .update, severity: .info))
-        }
+        return findings
+    }
 
-        /** Harness hooks: report only, never repair. directa does not edit a file
-            the user owns, so a drifted hook is surfaced with the exact command to
-            fix it and nothing more. */
-        for adapter in harnessAdapters() {
+    /** Release update availability finding from cached/refreshed check. */
+    static func updateFindings(update: UpdateStatus?) -> [Finding] {
+        guard let update, update.updateAvailable else { return [] }
+        return [
+            Finding(
+                detail:
+                    "directa \(update.latestVersion) is available (you have \(update.currentVersion)); upgrade with `brew upgrade --cask \(DirectaDistribution.homebrewCaskToken)` or download from \(DirectaDistribution.releasesLatestURL)",
+                kind: .update, severity: .info)
+        ]
+    }
+
+    /** Agent-harness hook findings: report only, never repair. */
+    static func harnessHookFindings(adapters: [any HarnessAdapter]) -> [Finding] {
+        var findings: [Finding] = []
+        for adapter in adapters {
             switch adapter.hookState() {
             case .harnessAbsent:
                 break
@@ -2236,33 +2532,107 @@ struct Doctor: AsyncParsableCommand {
                         kind: .harnessHook, severity: .info))
             }
         }
-        /** Shadowed install: a second directa copy (a `make install` in
-            ~/.local/bin, or a foreign /Applications app Homebrew could not
-            replace) shadowing the Homebrew one, so a bare `directa` or the daemon
-            can keep running an old version after an upgrade. Report-only, with
-            the exact cleanup command. */
-        for shadow in InstallShadow.scan() {
-            findings.append(
-                Finding(
-                    detail: "\(shadow.detail) (run: \(shadow.remedy))",
-                    kind: .installShadow, severity: .warning))
+        return findings
+    }
+
+    /** Shadowed-install findings: report only, with exact cleanup commands. */
+    static func installShadowFindings(shadows: [InstallShadow.Finding]) -> [Finding] {
+        shadows.map { shadow in
+            Finding(
+                detail: "\(shadow.detail) (run: \(shadow.remedy))",
+                kind: .installShadow, severity: .warning)
         }
-        /** Log directories a project no longer claims: `ControlServer` removes
-            one when it forgets the project (unregister down to zero servers,
-            the missing-project sweep), and a directory orphaned any other way
-            sits under the logs root until `--fix` or `directa uninstall
-            --purge` removes it. The claimed set comes from the daemon's
-            own `daemon.info` (every registry project plus every project with a
-            resident supervisor), not machine-wide server status: a trusted
-            project mid-edit on an invalid devservers.json, or one whose file
-            was deleted, still claims its log directory even though it has no
-            servers to list. Skipped entirely (never guessed) when talking to a
-            daemon whose `daemon.info` predates `claimedProjects`, for `--fix`
-            too, since an empty claimed set would call every directory a
-            leftover. Runs after the stale-project pass so the scan sees the
-            log directories `project.forget` already removed. */
+    }
+
+    func run() async throws {
+        let client = CLIRunner.client()
+        let environment = ProcessInfo.processInfo.environment
+        let defaultPaths = DirectaPaths.fromEnvironment([:])
+        let info = try? await client.request(.daemonInfo, params: WireEmpty(), expecting: DaemonInfo.self)
+        let paths = info.map(DirectaPaths.init(daemon:)) ?? DirectaPaths.fromEnvironment(environment)
+        let couldBeLaunchAgent =
+            !DirectaPaths.hasEnvironmentOverride(environment)
+            && (info.map {
+                canonicalProjectPath($0.dataDir) == canonicalProjectPath(defaultPaths.dataDir.path)
+                    && canonicalProjectPath($0.socketPath) == canonicalProjectPath(defaultPaths.socketPath)
+            } ?? true)
+
+        /** Run independent slow checks concurrently: login-shell PATH capture
+            (shared by path-staleness and install-shadow), launchctl print,
+            machine-wide status, update cache check, and harness hook scan. */
+        async let livePathTask: String = BlockingLane.system.run { LaunchdAdmin.capturedPath() }
+        async let printedTask: (status: Int32, output: String)? =
+            couldBeLaunchAgent
+            ? await LaunchdAdmin.shell(
+                "/bin/launchctl", ["print", "\(LaunchdJobs.guiDomain)/\(LaunchdAdmin.label)"])
+            : nil
+        async let allServersTask: ServerListResult? =
+            try? await client.request(
+                .serverStatus, params: ProjectParams(project: ""), expecting: ServerListResult.self)
+        async let updateTask: UpdateStatus? = UpdateCheck.refreshIfStale(paths: paths)
+        async let harnessFindingsTask: [Finding] = BlockingLane.system.run {
+            Self.harnessHookFindings(adapters: harnessAdapters())
+        }
+
+        let livePath = await livePathTask
+        let printed = await printedTask
+        let allServers = await allServersTask
+
+        let agentPid = printed.flatMap { $0.status == 0 ? LaunchdJobs.parseJobPrint($0.output).pid : nil }
+        let isLaunchAgent = Self.answeringDaemonIsLaunchAgent(
+            agentPid: agentPid, defaultPaths: defaultPaths, environment: environment, info: info)
+
+        var findings = Self.daemonAndPathFindings(
+            info: info, livePath: livePath, storedPath: LaunchdAdmin.readAgentPath(paths: paths))
+
+        if isLaunchAgent, let printed {
+            let burstCount: Int?
+            if printed.status == 0, LaunchdJobs.parseJobPrint(printed.output).jetsammed {
+                burstCount = await Self.recentRestartBurstCount(client: client)
+            } else {
+                burstCount = nil
+            }
+            findings += Self.launchdFindings(printed: printed, restartBurstCount: burstCount)
+        }
+
+        if let all = allServers {
+            let staleProjects = Set(all.servers.map(\.project)).filter {
+                !FileManager.default.fileExists(atPath: $0)
+            }
+            findings += Self.portCollisionFindings(servers: all.servers, staleProjects: staleProjects)
+            if isLaunchAgent {
+                let childJobs = await BlockingLane.system.run { LaunchdJobs.loadChildJobs() }
+                findings += Self.leftoverJobFindings(jobs: childJobs, servers: all.servers)
+            }
+            findings += Self.jetsamCoalitionFindings(
+                daemonPid: info.flatMap { pid_t(exactly: $0.pid) }, servers: all.servers)
+            findings += Self.signatureFindings(servers: all.servers, staleProjects: staleProjects)
+            let servers = all.servers
+            findings += await BlockingLane.system.run {
+                Self.portSquatterFindings(
+                    servers: servers, isListening: { LoopbackProbe.isListening(port: $0) },
+                    projectExists: { !staleProjects.contains($0) })
+            }
+            findings += await Self.staleProjectFindings(fix: fix, staleProjects: staleProjects) { project in
+                try await client.request(
+                    .projectForget, params: ProjectOnlyParams(project: project),
+                    expecting: ProjectForgetResult.self)
+            }
+        }
+
+        findings += Self.updateFindings(update: await updateTask)
+        findings += await harnessFindingsTask
+        findings += await BlockingLane.system.run {
+            Self.installShadowFindings(shadows: InstallShadow.scan(pathEnv: livePath))
+        }
+
+        /** Log directories a project no longer claims. Runs after the
+            stale-project pass so the scan sees the log directories
+            `project.forget` already removed. */
         if let info, info.claimedProjects != nil {
-            findings += await Self.orphanLogDirFindings(fix: fix, info: info) { name in
+            findings += await Self.orphanLogDirFindings(
+                fix: fix, info: info, defaultPaths: defaultPaths
+            ) { name in
                 try await client.request(
                     .logsRemoveOrphan, params: LogsRemoveOrphanParams(directory: name),
                     expecting: LogsRemoveOrphanResult.self)
@@ -2320,23 +2690,86 @@ struct Uninstall: AsyncParsableCommand {
     @Flag(help: "Also delete directa's data and logs.")
     var purge = false
 
+    @Flag(help: "Hand off running servers instead of draining them (for upgrades that relaunch the agent).")
+    var upgrade = false
+
     struct UninstallResult: Codable {
         var actions: [String]
         var agentOnly: Bool
         var purged: Bool
     }
 
-    func run() async throws {
-        AgentLifecycle.requireDefaultLayout(command: "uninstall", json: global.json)
-        let paths = DirectaPaths.fromEnvironment()
-        var actions: [String] = []
+    /** `--upgrade` requires `--agent-only`: a full uninstall removes directa
+        and will not relaunch a replacement agent to adopt handed-off servers. */
+    static func usageError(agentOnly: Bool, upgrade: Bool) -> WireError? {
+        guard upgrade, !agentOnly else { return nil }
+        return WireError(
+            code: .usage,
+            hint: "run: directa uninstall --agent-only --upgrade",
+            message:
+                "--upgrade is only valid with --agent-only (a full uninstall removes the agent instead of handing off to a replacement)"
+        )
+    }
 
-        /** Agent + launchd job (and any legacy home plist) first. Full uninstall
-            also drops Start at Login. Data purge is last so a failed earlier
-            step cannot leave launch items behind while erasing state. */
-        await LaunchdAdmin.uninstall(loginItem: !agentOnly, paths: paths, purge: false)
+    /** Hands off running servers first when `upgrade` is true, then unregisters
+        the background agent (and Start at Login on full uninstall), and writes
+        the rebind marker after an upgrade uninstall when the daemon was not
+        already stopped on purpose. Pure over its injected effects so the
+        ordering is asserted without touching launchd. */
+    static func uninstallAgent(
+        agentOnly: Bool,
+        upgrade: Bool,
+        wasStopped: Bool = false,
+        handOff: () async -> DaemonHandoffOutcome,
+        uninstall: (_ loginItem: Bool, _ upgrade: Bool) async -> Void,
+        markRebindNeeded: () -> Void = {}
+    ) async -> [String] {
+        var actions: [String] = []
+        if upgrade {
+            if await handOff() == .handedOff {
+                actions.append("handed off running servers to the next daemon")
+            }
+        }
+        await uninstall(!agentOnly, upgrade)
+        if upgrade && !wasStopped {
+            markRebindNeeded()
+        }
         actions.append("unregistered the background agent")
         if !agentOnly { actions.append("unregistered Start at Login") }
+        return actions
+    }
+
+    func run() async throws {
+        if let usage = Self.usageError(agentOnly: agentOnly, upgrade: upgrade) {
+            CLIRunner.fail(usage, json: global.json)
+        }
+        AgentLifecycle.requireDefaultLayout(command: "uninstall", json: global.json)
+        let paths = DirectaPaths.fromEnvironment()
+        let wasStopped = LaunchdAdmin.deliberatelyStopped(paths: paths)
+
+        /** Agent + launchd job (and any legacy home plist) first. On `--upgrade`,
+            hand off running servers before unregistering so the daemon exits
+            without draining them and the upgraded app's daemon adopts them.
+            Full uninstall also drops Start at Login. Data purge is last so a
+            failed earlier step cannot leave launch items behind while erasing
+            state. */
+        var actions = await Self.uninstallAgent(
+            agentOnly: agentOnly,
+            upgrade: upgrade,
+            wasStopped: wasStopped,
+            handOff: { await LaunchdAdmin.handOffRunningDaemon(paths: paths) },
+            uninstall: { loginItem, upgrade in
+                await LaunchdAdmin.uninstall(
+                    loginItem: loginItem, paths: paths, purge: false, upgrade: upgrade)
+            },
+            markRebindNeeded: {
+                do {
+                    try LaunchdAdmin.markAgentRebindNeeded(paths: paths)
+                } catch {
+                    CLIRunner.notice(
+                        "could not write agent rebind marker: \(error.localizedDescription)")
+                }
+            })
 
         if !agentOnly {
             for adapter in harnessAdapters() {
@@ -2471,8 +2904,8 @@ struct DaemonInstall: AsyncParsableCommand {
         do {
             restored = try await LaunchdAdmin.install(
                 daemonBinary: binary, paths: DirectaPaths.fromEnvironment(), forceLegacy: legacy)
-        } catch let error as WireError {
-            CLIRunner.fail(error, json: global.json)
+        } catch {
+            CLIRunner.fail(CLIRunner.wireError(from: error), json: global.json)
         }
         let viaApp = !legacy && LaunchdAdmin.applicationsAppPresent()
         CLIRunner.emit(WireEmpty(), json: global.json) { _ in
@@ -2528,8 +2961,8 @@ struct DaemonStart: AsyncParsableCommand {
                 paths: DirectaPaths.fromEnvironment(),
                 extraDaemonCandidates: [CLISelf.daemonSibling],
                 forceLegacy: legacy)
-        } catch let error as WireError {
-            CLIRunner.fail(error, json: global.json)
+        } catch {
+            CLIRunner.fail(CLIRunner.wireError(from: error), json: global.json)
         }
         CLIRunner.emit(WireEmpty(), json: global.json) { _ in "the daemon is running" }
     }
@@ -2543,7 +2976,11 @@ struct DaemonStop: AsyncParsableCommand {
 
     func run() async throws {
         let client = CLIRunner.client()
-        _ = try? await client.request(.daemonShutdown, params: ShutdownParams(), expecting: WireEmpty.self)
+        do {
+            _ = try await client.request(.daemonShutdown, params: ShutdownParams(), expecting: WireEmpty.self)
+        } catch {
+            CLIRunner.fail(CLIRunner.wireError(from: error), json: global.json)
+        }
         CLIRunner.emit(WireEmpty(), json: global.json) { _ in
             "the daemon is stopping (servers drained; directa daemon start to bring it back)"
         }
@@ -2562,8 +2999,8 @@ struct DaemonRestart: AsyncParsableCommand {
         let bounced: [(project: String, name: String)]
         do {
             bounced = try await LaunchdAdmin.restart(paths: DirectaPaths.fromEnvironment())
-        } catch let error as WireError {
-            CLIRunner.fail(error, json: global.json)
+        } catch {
+            CLIRunner.fail(CLIRunner.wireError(from: error), json: global.json)
         }
         CLIRunner.emit(WireEmpty(), json: global.json) { _ in
             bounced.isEmpty
@@ -2660,10 +3097,10 @@ struct Switch: AsyncParsableCommand {
             CLIRunner.fail(Self.dirtyTreeError(project: project), json: global.json)
         }
         if !noFetch {
-            print("fetching…")
+            Self.progress("fetching…", json: global.json)
             _ = Self.git(["fetch", "origin", "--prune"], in: project)
         }
-        print("stopping servers…")
+        Self.progress("stopping servers…", json: global.json)
         _ = try? await CLIRunner.client().request(
             .groupDown, params: GroupParams(project: project), expecting: GroupResult.self,
             operationTimeoutSeconds: CLIRunner.stopOperationTimeoutSeconds)
@@ -2680,18 +3117,16 @@ struct Switch: AsyncParsableCommand {
                     message: "git switch failed: \(switched.output.trimmingCharacters(in: .whitespacesAndNewlines))"),
                 json: global.json)
         }
-        print("on \(branch)")
+        Self.progress("on \(branch)", json: global.json)
         /** The lifecycle commands about to run come from the NEW branch's
             devservers.json, so validate that file after the checkout, not before.
             A config the daemon would refuse to load must not have its committed
-            argv executed: the previous shape discarded the validated view and
-            re-decoded the raw file, running lifecycle from a config `config
-            check` would reject. */
+            argv executed. */
         let validated: ProjectConfigView?
         do {
             validated = try ProjectConfigLoader.load(project: project)
-        } catch let error as WireError {
-            CLIRunner.fail(error, json: global.json)
+        } catch {
+            CLIRunner.fail(CLIRunner.wireError(from: error), json: global.json)
         }
         if let view = validated, !view.errors.isEmpty {
             CLIRunner.fail(
@@ -2720,22 +3155,13 @@ struct Switch: AsyncParsableCommand {
                 .projectTrust, params: ProjectOnlyParams(project: project),
                 expecting: WireEmpty.self)
         } catch {
-            print(Self.trustRecordingFailedWarning(error))
+            CLIRunner.note(Self.trustRecordingFailedWarning(error))
         }
-        let playbook =
-            validated == nil
-            ? []
-            : (try? JSONCoding.decoder().decode(
-                ProjectFileConfig.self,
-                from: Data(contentsOf: ProjectConfigLoader.configURL(project: project))))?
-                .lifecycle?["switch"] ?? []
+        let playbook = validated?.lifecycle["switch"] ?? []
         for argv in playbook {
             guard let executable = argv.first else { continue }
-            print("lifecycle: \(argv.joined(separator: " "))")
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = argv
-            process.currentDirectoryURL = URL(fileURLWithPath: project)
+            Self.progress("lifecycle: \(argv.joined(separator: " "))", json: global.json)
+            let process = Self.makeLifecycleProcess(argv: argv, project: project, json: global.json)
             do {
                 try process.run()
             } catch {
@@ -2752,7 +3178,7 @@ struct Switch: AsyncParsableCommand {
                     json: global.json)
             }
         }
-        print("bringing servers up…")
+        Self.progress("bringing servers up…", json: global.json)
         let result = await CLIRunner.run(json: global.json, bootstrap: !global.noBootstrap) { client in
             try await client.request(
                 .groupUp,
@@ -2765,9 +3191,20 @@ struct Switch: AsyncParsableCommand {
                 ? "switched to \(branch) (no servers registered)"
                 : CLIRunner.describeGroup(r.results)
         }
-        if result.results.contains(where: { $0.reason != nil }) {
-            Foundation.exit(1)
+        if let status = CLIRunner.shortfallExitStatus(for: result.results) {
+            Foundation.exit(status)
         }
+    }
+
+    static func makeLifecycleProcess(argv: [String], project: String, json: Bool) -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = argv
+        process.currentDirectoryURL = URL(fileURLWithPath: project)
+        if json {
+            process.standardOutput = FileHandle.standardError
+        }
+        return process
     }
 
     /** Refuses a dirty tree. The hint shows what is dirty; the message says
@@ -2794,6 +3231,11 @@ struct Switch: AsyncParsableCommand {
 
     static func git(_ arguments: [String], in project: String) -> (status: Int32, output: String) {
         LaunchdAdmin.shell("/usr/bin/git", ["-C", project] + arguments)
+    }
+
+    static func progress(_ text: String, json: Bool, write: (String) -> Void = CLIRunner.note) {
+        guard !json else { return }
+        write(text)
     }
 
     /** Printed when the daemon could not durably record trust for this
@@ -3019,14 +3461,14 @@ enum LockNotice {
     a file beyond it is missed; a single file is hashed whole at any size. It
     never names which process wrote. */
 enum LockIdentityVerdict: Equatable {
-    case fault(WireError)
     case note(String)
     case silent
 
-    /** A declarer left running (the default) holds the old file open, so any
-        change to the locked state during the hold is not durable whatever the
-        command reported. Under `--pause`, with the declarers stopped, the same
-        change is the entire point, so it is a note. */
+    /** A declarer left running (the default) holds the state open, so any
+        change to the locked state during the hold is warned on stderr without
+        overriding the command's exit status. Under `--pause`, with the
+        declarers stopped, the same change is the entire point, so it is a
+        plain note. */
     static func of(
         after: ResourceIdentity, before: ResourceIdentity, live: [String], resource: String,
         statePath: String
@@ -3053,13 +3495,10 @@ enum LockIdentityVerdict: Equatable {
             )
         }
         let servers = live.sorted()
-        return .fault(
-            WireError(
-                code: .resourceMutated,
-                hint: "run: directa lock \(ShellWord.argument(resource)) --pause -- <command>",
-                message:
-                    "resource '\(resource)' state at \(statePath) changed (\(described)) while \(servers.joined(separator: ", ")) stayed running. \(servers.count == 1 ? "That server holds" : "Those servers hold") the old state open and can write cached pages back over the change, so what is on disk is not what the command wrote."
-            ))
+        let subject = servers.count == 1 ? "That server holds" : "Those servers hold"
+        return .note(
+            "directa lock: warning: '\(resource)' state at \(statePath) changed (\(described)) while \(servers.joined(separator: ", ")) stayed running. \(subject) the state open; if this command wrote to it, rerun with --pause (directa lock \(ShellWord.argument(resource)) --pause -- <command>)."
+        )
     }
 
     private static func describe(_ change: ResourceChange) -> String {
@@ -3233,11 +3672,6 @@ struct Lock: AsyncParsableCommand {
             CLIRunner.note("directa lock: resuming \(name)…")
         }
         switch verdict {
-        case .fault(let error):
-            /** A failing command keeps its own status: never swallow that. A
-                clean command that silently lost its work exits 1. */
-            CLIRunner.emitFailure(error, json: global.json)
-            Foundation.exit(commandStatus == 0 ? 1 : commandStatus)
         case .note(let text):
             CLIRunner.note(text)
         case .silent:

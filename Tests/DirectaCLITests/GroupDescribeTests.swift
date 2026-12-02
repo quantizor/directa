@@ -87,4 +87,33 @@ import Testing
     @Test func anEmptyGroupPrintsNothing() {
         #expect(CLIRunner.describeGroup([]) == "")
     }
+
+    @Test func shortfallExitStatusReturns75OnlyWhenEveryShortfallIsAStartingTimeout() {
+        let ok = EnsureResult(server: Self.status("web", .running, pid: 10))
+        let startingTimeout = EnsureResult(reason: .timeout, server: Self.status("api", .starting, pid: 11))
+        let startingTimeout2 = EnsureResult(reason: .timeout, server: Self.status("worker", .starting, pid: 12))
+        let runningTimeout = EnsureResult(reason: .timeout, server: Self.status("api", .running, pid: 13))
+        let unhealthyTimeout = EnsureResult(reason: .timeout, server: Self.status("api", .unhealthy, pid: 14))
+        let crashed = EnsureResult(reason: .crashed, server: Self.status("db", .crashed))
+        let failed = EnsureResult(reason: .failed, server: Self.status("db", .failed))
+        let stopped = EnsureResult(reason: .stopped, server: Self.status("db", .stopped))
+
+        #expect(CLIRunner.shortfallExitStatus(for: []) == nil)
+        #expect(CLIRunner.shortfallExitStatus(for: [ok]) == nil)
+        #expect(CLIRunner.shortfallExitStatus(for: startingTimeout) == 75)
+        #expect(CLIRunner.shortfallExitStatus(for: [ok, startingTimeout]) == 75)
+        #expect(CLIRunner.shortfallExitStatus(for: [startingTimeout, startingTimeout2]) == 75)
+
+        #expect(CLIRunner.shortfallExitStatus(for: [startingTimeout, crashed]) == 1)
+        #expect(CLIRunner.shortfallExitStatus(for: [startingTimeout, failed]) == 1)
+        #expect(CLIRunner.shortfallExitStatus(for: [startingTimeout, runningTimeout]) == 1)
+        #expect(CLIRunner.shortfallExitStatus(for: runningTimeout) == 1)
+        #expect(CLIRunner.shortfallExitStatus(for: unhealthyTimeout) == 1)
+        #expect(CLIRunner.shortfallExitStatus(for: crashed) == 1)
+        #expect(CLIRunner.shortfallExitStatus(for: failed) == 1)
+        #expect(CLIRunner.shortfallExitStatus(for: stopped) == 1)
+
+        #expect(CLIRunner.shortfallExitStatus(for: startingTimeout, condition: .healthy) == 75)
+        #expect(CLIRunner.shortfallExitStatus(for: startingTimeout, condition: .stopped) == 1)
+    }
 }

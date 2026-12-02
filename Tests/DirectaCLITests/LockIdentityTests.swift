@@ -14,41 +14,35 @@ import Testing
     private let file = ResourceIdentity(
         bytes: 10, digest: "aaa", entryCount: 1, inode: "1:2", kind: .file)
 
-    @Test func changedWithALiveServerIsAFault() throws {
+    @Test func changedWithALiveServerIsAWarningNote() throws {
         let after = ResourceIdentity(
             bytes: 10, digest: "aaa", entryCount: 1, inode: "1:9", kind: .file)
         let verdict = LockIdentityVerdict.of(
             after: after, before: file, live: ["db"], resource: "d1",
             statePath: "/p/state")
-        guard case .fault(let error) = verdict else {
-            Issue.record("expected a fault, got \(verdict)")
-            return
-        }
-        #expect(error.code == .resourceMutated)
         #expect(
-            error.message
-                == "resource 'd1' state at /p/state changed (it was replaced) while db stayed running. That server holds the old state open and can write cached pages back over the change, so what is on disk is not what the command wrote."
-        )
-        #expect(error.hint == "run: directa lock d1 --pause -- <command>")
+            verdict
+                == .note(
+                    "directa lock: warning: 'd1' state at /p/state changed (it was replaced) while db stayed running. That server holds the state open; if this command wrote to it, rerun with --pause (directa lock d1 --pause -- <command>)."
+                ))
     }
 
-    @Test func theFaultNamesEveryLiveServerSortedAndHintsPause() throws {
+    @Test func theWarningNamesEveryLiveServerSortedAndHintsPause() throws {
         let after = ResourceIdentity(
             bytes: 11, digest: "bbb", entryCount: 1, inode: "1:2", kind: .file)
         let verdict = LockIdentityVerdict.of(
             after: after, before: file, live: ["web", "db"], resource: "d1", statePath: "/p/s")
-        guard case .fault(let error) = verdict else {
-            Issue.record("expected a fault")
+        guard case .note(let text) = verdict else {
+            Issue.record("expected a warning note, got \(verdict)")
             return
         }
-        #expect(error.hint == "run: directa lock d1 --pause -- <command>")
-        /** Plural subject when more than one server stayed up, listed sorted. */
-        #expect(error.message.contains("while db, web stayed running"))
-        #expect(error.message.contains("Those servers hold the old state open"))
+        #expect(text.contains("while db, web stayed running"))
+        #expect(text.contains("Those servers hold the state open"))
+        #expect(text.contains("directa lock d1 --pause -- <command>"))
     }
 
     /** With the declarers stopped (`--pause`) a change is the entire point, so
-        it is information rather than a fault. */
+        it is information rather than a warning. */
     @Test func changedWithNothingRunningIsANote() {
         let after = ResourceIdentity(
             bytes: 12, digest: "ccc", entryCount: 1, inode: "1:2", kind: .file)
@@ -72,21 +66,21 @@ import Testing
         let gone = ResourceIdentity(kind: .missing)
         let verdict = LockIdentityVerdict.of(
             after: gone, before: file, live: ["db"], resource: "d1", statePath: "/p/s")
-        guard case .fault(let error) = verdict else {
-            Issue.record("expected a fault")
+        guard case .note(let text) = verdict else {
+            Issue.record("expected a warning note, got \(verdict)")
             return
         }
-        #expect(error.message.contains("(it was removed)"))
+        #expect(text.contains("(it was removed)"))
     }
 
     @Test func aCreatedResourceWithALiveServerReadsAsCreated() throws {
         let verdict = LockIdentityVerdict.of(
             after: file, before: ResourceIdentity(kind: .missing), live: ["db"], resource: "d1",
             statePath: "/p/s")
-        guard case .fault(let error) = verdict else {
-            Issue.record("expected a fault")
+        guard case .note(let text) = verdict else {
+            Issue.record("expected a warning note, got \(verdict)")
             return
         }
-        #expect(error.message.contains("(it was created)"))
+        #expect(text.contains("(it was created)"))
     }
 }

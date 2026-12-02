@@ -84,7 +84,7 @@ public struct DeepLinkRunner: Sendable {
         case .ensure:
             let result = try await daemon.ensure(
                 EnsureParams(name: link.server, project: project, timeoutSeconds: 60))
-            let detail = result.reason.map { "fell short: \($0.rawValue)" } ?? result.server.phase.rawValue
+            let detail = Self.ensureDetail(result, server: link.server)
             return DeepLinkRunResult(verb: .ensure, projectPath: project, detail: detail)
         case .stop:
             let result = try await daemon.stop(
@@ -157,6 +157,26 @@ public struct DeepLinkRunner: Sendable {
                 code: .internalError, message: "server '\(server.server)' has an unparseable URL '\(raw)'")
         }
         return url
+    }
+
+    /** What a timeout that caught the server still starting says: it is not
+        failed, and the command that keeps waiting. Nil for every other
+        outcome. Shared by the CLI and deep-link notifications so both carry
+        the same wording. */
+    public static func stillStartingNote(_ result: EnsureResult, server: String) -> String? {
+        guard result.reason == .timeout, result.server.phase == .starting else { return nil }
+        return "still starting, not failed; to keep waiting: directa wait \(ShellWord.argument(server)) --timeout <seconds>"
+    }
+
+    /** Detail text for an `ensure` deep link: the resulting phase on success,
+        or the shortfall reason with `stillStartingNote` when a timeout caught
+        the server mid-start. */
+    static func ensureDetail(_ result: EnsureResult, server: String) -> String {
+        guard let reason = result.reason else { return result.server.phase.rawValue }
+        if let note = stillStartingNote(result, server: server) {
+            return "fell short: \(reason.rawValue) (\(note))"
+        }
+        return "fell short: \(reason.rawValue)"
     }
 
     /** A copy-to-clipboard rendering of the why chain: root cause first, then each

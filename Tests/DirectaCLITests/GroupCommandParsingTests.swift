@@ -69,4 +69,36 @@ import Testing
         let request = Down.request(name: nil, project: "/p")
         #expect(request == .group(GroupParams(project: "/p")))
     }
+
+    @Test func ensureParsesWithOrWithoutAServerName() throws {
+        #expect(try Ensure.parse([]).name == nil)
+        #expect(try Ensure.parse(["web"]).name == "web")
+    }
+
+    @Test func bareEnsureDefaultsToTheSoleServerAndFailsClearlyOtherwise() {
+        func status(_ name: String) -> ServerStatus {
+            ServerStatus(logPath: "/logs/\(name)", phase: .stopped, project: "/p", server: name)
+        }
+        #expect(Ensure.resolveSingleServer(from: [status("web")], project: "/p") == .success("web"))
+
+        let empty = Ensure.resolveSingleServer(from: [], project: "/p")
+        #expect(
+            empty
+                == .failure(
+                    WireError(
+                        code: .usage,
+                        hint: "run: directa register --name <name> -- <command>",
+                        message: "no servers configured or registered for /p")))
+
+        let multiple = Ensure.resolveSingleServer(from: [status("web"), status("api")], project: "/p")
+        #expect(
+            multiple
+                == .failure(
+                    WireError(
+                        code: .usage,
+                        hint: "run: directa ensure api",
+                        message:
+                            "directa ensure needs a server name when a project defines more than one (available: api, web); or run directa up for the whole project"
+                    )))
+    }
 }

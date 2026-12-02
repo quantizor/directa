@@ -37,10 +37,4 @@ public enum AgentRebindPolicy {
         if rebindNeeded { return true }
         return !deliberatelyStopped
     }
-
-    /** After a brief hello miss on a rebind, skip the throttle wait and
-        re-register immediately. */
-    public static func shouldForceReregisterAfterHelloMiss(rebindNeeded: Bool) -> Bool {
-        rebindNeeded
-    }
 }

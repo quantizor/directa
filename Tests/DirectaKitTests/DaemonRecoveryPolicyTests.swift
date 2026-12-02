@@ -18,6 +18,10 @@ import Testing
             try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
         let exitTimeOut = try #require(parsed["ExitTimeOut"] as? Int)
         #expect(exitTimeOut <= 60)
+        let env = try #require(parsed["EnvironmentVariables"] as? [String: String])
+        let plistPath = try #require(env["PATH"])
+        #expect(!plistPath.isEmpty)
+        #expect(LaunchdAdmin.readAgentPath(paths: paths) == plistPath)
     }
 }
 
@@ -38,13 +42,6 @@ import Testing
         #expect(
             AgentRebindPolicy.shouldRegisterAtLaunch(
                 deliberatelyStopped: false, rebindNeeded: true) == true)
-    }
-
-    @Test func forceReregisterOnlyWhenRebindMarked() {
-        #expect(
-            AgentRebindPolicy.shouldForceReregisterAfterHelloMiss(rebindNeeded: true))
-        #expect(
-            !AgentRebindPolicy.shouldForceReregisterAfterHelloMiss(rebindNeeded: false))
     }
 
     @Test(.temporaryTree) func rebindMarkerRoundTrip() throws {

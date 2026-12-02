@@ -263,4 +263,37 @@ import Testing
     @Test func anUnreadableFileIsInexactRatherThanEmptyDigested() throws {
         #expect(DirectaPaths.hashHex(contentsOf: "/nonexistent/directa/never") == nil)
     }
+
+    @Test func sqliteShmSidecarChangesAreIgnoredWhileWalWritesAreDetected() throws {
+        let dir = try scratch()
+        let db = dir.appending(path: "db.sqlite")
+        try Data("base".utf8).write(to: db)
+        let before = ResourceFingerprint.capture(path: dir.path)
+
+        let shm = dir.appending(path: "db.sqlite-shm")
+        try Data("shm-bytes".utf8).write(to: shm)
+        let afterShmCreate = ResourceFingerprint.capture(path: dir.path)
+        #expect(ResourceFingerprint.compare(after: afterShmCreate, before: before) == .unchanged)
+
+        try Data("shm-updated-longer".utf8).write(to: shm)
+        let afterShmWrite = ResourceFingerprint.capture(path: dir.path)
+        #expect(ResourceFingerprint.compare(after: afterShmWrite, before: before) == .unchanged)
+
+        let wal = dir.appending(path: "db.sqlite-wal")
+        try Data("wal-frame".utf8).write(to: wal)
+        let afterWalWrite = ResourceFingerprint.capture(path: dir.path)
+        #expect(ResourceFingerprint.compare(after: afterWalWrite, before: before) != .unchanged)
+    }
+
+    @Test func touchingMtimeWithoutChangingContentsDoesNotChangeDirectoryFingerprint() throws {
+        let dir = try scratch()
+        let file = dir.appending(path: "db.sqlite")
+        try Data("steady".utf8).write(to: file)
+        let before = ResourceFingerprint.capture(path: dir.path)
+
+        let later = Date().addingTimeInterval(60)
+        try FileManager.default.setAttributes([.modificationDate: later], ofItemAtPath: file.path)
+        let after = ResourceFingerprint.capture(path: dir.path)
+        #expect(ResourceFingerprint.compare(after: after, before: before) == .unchanged)
+    }
 }

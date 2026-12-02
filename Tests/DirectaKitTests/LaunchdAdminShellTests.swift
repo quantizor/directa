@@ -527,4 +527,67 @@ import os
         let error = await #expect(throws: WireError.self) { try await restart(script) }
         #expect(error?.hint == "run: directa daemon install")
     }
+
+    @Test func handoffUsesShortResponseTimeout() {
+        #expect(LaunchdAdmin.handoffResponseTimeoutSeconds == 5)
+    }
+
+    @Test func uninstallUpgradeSkipsDrainingShutdownWhilePlainUninstallDrains() async throws {
+        let dir = try TemporaryTree.path(named: "uninstall-effects")
+        let paths = DirectaPaths(dataDir: dir, logsDir: dir.appending(path: "logs"))
+        let events = OSAllocatedUnfairLock(initialState: [String]())
+        let effects = LaunchdAdmin.UninstallEffects(
+            applicationsAppPresent: { true },
+            bootout: { events.withLock { $0.append("bootout") } },
+            removePlist: { events.withLock { $0.append("removePlist") } },
+            requestAppAgentUnregister: { events.withLock { $0.append("unregisterAgent") } },
+            requestAppLaunchItemsUnregister: { events.withLock { $0.append("unregisterAll") } },
+            requestShutdown: { events.withLock { $0.append("shutdown") } },
+            waitUntilAgentUnloaded: { events.withLock { $0.append("waitUnloaded") } })
+
+        await LaunchdAdmin.uninstall(
+            effects: effects, loginItem: false, paths: paths, purge: false, upgrade: true)
+        #expect(
+            events.withLock { $0 } == ["unregisterAgent", "waitUnloaded", "bootout", "removePlist"])
+
+        events.withLock { $0.removeAll() }
+        await LaunchdAdmin.uninstall(
+            effects: effects, loginItem: true, paths: paths, purge: false, upgrade: false)
+        #expect(
+            events.withLock { $0 }
+                == ["shutdown", "unregisterAll", "waitUnloaded", "bootout", "removePlist"])
+    }
+
+    @Test func attemptBootstrapHonorsRebindOverDeliberateStopAndClearsBothMarkers() async throws {
+        let dir = try TemporaryTree.path(named: "bootstrap-rebind")
+        let paths = DirectaPaths(dataDir: dir, logsDir: dir.appending(path: "logs"))
+        try FileManager.default.createDirectory(at: paths.dataDir, withIntermediateDirectories: true)
+        try AtomicFile.write(Data(), to: paths.stoppedIntentFile)
+
+        let started = OSAllocatedUnfairLock(initialState: 0)
+        let skipped = await LaunchdAdmin.attemptBootstrap(paths: paths, environment: [:]) {
+            started.withLock { $0 += 1 }
+        }
+        #expect(!skipped)
+        #expect(started.withLock { $0 } == 0)
+        #expect(LaunchdAdmin.deliberatelyStopped(paths: paths))
+
+        try LaunchdAdmin.markAgentRebindNeeded(paths: paths)
+        let failedStart = await LaunchdAdmin.attemptBootstrap(paths: paths, environment: [:]) {
+            started.withLock { $0 += 1 }
+            throw WireError(code: .daemonUnreachable, message: "not up yet")
+        }
+        #expect(!failedStart)
+        #expect(started.withLock { $0 } == 1)
+        #expect(LaunchdAdmin.deliberatelyStopped(paths: paths))
+        #expect(LaunchdAdmin.agentRebindNeeded(paths: paths))
+
+        let succeeded = await LaunchdAdmin.attemptBootstrap(paths: paths, environment: [:]) {
+            started.withLock { $0 += 1 }
+        }
+        #expect(succeeded)
+        #expect(started.withLock { $0 } == 2)
+        #expect(!LaunchdAdmin.deliberatelyStopped(paths: paths))
+        #expect(!LaunchdAdmin.agentRebindNeeded(paths: paths))
+    }
 }

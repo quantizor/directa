@@ -1,3 +1,4 @@
+import ArgumentParser
 import DirectaKit
 import DirectaTestSupport
 import Foundation
@@ -58,6 +59,120 @@ import Testing
         for url in fixture.everything {
             #expect(!FileManager.default.fileExists(atPath: url.path), "\(url.path)")
         }
+    }
+
+    @Test func cliRunnerWrapsArbitraryErrorsAsInternalWireErrors() {
+        struct SampleError: Error, CustomStringConvertible {
+            var description: String { "disk full" }
+        }
+        let wire = WireError(code: .daemonUnreachable, hint: "h", message: "down")
+        #expect(CLIRunner.wireError(from: wire) == wire)
+        let wrapped = CLIRunner.wireError(from: SampleError())
+        #expect(wrapped.code == .internalError)
+        #expect(wrapped.message == "disk full")
+    }
+
+    @Test func uninstallUpgradeFlagRequiresAgentOnlyAndHandsOffBeforeUnregistering() async throws {
+        let parsed = try Uninstall.parse(["--agent-only", "--upgrade", "--json"])
+        #expect(parsed.agentOnly)
+        #expect(parsed.upgrade)
+        #expect(Uninstall.usageError(agentOnly: true, upgrade: true) == nil)
+
+        let invalid = try #require(Uninstall.usageError(agentOnly: false, upgrade: true))
+        #expect(invalid.code == .usage)
+        #expect(invalid.hint == "run: directa uninstall --agent-only --upgrade")
+
+        var upgradeLog: [String] = []
+        let upgradeActions = await Uninstall.uninstallAgent(
+            agentOnly: true,
+            upgrade: true,
+            wasStopped: false,
+            handOff: {
+                upgradeLog.append("handoff")
+                return .handedOff
+            },
+            uninstall: { loginItem, upgrade in
+                upgradeLog.append("uninstall(loginItem:\(loginItem),upgrade:\(upgrade))")
+            },
+            markRebindNeeded: {
+                upgradeLog.append("rebind")
+            })
+        #expect(upgradeLog == ["handoff", "uninstall(loginItem:false,upgrade:true)", "rebind"])
+        #expect(
+            upgradeActions == [
+                "handed off running servers to the next daemon",
+                "unregistered the background agent",
+            ])
+
+        var stoppedUpgradeLog: [String] = []
+        _ = await Uninstall.uninstallAgent(
+            agentOnly: true,
+            upgrade: true,
+            wasStopped: true,
+            handOff: {
+                stoppedUpgradeLog.append("handoff")
+                return .nothingRunning
+            },
+            uninstall: { loginItem, upgrade in
+                stoppedUpgradeLog.append("uninstall(loginItem:\(loginItem),upgrade:\(upgrade))")
+            },
+            markRebindNeeded: {
+                stoppedUpgradeLog.append("rebind")
+            })
+        #expect(stoppedUpgradeLog == ["handoff", "uninstall(loginItem:false,upgrade:true)"])
+
+        var plainLog: [String] = []
+        let plainActions = await Uninstall.uninstallAgent(
+            agentOnly: true,
+            upgrade: false,
+            wasStopped: false,
+            handOff: {
+                plainLog.append("handoff")
+                return .handedOff
+            },
+            uninstall: { loginItem, upgrade in
+                plainLog.append("uninstall(loginItem:\(loginItem),upgrade:\(upgrade))")
+            },
+            markRebindNeeded: {
+                plainLog.append("rebind")
+            })
+        #expect(plainLog == ["uninstall(loginItem:false,upgrade:false)"])
+        #expect(plainActions == ["unregistered the background agent"])
+
+        var fullLog: [String] = []
+        let fullActions = await Uninstall.uninstallAgent(
+            agentOnly: false,
+            upgrade: false,
+            wasStopped: false,
+            handOff: {
+                fullLog.append("handoff")
+                return .handedOff
+            },
+            uninstall: { loginItem, upgrade in
+                fullLog.append("uninstall(loginItem:\(loginItem),upgrade:\(upgrade))")
+            },
+            markRebindNeeded: {
+                fullLog.append("rebind")
+            })
+        #expect(fullLog == ["uninstall(loginItem:true,upgrade:false)"])
+        #expect(fullActions == ["unregistered the background agent", "unregistered Start at Login"])
+    }
+
+    @Test func deliberateStopErrorStandsDownWhenRebindMarkerIsPresent() throws {
+        let dir = try TemporaryTree.path(named: "cli-stop-rebind")
+        let paths = DirectaPaths(dataDir: dir, logsDir: dir.appending(path: "logs"))
+        try FileManager.default.createDirectory(at: paths.dataDir, withIntermediateDirectories: true)
+
+        #expect(CLIRunner.deliberateStopError(paths: paths) == nil)
+
+        try AtomicFile.write(Data(), to: paths.stoppedIntentFile)
+        let stoppedError = try #require(CLIRunner.deliberateStopError(paths: paths))
+        #expect(stoppedError.code == .daemonUnreachable)
+        #expect(stoppedError.message == CLINotice.daemonDeliberatelyStopped)
+        #expect(stoppedError.hint == "run: directa daemon start")
+
+        try LaunchdAdmin.markAgentRebindNeeded(paths: paths)
+        #expect(CLIRunner.deliberateStopError(paths: paths) == nil)
     }
 
     private struct Fixture {

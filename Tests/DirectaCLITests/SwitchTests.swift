@@ -18,4 +18,29 @@ import Testing
         #expect(warning.contains("trust was not recorded for this project"))
         #expect(warning.contains("run: directa trust"))
     }
+
+    @Test func progressRoutesToWriterInHumanModeAndStaysSilentUnderJson() {
+        var humanLines: [String] = []
+        Switch.progress("fetching…", json: false, write: { humanLines.append($0) })
+        Switch.progress("on main", json: false, write: { humanLines.append($0) })
+        #expect(humanLines == ["fetching…", "on main"])
+
+        var jsonLines: [String] = []
+        Switch.progress("fetching…", json: true, write: { jsonLines.append($0) })
+        Switch.progress("on main", json: true, write: { jsonLines.append($0) })
+        #expect(jsonLines.isEmpty)
+    }
+
+    @Test func lifecycleProcessRoutesStdoutToStderrUnderJson() {
+        let jsonProcess = Switch.makeLifecycleProcess(
+            argv: ["npm", "install"], project: "/tmp/project", json: true)
+        #expect(jsonProcess.executableURL == URL(fileURLWithPath: "/usr/bin/env"))
+        #expect(jsonProcess.arguments == ["npm", "install"])
+        #expect(jsonProcess.currentDirectoryURL?.path == "/tmp/project")
+        #expect((jsonProcess.standardOutput as? FileHandle) === FileHandle.standardError)
+
+        let humanProcess = Switch.makeLifecycleProcess(
+            argv: ["npm", "install"], project: "/tmp/project", json: false)
+        #expect((humanProcess.standardOutput as? FileHandle) === FileHandle.standardOutput)
+    }
 }

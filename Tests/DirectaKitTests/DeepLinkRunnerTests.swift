@@ -87,14 +87,44 @@ private actor RecordingEffects: DeepLinkEffects {
         #expect(result == DeepLinkRunResult(verb: .ensure, projectPath: "/Users/x/code/myproj", detail: "running"))
     }
 
-    @Test func ensureReportsFellShort() async throws {
+    @Test func ensureReportsFellShortWithStillStartingNoteOnStartingTimeout() async throws {
         let daemon = MockDaemon(
             ensureResult: EnsureResult(
                 reason: .timeout,
                 server: ServerStatus(logPath: "", phase: .starting, project: "/Users/x/code/myproj", server: "cms")))
         let result = try await runner(daemon, RecordingEffects()).run(
             DeepLink(verb: .ensure, projectSlug: "myproj", server: "cms"))
-        #expect(result.detail == "fell short: timeout")
+        #expect(
+            result.detail
+                == "fell short: timeout (still starting, not failed; to keep waiting: directa wait cms --timeout <seconds>)"
+        )
+    }
+
+    @Test func ensureReportsPlainFellShortForNonStartingShortfalls() async throws {
+        let crashed = MockDaemon(
+            ensureResult: EnsureResult(
+                reason: .crashed,
+                server: ServerStatus(logPath: "", phase: .crashed, project: "/Users/x/code/myproj", server: "cms")))
+        let crashedResult = try await runner(crashed, RecordingEffects()).run(
+            DeepLink(verb: .ensure, projectSlug: "myproj", server: "cms"))
+        #expect(crashedResult.detail == "fell short: crashed")
+
+        let runningTimeout = MockDaemon(
+            ensureResult: EnsureResult(
+                reason: .timeout,
+                server: ServerStatus(logPath: "", phase: .running, project: "/Users/x/code/myproj", server: "cms")))
+        let runningResult = try await runner(runningTimeout, RecordingEffects()).run(
+            DeepLink(verb: .ensure, projectSlug: "myproj", server: "cms"))
+        #expect(runningResult.detail == "fell short: timeout")
+    }
+
+    @Test func stillStartingNoteQuotesUnsafeServerNames() {
+        let result = EnsureResult(
+            reason: .timeout,
+            server: ServerStatus(logPath: "", phase: .starting, project: "/p", server: "my app;x"))
+        #expect(
+            DeepLinkRunner.stillStartingNote(result, server: "my app;x")
+                == "still starting, not failed; to keep waiting: directa wait 'my app;x' --timeout <seconds>")
     }
 
     @Test func stopReportsPhase() async throws {
