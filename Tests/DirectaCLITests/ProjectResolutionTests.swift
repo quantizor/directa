@@ -138,4 +138,49 @@ import Testing
         let deep = try directory(base.appending(path: "a/b"))
         #expect(GlobalOptions.resolveProject(from: deep.path) == deep.path)
     }
+
+    @Test func explicitProjectRequiresExistenceByDefaultAndAllowsVanishedAbsolutePathsWhenOptedIn() throws {
+        let base = try makeBase()
+        defer { try? FileManager.default.removeItem(at: base) }
+        let existing = try directory(base.appending(path: "live"))
+        let gone = base.appending(path: "removed-worktree")
+        let regularFile = base.appending(path: "plain-file")
+        try Data().write(to: regularFile)
+
+        #expect(GlobalOptions.resolveExplicitProject(existing.path, allowMissing: false) == .success(existing.path))
+        #expect(GlobalOptions.resolveExplicitProject(existing.path, allowMissing: true) == .success(existing.path))
+
+        if case .failure(let error) = GlobalOptions.resolveExplicitProject(gone.path, allowMissing: false) {
+            #expect(error.code == .usage)
+        } else {
+            Issue.record("expected missing directory to be refused when allowMissing is false")
+        }
+
+        #expect(GlobalOptions.resolveExplicitProject(gone.path, allowMissing: true) == .success(gone.path))
+
+        /** A symlinked ancestor still canonicalizes cleanly even after the leaf vanished. */
+        let symlink = base.appending(path: "alias")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: existing)
+        let vanishedThroughLink = symlink.appending(path: "deleted-wt").path
+        #expect(
+            GlobalOptions.resolveExplicitProject(vanishedThroughLink, allowMissing: true)
+                == .success(existing.appending(path: "deleted-wt").path))
+
+        /** A bare nonexistent relative name (like `--project myproj`) is still
+            refused even when allowMissing is true, preventing phantom stops. */
+        if case .failure(let error) = GlobalOptions.resolveExplicitProject(
+            "directa-no-such-project", allowMissing: true)
+        {
+            #expect(error.code == .usage)
+        } else {
+            Issue.record("expected bare nonexistent relative name to remain refused")
+        }
+
+        /** An existing regular file is never accepted as a project directory. */
+        if case .failure(let error) = GlobalOptions.resolveExplicitProject(regularFile.path, allowMissing: true) {
+            #expect(error.code == .usage)
+        } else {
+            Issue.record("expected existing regular file to be refused")
+        }
+    }
 }

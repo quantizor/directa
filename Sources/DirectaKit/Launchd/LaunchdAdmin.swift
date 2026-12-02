@@ -133,12 +133,6 @@ public enum LaunchdAdmin {
         try? FileManager.default.removeItem(at: paths.agentRebindFile)
     }
 
-    /** True when launchd has the job but is waiting out ThrottleInterval
-        (`minimum runtime` defaults to 10s) after a failed spawn. */
-    public static func agentSpawnScheduled() -> Bool {
-        LaunchdJobs.loadAgentStatus()?.state?.contains("spawn scheduled") == true
-    }
-
     public static func pollHello(paths: DirectaPaths, timeoutSeconds: Double = 5) async throws {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         var lastError: Error = WireError(code: .daemonUnreachable, message: "daemon never answered")
@@ -183,36 +177,43 @@ public enum LaunchdAdmin {
 
     /** Auto-bootstrap: only against the default layout (never under
         `DirectaPaths.hasEnvironmentOverride`, since the agent does not run that
-        layout's daemon), never past a deliberate-stop marker. Prefers the
-        Applications app's SMAppService path when present; otherwise
-        kickstarts/installs the legacy home LaunchAgent. */
+        layout's daemon), never past a deliberate-stop marker unless
+        `agent.rebind` is present (clearing both markers once bootstrapped).
+        Prefers the Applications app's SMAppService path when present;
+        otherwise kickstarts/installs the legacy home LaunchAgent. */
     @discardableResult
     public static func attemptBootstrap(
         paths: DirectaPaths = DirectaPaths(),
         extraDaemonCandidates: [URL] = [],
         forceLegacy: Bool = false
     ) async -> Bool {
-        guard !DirectaPaths.hasEnvironmentOverride(ProcessInfo.processInfo.environment) else {
+        await attemptBootstrap(paths: paths, environment: ProcessInfo.processInfo.environment) {
+            try await startOrInstall(
+                paths: paths, extraDaemonCandidates: extraDaemonCandidates, forceLegacy: forceLegacy)
+        }
+    }
+
+    static func attemptBootstrap(
+        paths: DirectaPaths,
+        environment: [String: String],
+        start: () async throws -> Void
+    ) async -> Bool {
+        guard !DirectaPaths.hasEnvironmentOverride(environment) else {
             return false
         }
-        guard !deliberatelyStopped(paths: paths) else { return false }
-        /** With the app installed it owns registration, so a silent socket is
-            answered by waiting, never by installing a second job. Falling through
-            to the legacy path here wrote `~/Library/LaunchAgents` back whenever a
-            command landed inside launchd's respawn throttle, leaving two jobs
-            competing for one label and socket. The wait clears that throttle. */
-        if !forceLegacy, applicationsAppPresent() {
-            try? writeAgentPath(paths: paths)
-            _ = requestAppAgentEnsure()
-            return (try? await pollHello(paths: paths, timeoutSeconds: 12)) != nil
-        }
-        if FileManager.default.fileExists(atPath: plistURL.path) {
-            return (try? await start(paths: paths)) != nil
-        }
-        guard let binary = resolveDaemonBinary(extraCandidates: extraDaemonCandidates) else {
+        guard
+            AgentRebindPolicy.shouldRegisterAtLaunch(
+                deliberatelyStopped: deliberatelyStopped(paths: paths),
+                rebindNeeded: agentRebindNeeded(paths: paths))
+        else { return false }
+        do {
+            try await start()
+        } catch {
             return false
         }
-        return (try? await install(daemonBinary: binary, paths: paths, forceLegacy: true)) != nil
+        try? FileManager.default.removeItem(at: paths.stoppedIntentFile)
+        clearAgentRebindMarker(paths: paths)
+        return true
     }
 
     /** Explicit user start: clears the stop marker, then kickstarts or installs. */
@@ -281,13 +282,8 @@ public enum LaunchdAdmin {
         }
 
         let fm = FileManager.default
-        try fm.createDirectory(at: paths.daemonBinaryDir, withIntermediateDirectories: true)
         let destination = paths.daemonBinaryDir.appending(path: "ddirecta")
-        /** Stage-and-rename: never cp over a running signed binary. */
-        let staged = paths.daemonBinaryDir.appending(path: ".ddirecta.staged-\(getpid())")
-        try? fm.removeItem(at: staged)
-        try fm.copyItem(at: daemonBinary, to: staged)
-        _ = try fm.replaceItemAt(destination, withItemAt: staged)
+        try SetupPlanner.installBinary(from: daemonBinary, to: destination)
         let plist = renderPlist(daemonPath: destination.path, paths: paths)
         try fm.createDirectory(at: plistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(plist.utf8).write(to: plistURL)
@@ -316,23 +312,73 @@ public enum LaunchdAdmin {
         return runningServers
     }
 
-    /** Tear down launchd + SMAppService. `loginItem` also drops Start at Login;
-        `--agent-only` (cask upgrade) leaves that preference alone. Waits for
-        launchd to drop the agent instead of a fixed sleep, then boots out and
-        removes any leftover home plist. */
-    public static func uninstall(loginItem: Bool = false, paths: DirectaPaths, purge: Bool) async {
-        let client = DaemonClient(socketPath: paths.socketPath)
-        _ = try? await client.request(.daemonShutdown, params: ShutdownParams(), expecting: WireEmpty.self)
-        if applicationsAppPresent() {
-            if loginItem {
-                _ = requestAppLaunchItemsUnregister()
-            } else {
-                _ = requestAppAgentUnregister()
-            }
-            _ = await waitUntilAgentUnloaded()
+    struct UninstallEffects: Sendable {
+        var applicationsAppPresent: @Sendable () -> Bool
+        var bootout: @Sendable () async -> Void
+        var removePlist: @Sendable () -> Void
+        var requestAppAgentUnregister: @Sendable () -> Void
+        var requestAppLaunchItemsUnregister: @Sendable () -> Void
+        var requestShutdown: @Sendable () async -> Void
+        var waitUntilAgentUnloaded: @Sendable () async -> Void
+
+        static func live(paths: DirectaPaths) -> UninstallEffects {
+            UninstallEffects(
+                applicationsAppPresent: { LaunchdAdmin.applicationsAppPresent() },
+                bootout: {
+                    _ = await LaunchdAdmin.shell(
+                        "/bin/launchctl", ["bootout", "\(LaunchdJobs.guiDomain)/\(LaunchdAdmin.label)"])
+                },
+                removePlist: {
+                    try? FileManager.default.removeItem(at: LaunchdAdmin.plistURL)
+                },
+                requestAppAgentUnregister: {
+                    _ = LaunchdAdmin.requestAppAgentUnregister()
+                },
+                requestAppLaunchItemsUnregister: {
+                    _ = LaunchdAdmin.requestAppLaunchItemsUnregister()
+                },
+                requestShutdown: {
+                    let client = DaemonClient(socketPath: paths.socketPath)
+                    _ = try? await client.request(
+                        .daemonShutdown, params: ShutdownParams(), expecting: WireEmpty.self)
+                },
+                waitUntilAgentUnloaded: {
+                    _ = await LaunchdAdmin.waitUntilAgentUnloaded()
+                })
         }
-        _ = await shell("/bin/launchctl", ["bootout", "\(LaunchdJobs.guiDomain)/\(label)"])
-        try? FileManager.default.removeItem(at: plistURL)
+    }
+
+    /** Tear down launchd + SMAppService. `loginItem` also drops Start at Login;
+        `--agent-only` (cask upgrade) leaves that preference alone. When
+        `upgrade` is true, skips the draining `daemon.shutdown` request because
+        the caller already handed off the running daemon. Waits for launchd to
+        drop the agent instead of a fixed sleep, then boots out and removes any
+        leftover home plist. */
+    public static func uninstall(
+        loginItem: Bool = false, paths: DirectaPaths, purge: Bool, upgrade: Bool = false
+    ) async {
+        await uninstall(
+            effects: .live(paths: paths), loginItem: loginItem, paths: paths, purge: purge,
+            upgrade: upgrade)
+    }
+
+    static func uninstall(
+        effects: UninstallEffects, loginItem: Bool = false, paths: DirectaPaths, purge: Bool,
+        upgrade: Bool = false
+    ) async {
+        if !upgrade {
+            await effects.requestShutdown()
+        }
+        if effects.applicationsAppPresent() {
+            if loginItem {
+                effects.requestAppLaunchItemsUnregister()
+            } else {
+                effects.requestAppAgentUnregister()
+            }
+            await effects.waitUntilAgentUnloaded()
+        }
+        await effects.bootout()
+        effects.removePlist()
         if purge {
             try? FileManager.default.removeItem(at: paths.dataDir)
             try? FileManager.default.removeItem(at: paths.logsDir)
@@ -434,7 +480,8 @@ public enum LaunchdAdmin {
                 readInfo: { await readDaemonInfo(paths: paths) },
                 requestHandoff: {
                     _ = try? await DaemonClient(socketPath: paths.socketPath).request(
-                        .daemonShutdown, params: ShutdownParams(handoff: true), expecting: WireEmpty.self)
+                        .daemonShutdown, params: ShutdownParams(handoff: true), expecting: WireEmpty.self,
+                        responseTimeoutSeconds: handoffResponseTimeoutSeconds)
                     let goneBy = ContinuousClock.now + .seconds(5)
                     while ContinuousClock.now < goneBy, FileManager.default.fileExists(atPath: paths.socketPath) {
                         if await readDaemonInfo(paths: paths) == nil { break }
@@ -445,10 +492,16 @@ public enum LaunchdAdmin {
         }
     }
 
+    /** Short response deadline for handoff probes and shutdown requests so a
+        wedged daemon never holds a restart or install for the default 120s. */
+    static let handoffResponseTimeoutSeconds: Double = 5
+
     /** `daemon.info` on a fresh client, nil when nothing answers. */
     private static func readDaemonInfo(paths: DirectaPaths) async -> DaemonInfo? {
         try? await DaemonClient(socketPath: paths.socketPath)
-            .request(.daemonInfo, params: WireEmpty(), expecting: DaemonInfo.self)
+            .request(
+                .daemonInfo, params: WireEmpty(), expecting: DaemonInfo.self,
+                responseTimeoutSeconds: handoffResponseTimeoutSeconds)
     }
 
     /** launchd's respawn throttle (10 s) is the longest a killed agent waits to
@@ -682,13 +735,8 @@ public enum LaunchdAdmin {
         SMAppService + the responsible app's CFBundleDisplayName. Legacy plists
         still bake PATH; the daemon also reads agent.path so both stay in sync. */
     public static func renderPlist(daemonPath: String, paths: DirectaPaths) -> String {
-        let resolvedPath: String
-        do {
-            try writeAgentPath(paths: paths)
-            resolvedPath = readAgentPath(paths: paths) ?? capturedPath()
-        } catch {
-            resolvedPath = capturedPath()
-        }
+        let path = capturedPath()
+        try? writeAgentPath(path, paths: paths)
         return """
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -701,7 +749,7 @@ public enum LaunchdAdmin {
             <key>EnvironmentVariables</key>
             <dict>
                 <key>PATH</key>
-                <string>\(resolvedPath)</string>
+                <string>\(path)</string>
             </dict>
             <key>ExitTimeOut</key>
             <integer>60</integer>

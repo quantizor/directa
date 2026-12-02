@@ -80,8 +80,12 @@ import Testing
         let params = ProjectParams(project: env.project)
         let now = Date()
 
-        /** A status read registers the stopped supervisor, with no watch yet. */
-        _ = try await router.call(.serverStatus, params, ServerListResult.self)
+        /** Start and stop the server so a resident supervisor exists, with no
+            watch yet. */
+        _ = try await start(router, env.project)
+        _ = try await router.call(
+            .serverStop, ServerTargetParams(name: "web", project: env.project),
+            ServerResult.self)
         _ = await router.sweepWatches(now: now)
         #expect(await router.watchEvaluationCount == 0)
 

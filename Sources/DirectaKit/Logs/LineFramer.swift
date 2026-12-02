@@ -21,6 +21,10 @@ public struct LineFramer: Sendable {
         self.maxPartialBytes = maxPartialBytes.map { max(1, $0) }
     }
 
+    /** True after `discardThroughNextNewline()` until a newline arrives or
+        `reset()` runs: incoming bytes belong to a line whose start was dropped. */
+    public var isDiscarding: Bool { discarding }
+
     /** Bytes held with no newline seen yet: the line in progress. */
     public var pendingByteCount: Int { pending.count }
 

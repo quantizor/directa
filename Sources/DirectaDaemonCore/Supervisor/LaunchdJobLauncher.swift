@@ -35,7 +35,7 @@ public struct LaunchdJobLauncher: ProcessLauncher {
         cwd: String?,
         environment: [String: String],
         onExitedBeforeWatch: @escaping @Sendable (pid_t?) async -> Void,
-        onSpawn: @escaping @Sendable (pid_t) async -> Void
+        onSpawned: @escaping @Sendable (SpawnedProcess) async -> Void
     ) async -> ProcessOutcome {
         guard argv.first?.isEmpty == false else {
             return .spawnFailed(SpawnError(errno: Int(EINVAL), message: "empty command"))
@@ -61,7 +61,7 @@ public struct LaunchdJobLauncher: ProcessLauncher {
                     message: "launchctl bootstrap failed: \(bootstrap.output)"))
         }
         let outcome = await watchBootstrapped(
-            label: label, onExitedBeforeWatch: onExitedBeforeWatch, onSpawn: onSpawn)
+            label: label, onExitedBeforeWatch: onExitedBeforeWatch, onSpawned: onSpawned)
         await Self.bootOut(label: label)
         return outcome
     }
@@ -84,7 +84,7 @@ public struct LaunchdJobLauncher: ProcessLauncher {
     private func watchBootstrapped(
         label: String,
         onExitedBeforeWatch: @escaping @Sendable (pid_t?) async -> Void,
-        onSpawn: @escaping @Sendable (pid_t) async -> Void
+        onSpawned: @escaping @Sendable (SpawnedProcess) async -> Void
     ) async -> ProcessOutcome {
         let pid: pid_t
         switch await Self.waitUntilPidPublished(label: label) {
@@ -111,7 +111,8 @@ public struct LaunchdJobLauncher: ProcessLauncher {
                 still alive, trading a rare lost exit code for a common one. */
             switch ExitWatcher.shared.arm(pid: pid) {
             case .armed:
-                await onSpawn(pid)
+                let identity = ProcessTree.identity(of: pid)
+                await onSpawned(SpawnedProcess(identity: identity, pid: pid))
                 let watched = await ExitWatcher.shared.wait(pid: pid)
                 return await Self.armedOutcome(watched) {
                     await Self.launchdExitRecord(label: label)

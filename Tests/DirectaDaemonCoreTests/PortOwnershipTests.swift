@@ -7,9 +7,9 @@ import Testing
 
 /** Two checkouts of one project declare the same committed port, so every
     start-shaped path must refuse the second binder loudly instead of letting two
-    processes silently fight over the port. These share the same declared port
-    numbers, so the suite is serialized. */
-@Suite(.serialized, .temporaryTree) struct PortOwnershipTests {
+    processes silently fight over the port. Each test uses disjoint port offsets
+    and its own scratch tree, so the suite runs in parallel. */
+@Suite(.temporaryTree) struct PortOwnershipTests {
     /** A long-lived sleeper with a declared port. It never binds the port, so any
         refusal comes from directa's own bookkeeping (managed holder or persisted
         row), never from the loopback listener probe. */
@@ -64,9 +64,16 @@ import Testing
     }
 
     @Test func aRunningTargetIsNotRefusedAgainstItself() async throws {
+        let fixture = try #require(fixtureServerExecutable())
+        let port = TestPorts.port(3)
         let env = try makeRouterEnv(named: "port")
         let registry = Registry(paths: env.paths)
-        try await registry.register(project: env.project, spec: sleeperSpec(name: "web", port: TestPorts.port(3)))
+        try await registry.register(
+            project: env.project,
+            spec: ServerSpec(
+                command: [fixture, "--listen-tcp", String(port)],
+                healthcheck: HealthCheckSpec(intervalMs: 50, port: port, type: .tcp),
+                name: "web", port: port))
         let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
         _ = try await router.attempt(
             .serverStart, ServerTargetParams(name: "web", project: env.project), ServerResult.self)
@@ -396,7 +403,7 @@ import Testing
         holds over it for the whole window, and resolves only once `stop` has
         taken the process down. */
     @Test func waitStoppedHoldsOverAPortFailedRunUntilItsProcessIsGone() async throws {
-        let port = TestPorts.port(11)
+        let port = TestPorts.port(32)
         let env = try makeRouterEnv(named: "waitstop")
         let sibling = try env.sibling(named: "sibling")
         let registry = Registry(paths: env.paths)
@@ -412,7 +419,7 @@ import Testing
 
         let held = try await router.attempt(
             .serverWait,
-            WaitParams(condition: .stopped, name: "web", project: env.project, timeoutSeconds: 1),
+            WaitParams(condition: .stopped, name: "web", project: env.project, timeoutSeconds: 0.3),
             EnsureResult.self)
         guard case .success(let heldResult) = held else {
             Issue.record("wait for stopped failed: \(held)")
@@ -526,8 +533,8 @@ import Testing
             project: env.project,
             spec: ServerSpec(
                 command: [fixture, "--listen-tcp", String(port + 1)],
-                healthcheck: HealthCheckSpec(type: .none), name: "web", port: port,
-                portSpan: 2))
+                healthcheck: HealthCheckSpec(type: .none), name: "web",
+                port: port, portSpan: 2))
         let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
         let target = ServerTargetParams(name: "web", project: env.project)
         _ = try await router.attempt(.serverStart, target, ServerResult.self)
@@ -648,7 +655,7 @@ import Testing
     @Test(arguments: [true, false])
     func anUnmanagedListenerRefusesTheStartWithAWhyHint(lsofNamesIt: Bool) async throws {
         let env = try makeRouterEnv(named: "port")
-        let port = TestPorts.port(27)
+        let port = TestPorts.port(33)
         let registry = Registry(paths: env.paths)
         try await registry.register(project: env.project, spec: sleeperSpec(name: "web", port: port))
         let router = Router(
@@ -688,8 +695,8 @@ import Testing
             project: env.project,
             spec: ServerSpec(
                 command: [fixture, "--listen-tcp", String(port + 1)],
-                healthcheck: HealthCheckSpec(type: .none), name: "web", port: port,
-                portSpan: 2))
+                healthcheck: HealthCheckSpec(type: .none), name: "web",
+                port: port, portSpan: 2))
         let router = Router(
             launcher: SubprocessLauncher(), paths: env.paths, portProbe: lingering.probe,
             registry: registry,
@@ -732,7 +739,8 @@ import Testing
             project: env.project,
             spec: ServerSpec(
                 command: [fixture, "--listen-tcp", String(port + 1)],
-                healthcheck: HealthCheckSpec(type: .none), name: "web", port: port, portSpan: 2))
+                healthcheck: HealthCheckSpec(type: .none), name: "web",
+                port: port, portSpan: 2))
         try await registry.register(
             project: env.project, spec: sleeperSpec(name: "x-other", port: otherPort))
         let router = Router(
@@ -910,9 +918,4 @@ import Testing
         """
         try Data(body.utf8).write(to: URL(fileURLWithPath: project).appending(path: "devservers.json"))
     }
-}
-
-/** Answers every check as passing, whatever listens. */
-private struct PassingProber: HealthProber {
-    func probe(_ check: EffectiveHealthcheck) async -> HealthProbeOutcome { .pass }
 }

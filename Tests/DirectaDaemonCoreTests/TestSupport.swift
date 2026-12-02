@@ -779,3 +779,127 @@ private func runningProcesses() -> [RunningProcess] {
             command: fields.dropFirst(2).joined(separator: " "), parent: parent, pid: pid)
     }
 }
+
+// MARK: - Probe test doubles
+
+/** Answers every healthcheck as passing, whatever listens. */
+struct PassingProber: HealthProber {
+    func probe(_ check: EffectiveHealthcheck) async -> HealthProbeOutcome { .pass }
+}
+
+/** A port probe that reports every port free and fires one status read through
+    the router per probe, so a read lands exactly where the probe is asked: in
+    a restart, between the stop and the spawn. A read's own probes (latent
+    conflict checks) do not fire another. */
+final class StatusReadingProbe: Sendable {
+    private struct State {
+        var armed = false
+        var project = ""
+        var reading = false
+        var reads = 0
+        var router: Router?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var reads: Int { state.withLock { $0.reads } }
+
+    var probe: PortProbe {
+        PortProbe(isListening: { [self] _ in
+            await readStatus()
+            return false
+        })
+    }
+
+    func arm() {
+        state.withLock { $0.armed = true }
+    }
+
+    func attach(router: Router, project: String) {
+        state.withLock {
+            $0.project = project
+            $0.router = router
+        }
+    }
+
+    private func readStatus() async {
+        let target = state.withLock { state -> (Router, String)? in
+            guard state.armed, !state.reading, let router = state.router else { return nil }
+            state.reading = true
+            return (router, state.project)
+        }
+        guard let (router, project) = target else { return }
+        do {
+            _ = try await router.call(
+                .serverStatus, ProjectParams(name: "db", project: project), ServerListResult.self)
+        } catch {
+            Issue.record("the status read in the stopped gap failed: \(error)")
+        }
+        state.withLock {
+            $0.reading = false
+            $0.reads += 1
+        }
+    }
+}
+
+/** The port probe of a stop-then-spawn test, scripted around the first run's
+    process: while that process is alive the ports read free (the pre-checks
+    pass), and once it is gone a stand-in listener holds them for
+    `pollsBeforeLeaving` probes (forever by default). `listenerInfo` names
+    the stand-in: the first run's own pid or a pid outside it. With
+    `listensFromWatch` the stand-in listens from the moment `watch` names the
+    first run, so it is already there before any stop: the shape of a process
+    that shares the port with the run. */
+final class LingeringListener: Sendable {
+    enum Reported { case outsider, stoppedRun }
+
+    private struct State {
+        var firstRun: pid_t?
+        var polls = 0
+    }
+
+    private let listensFromWatch: Bool
+    private let pollsBeforeLeaving: Int
+    private let reports: Reported
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(listensFromWatch: Bool = false, pollsBeforeLeaving: Int = .max, reports: Reported) {
+        self.listensFromWatch = listensFromWatch
+        self.pollsBeforeLeaving = pollsBeforeLeaving
+        self.reports = reports
+    }
+
+    /** Probes answered while the stand-in held the ports. */
+    var polls: Int { state.withLock { $0.polls } }
+
+    var probe: PortProbe {
+        PortProbe(
+            isListening: { [self] _ in listening() },
+            isProcessRunning: { [self] identity in
+                if reports == .stoppedRun, identity.pid == reportedPid { return true }
+                return ProcessTree.isRunning(identity)
+            },
+            listenerInfo: { [self] _ in (pid: Int(reportedPid), command: "stand-in listener") })
+    }
+
+    var reportedPid: pid_t {
+        switch reports {
+        case .outsider: getpid()
+        case .stoppedRun: state.withLock { $0.firstRun } ?? 0
+        }
+    }
+
+    func watch(pid: pid_t) {
+        state.withLock { $0.firstRun = pid }
+    }
+
+    private func listening() -> Bool {
+        state.withLock { state in
+            guard let pid = state.firstRun else { return false }
+            if listensFromWatch { return true }
+            guard kill(pid, 0) != 0 else { return false }
+            state.polls += 1
+            return state.polls <= pollsBeforeLeaving
+        }
+    }
+}

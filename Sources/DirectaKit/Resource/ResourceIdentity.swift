@@ -63,7 +63,7 @@ public enum ResourceFingerprint {
 
         A directory keeps a byte budget, because its cost is the sum over every
         file in the tree and this runs twice per guarded command. Files past the
-        budget contribute name, inode, size, and mtime but no content hash, and
+        budget contribute name, inode, and size but no content hash, and
         the identity reports `exact: false` so a caller is told the walk was
         partial instead of being left to assume it was not. */
     public static let directoryContentBudget = 8 << 20
@@ -129,6 +129,7 @@ public enum ResourceFingerprint {
                     walker.skipDescendants()
                     continue
                 }
+                if item.lastPathComponent.hasSuffix("-shm") { continue }
                 let absolute = item.path
                 let relative =
                     absolute.hasPrefix(prefix)
@@ -155,8 +156,6 @@ public enum ResourceFingerprint {
             var info = stat()
             guard lstat(full, &info) == 0 else { continue }
             bytes += Int64(info.st_size)
-            let mtime = Int64(info.st_mtimespec.tv_sec) * 1_000_000_000
-                + Int64(info.st_mtimespec.tv_nsec)
             var content = "-"
             if info.st_mode & S_IFMT == S_IFREG {
                 if budget >= Int(info.st_size), let digest = DirectaPaths.hashHex(contentsOf: full) {
@@ -166,8 +165,7 @@ public enum ResourceFingerprint {
                     exact = false
                 }
             }
-            lines.append(
-                "\(relative)\t\(info.st_dev):\(info.st_ino)\t\(info.st_size)\t\(mtime)\t\(content)")
+            lines.append("\(relative)\t\(info.st_dev):\(info.st_ino)\t\(info.st_size)\t\(content)")
         }
         return ResourceIdentity(
             bytes: bytes, digest: DirectaPaths.hashHex(Array(lines.joined(separator: "\n").utf8)),

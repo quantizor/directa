@@ -11,6 +11,16 @@ private struct PhaseWaiter {
     let id: UUID
 }
 
+/** One caller parked in `ServerSupervisor.wait(for:timeoutSeconds:)`, resumed
+    when `phase` or a health probe satisfies `condition` or when its
+    `SuspendingClock` deadline expires. */
+private struct ConditionWaiter {
+    let condition: WaitCondition
+    let continuation: CheckedContinuation<EnsureReason?, Never>
+    let deadlineTask: Task<Void, Never>
+    let id: UUID
+}
+
 /** Callers parked until a phase transition lands. Each waiter has an id so a
     bounded one can be picked out and resumed on its own when its deadline
     fires, leaving every other registration (an unrelated caller's unbounded
@@ -94,6 +104,87 @@ public enum StopCompletion: Equatable, Sendable {
     case treeGone
 }
 
+/** Shared SIGTERM -> grace wait -> SIGKILL teardown over a run's process group
+    and four-source descendant union (`ProcessTree.liveDescendants`), shared by
+    `ServerSupervisor.tearDown`, `ServerSupervisor.escalateCrashDescendants`,
+    and `Router.terminateRun`. */
+enum RunTeardown {
+    /** A SIGTERM pass, carried into the SIGKILL pass that escalates it. */
+    struct Pass: Sendable {
+        /** The union the SIGTERM pass signaled over. */
+        let candidates: [ProcessIdentity]
+        let rootIdentity: ProcessIdentity?
+        let signalGroup: Bool
+        let snapshot: [ProcessIdentity]
+        let target: pid_t
+    }
+
+    /** One revalidated teardown pass. Descendants come from every source at
+        once (the startup snapshot, a fresh parent-chain sweep, the root's
+        session members, and the lineage walk over kernel unique ids), so a
+        child that escaped the group by setpgid or setsid is still found, even
+        one that reparented after the last snapshot. With `signalGroup`, the
+        root's process group is signaled only while `target` still names
+        `rootIdentity`; once it has exited (or been recycled) the group is never
+        touched and only descendants that still match their recorded identity
+        are signaled individually. The crash path, whose root is already reaped,
+        passes `signalGroup: false`, so `kill(-pid)` can never follow a recycled
+        id. Returns the candidate union it signaled over, so an escalation pass
+        can re-signal a survivor even after every live source has lost it. */
+    @discardableResult
+    static func signalRun(
+        target: pid_t, rootIdentity: ProcessIdentity?, snapshot: [ProcessIdentity],
+        signalGroup: Bool, signal: Int32, priorCandidates: [ProcessIdentity] = []
+    ) -> [ProcessIdentity] {
+        let candidates = ProcessTree.liveDescendants(
+            rootPid: target, rootIdentity: rootIdentity, snapshot: snapshot,
+            priorCandidates: priorCandidates)
+        ProcessTree.signalTree(
+            descendants: candidates, rootIdentity: signalGroup ? rootIdentity : nil,
+            signal: signal)
+        return candidates
+    }
+
+    /** Sends SIGTERM over the run and returns the pass to wait on and escalate. */
+    static func begin(
+        target: pid_t, rootIdentity: ProcessIdentity?, snapshot: [ProcessIdentity],
+        signalGroup: Bool
+    ) -> Pass {
+        let candidates = signalRun(
+            target: target, rootIdentity: rootIdentity, snapshot: snapshot,
+            signalGroup: signalGroup, signal: SIGTERM)
+        return Pass(
+            candidates: candidates, rootIdentity: rootIdentity, signalGroup: signalGroup,
+            snapshot: snapshot, target: target)
+    }
+
+    /** Waits until `graceSeconds` elapses or both the root (per `isRootRunning`)
+        and every SIGTERM candidate have exited: a descendant still shutting
+        down after the root exits keeps the rest of its grace rather than
+        meeting SIGKILL at once. */
+    static func awaitGrace(
+        _ pass: Pass, graceSeconds: Double, pollInterval: Duration,
+        isolation: isolated (any Actor)? = #isolation,
+        isRootRunning: () -> Bool
+    ) async {
+        _ = isolation
+        let deadline = ContinuousClock.now.advanced(by: .seconds(graceSeconds))
+        while ContinuousClock.now < deadline {
+            if !isRootRunning(), !pass.candidates.contains(where: ProcessTree.isRunning) { break }
+            try? await Task.sleep(for: pollInterval)
+        }
+    }
+
+    /** Sends SIGKILL over a freshly re-derived union plus every candidate the
+        SIGTERM pass already reached, revalidated against recorded identity. */
+    @discardableResult
+    static func escalate(_ pass: Pass) -> [ProcessIdentity] {
+        signalRun(
+            target: pass.target, rootIdentity: pass.rootIdentity, snapshot: pass.snapshot,
+            signalGroup: pass.signalGroup, signal: SIGKILL, priorCandidates: pass.candidates)
+    }
+}
+
 /** One actor per server: owns the child's lifecycle and serializes every mutation,
     which is what makes `ensure` single-flight (concurrent starts join the same
     in-flight attempt instead of double-spawning). */
@@ -146,13 +237,28 @@ public actor ServerSupervisor {
         case spawned
     }
 
+    private enum WaitClock {
+        case continuous
+        case suspending
+    }
+
     private enum WaiterList {
         case spawn
         case stopping
     }
 
+    private enum WaitEvaluation {
+        case pending
+        case settled(EnsureReason?)
+    }
+
+    private var conditionWaiters: [ConditionWaiter] = []
     private var consecutiveFailures = 0
     private var consecutiveSuccesses = 0
+    /** Hash of `spec`, kept current by `spec`'s observer so `statusSnapshot()`
+        checks staleness with one string compare instead of JSON-encoding and
+        hashing on every status read. */
+    private var currentSpecHash: String
     /** Committed port before override/rebind; status.declaredPort. */
     private var declaredPort: Int?
     /** Keeps the descendant snapshot fresh across the startup window; see
@@ -226,21 +332,29 @@ public actor ServerSupervisor {
             if oldValue == .stopping, phase != .stopping {
                 stoppingWaiters.settleAll()
             }
-            DaemonActivity.shared.recordPhase(phase, key: writerID.uuidString)
+            if phase == .stopped || removalReason != nil {
+                DaemonActivity.shared.forgetPhase(key: writerID.uuidString)
+            } else {
+                DaemonActivity.shared.recordPhase(phase, key: writerID.uuidString)
+            }
             if oldValue != phase { events?.changes.bump() }
+            settleConditionWaiters()
         }
     }
     private var pid: pid_t?
     private var portClaim: PortClaim?
     private var portConflict: PortConflict?
+    private let portProbe: PortProbe
+    private let powerState: PowerState
     private let prober: any HealthProber
     public let projectPath: String
     /** The process-table read behind every descendant snapshot: `ProcessTree`
         outside tests, and a test's counting stand-in. */
     private let readDescendants: @Sendable (pid_t) -> DescendantsResult
-    /** `ProcessTree.identity(of:)` outside tests; a test injects a reader to
-        stand in for a pid recycled between spawn and teardown. */
-    private let readIdentity: @Sendable (pid_t) -> ProcessIdentity?
+    /** Nil outside tests, so `recordSpawn` uses the `ProcessIdentity` captured
+        synchronously at spawn by the launcher; a test injects a reader to stand
+        in for a pid recycled between spawn and teardown. */
+    private let readIdentity: (@Sendable (pid_t) -> ProcessIdentity?)?
     private var recentLogTail: TailCache = .unread
     private let registry: Registry
     /** Set by `stopForRemoval` to its reason, never cleared: the router has
@@ -272,6 +386,7 @@ public actor ServerSupervisor {
         didSet {
             let declares = Self.declaresWatch(spec)
             declaresWatchFlag.withLock { $0 = declares }
+            currentSpecHash = Self.specHash(spec)
         }
     }
     private let declaresWatchFlag: OSAllocatedUnfairLock<Bool>
@@ -301,12 +416,12 @@ public actor ServerSupervisor {
         `.stopping`, a gap in which a second stop must join rather than read
         the still-live phase as a newer run. */
     private var stopInFlight: (begun: Bool, generation: Int, task: Task<StopCompletion, Never>)?
-    /** The pids of the run the last `stop` tore down: its root plus every
-        descendant the SIGTERM and SIGKILL passes signaled. Read by the Router
-        right after the stop to say whether a lingering listener belonged to
-        that run; replaced by the next stop and cleared when a new run
-        starts. */
-    private var stoppedRunPids: Set<Int> = []
+    /** The process identities of the run the last `stop` tore down: its root
+        plus every descendant the SIGTERM and SIGKILL passes signaled. Read by
+        the Router right after the stop to say whether a lingering listener
+        still names that exact process; replaced by the next stop and cleared
+        when a new run starts or fails to spawn. */
+    private var stoppedRunIdentities: [ProcessIdentity] = []
     /** Waiters for `phase` leaving `.stopping`, settled by `phase`'s `didSet`. */
     private var stoppingWaiters = PhaseWaiterList()
     private let stopTiming: StopTiming
@@ -339,10 +454,13 @@ public actor ServerSupervisor {
         launcher: any ProcessLauncher,
         listeningPortsOverride: (@Sendable ([pid_t]) -> [Int])? = nil,
         paths: DirectaPaths,
+        persistedState: PersistedServerState? = nil,
+        portProbe: PortProbe = .live,
+        powerState: PowerState = .shared,
         prober: any HealthProber = NetworkHealthProber(),
         projectPath: String,
         readDescendants: @escaping @Sendable (pid_t) -> DescendantsResult = { ProcessTree.descendants(of: $0) },
-        readIdentity: @escaping @Sendable (pid_t) -> ProcessIdentity? = { ProcessTree.identity(of: $0) },
+        readIdentity: (@Sendable (pid_t) -> ProcessIdentity?)? = nil,
         registry: Registry,
         spec: ServerSpec,
         stallBounds: (minSeconds: Int, maxSeconds: Int) = (10, 300),
@@ -352,6 +470,7 @@ public actor ServerSupervisor {
         /** Match Registry's normalized state keys (`/var` vs `/private/var`). */
         let project = canonicalProjectPath(projectPath)
         let id = DirectaKit.serverID(project: project, name: spec.name)
+        self.currentSpecHash = Self.specHash(spec)
         self.descendantWatchWindow = descendantWatchWindow
         self.events = events
         self.launcher = launcher
@@ -361,6 +480,8 @@ public actor ServerSupervisor {
         self.logStore = LogStore(currentURL: logFile)
         self.mainProjectSlug = worktree?.mainProject
         self.paths = paths
+        self.portProbe = portProbe
+        self.powerState = powerState
         self.prober = prober
         self.projectPath = project
         self.readDescendants = readDescendants
@@ -372,8 +493,7 @@ public actor ServerSupervisor {
         self.stallBounds = stallBounds
         self.stopTiming = stopTiming
         self.worktreeLabel = worktree?.label
-        if let persisted = AtomicFile.loadDefensively(StateFile.self, from: paths.stateFile)?
-            .servers[id] {
+        if let persisted = persistedState {
             self.errorSummary = persisted.errorSummary
             self.lastExit = persisted.lastExit
             self.spawnError = persisted.spawnError
@@ -384,7 +504,9 @@ public actor ServerSupervisor {
             }
         }
         /** `didSet` does not run for assignments inside init. */
-        DaemonActivity.shared.recordPhase(phase, key: writerID.uuidString)
+        if phase != .stopped {
+            DaemonActivity.shared.recordPhase(phase, key: writerID.uuidString)
+        }
     }
 
     deinit {
@@ -420,6 +542,53 @@ public actor ServerSupervisor {
         run's. What the port re-check between a stop and the spawn looks at. */
     func nextRunClaim() -> PortClaim? {
         pendingSpawn?.claim ?? portClaim
+    }
+
+    /** Every port a stop-then-spawn transition must see clear of the stopped
+        run before spawning the next: the next run's claimed ports plus any
+        explicit TCP healthcheck port or loopback HTTP healthcheck port. */
+    func nextRunCheckPorts() -> [Int] {
+        var ports = Set(nextRunClaim()?.allPorts ?? [])
+        let nextSpec = pendingSpawn?.spec ?? spec
+        switch EffectiveHealthcheck.resolve(spec: nextSpec) {
+        case .tcp(let port, _):
+            ports.insert(port)
+        case .http(let urlString, _, _):
+            if let url = URL(string: urlString), let port = url.port,
+                let host = url.host, Self.isLoopbackHost(host)
+            {
+                ports.insert(port)
+            }
+        case .none:
+            break
+        }
+        return ports.sorted()
+    }
+
+    /** True when `host` addresses the local machine (`localhost`,
+        `*.localhost`, `127.0.0.1`, `::1`), so its port corresponds to a local
+        listener rather than a remote host. */
+    nonisolated static func isLoopbackHost(_ host: String) -> Bool {
+        let normalized = host.lowercased()
+        if normalized == "localhost" || normalized == "127.0.0.1"
+            || normalized == "::1" || normalized == "[::1]"
+        {
+            return true
+        }
+        return normalized.hasSuffix(".localhost") && normalized.count > ".localhost".count
+    }
+
+    /** Waits for an in-flight `.stopping` transition to leave `.stopping`,
+        bounded by the stop's own wait bound and, when provided, the caller's
+        `SuspendingClock` budget (`maxWaitSeconds`). */
+    func waitForStoppingToClear(maxWaitSeconds: Double? = nil) async -> Bool {
+        let stopBound = pendingStop?.waitBound ?? stopWaitBound(graceSeconds: stopTiming.graceSeconds)
+        if let maxWaitSeconds {
+            let callerBudget = Duration.seconds(Self.boundedTimeoutSeconds(maxWaitSeconds))
+            return await waitForStoppingToClear(
+                timeout: min(stopBound, callerBudget), clock: .suspending)
+        }
+        return await waitForStoppingToClear(timeout: stopBound)
     }
 
     /** A status read's committed spec for a server with no run: assigned only
@@ -523,9 +692,19 @@ public actor ServerSupervisor {
         watchRestarts.removeAll()
     }
 
-    /** The pids of the run the last stop tore down; see `stoppedRunPids`. */
-    public func lastStoppedRunPids() -> Set<Int> {
-        stoppedRunPids
+    /** The process identities of the run the last stop tore down; see
+        `stoppedRunIdentities`. */
+    public func lastStoppedRunIdentities() -> [ProcessIdentity] {
+        stoppedRunIdentities
+    }
+
+    /** Whether `pid` currently names a still-running process from
+        `identities`, revalidated against PID recycling via `isProcessRunning`. */
+    nonisolated static func matchesStoppedRun(
+        pid: Int, identities: [ProcessIdentity],
+        isProcessRunning: (ProcessIdentity) -> Bool = ProcessTree.isRunning
+    ) -> Bool {
+        identities.contains { Int($0.pid) == pid && isProcessRunning($0) }
     }
 
     /** Writes one line to the server's own log under `sys`, for a decision the
@@ -581,7 +760,30 @@ public actor ServerSupervisor {
         case .crashed, .failed, .stopped:
             break
         }
+        /** Transition into `.starting` (`pid == nil`) synchronously before the
+            stopped-run port wait so every concurrent `start()` joins this
+            single-flight attempt through `waitForSpawnSettled()`. */
+        let priorStoppedRun = stoppedRunIdentities
         resetForNewRun()
+        let generation = runGeneration
+        let busy = await waitForStoppedRunPortsClear(stoppedRun: priorStoppedRun)
+        guard generation == runGeneration else {
+            return await status()
+        }
+        guard removalReason == nil else {
+            phase = .stopped
+            spawnWaiters.settleAll()
+            return await status()
+        }
+        if let busy {
+            await recordSpawnFailure(
+                SpawnError(
+                    message:
+                        "port \(busy) is still held by the previous run after stopping; refusing to start a second copy"
+                ),
+                generation: generation)
+            return await status()
+        }
         let argv = effectiveArgv()
         let cwd = effectiveCwd()
         let environment = spec.env ?? [:]
@@ -591,7 +793,9 @@ public actor ServerSupervisor {
             try FileManager.default.createDirectory(
                 at: outURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         } catch {
-            await recordSpawnFailure(SpawnError(errno: nil, message: "cannot create log directory: \(error)"))
+            await recordSpawnFailure(
+                SpawnError(errno: nil, message: "cannot create log directory: \(error)"),
+                generation: generation)
             return await status()
         }
         let outFD = open(outURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
@@ -600,7 +804,8 @@ public actor ServerSupervisor {
             if outFD >= 0 { close(outFD) }
             if errFD >= 0 { close(errFD) }
             await recordSpawnFailure(
-                SpawnError(errno: Int(errno), message: "cannot open spool: \(String(cString: strerror(errno)))"))
+                SpawnError(errno: Int(errno), message: "cannot open spool: \(String(cString: strerror(errno)))"),
+                generation: generation)
             return await status()
         }
         runTask = Task { [launcher] in
@@ -614,8 +819,8 @@ public actor ServerSupervisor {
                 onExitedBeforeWatch: { childPid in
                     await self.recordExitedBeforeWatch(pid: childPid)
                 },
-                onSpawn: { childPid in
-                    await self.recordSpawn(pid: childPid)
+                onSpawned: { spawned in
+                    await self.recordSpawn(spawned)
                 }
             )
             close(outFD)
@@ -658,7 +863,12 @@ public actor ServerSupervisor {
         }
         resetForNewRun()
         pid = childPid
-        rootIdentity = readIdentity(childPid)
+        rootIdentity =
+            if let readIdentity {
+                readIdentity(childPid)
+            } else {
+                ProcessTree.identity(of: childPid)
+            }
         /** Set before the first await, as `start()` does, so a stop landing
             while this is still recording the run sees a live run and keeps its
             grace. The outcome waits for that recording to finish, so an exit
@@ -706,8 +916,8 @@ public actor ServerSupervisor {
             discardPendingSpawnUnlessRestarting()
         case .stopping:
             let budget = Self.boundedTimeoutSeconds(timeoutSeconds)
-            let waitStart = ContinuousClock.now
-            let cleared = await waitForStoppingToClear(timeout: .seconds(budget))
+            let waitStart = SuspendingClock.now
+            let cleared = await waitForStoppingToClear(timeout: .seconds(budget), clock: .suspending)
             guard cleared else {
                 discardPendingSpawnUnlessRestarting()
                 let server = await status()
@@ -744,22 +954,103 @@ public actor ServerSupervisor {
         Healthy means a check has passed for this process and the latest check
         passed too. `phase == .running` stays up through failures that have not
         yet reached `unhealthyAfter`, so the phase alone would answer while the
-        latest check was still failing. */
+        latest check was still failing. Uses `SuspendingClock` so system sleep
+        does not burn the caller's deadline. */
     public func wait(for condition: WaitCondition, timeoutSeconds: Double) async -> EnsureReason? {
-        let deadline = ContinuousClock.now.advanced(
-            by: .seconds(Self.boundedTimeoutSeconds(timeoutSeconds)))
-        while true {
-            switch condition {
-            case .healthy:
-                if healthyForThisRun() { return nil }
-                if phase == .crashed { return .crashed }
-                if phase == .failed { return .failed }
-                if phase == .stopped { return .stopped }
-            case .stopped:
-                if !hasLiveRun { return nil }
+        if case .settled(let result) = evaluateWait(condition) {
+            return result
+        }
+        let budget = Self.boundedTimeoutSeconds(timeoutSeconds)
+        guard budget > 0 else { return .timeout }
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<EnsureReason?, Never>) in
+                if case .settled(let result) = evaluateWait(condition) {
+                    continuation.resume(returning: result)
+                    return
+                }
+                let deadlineTask = Task { [weak self] in
+                    do {
+                        try await SuspendingClock().sleep(for: .seconds(budget))
+                    } catch {
+                        return
+                    }
+                    await self?.expireConditionWaiter(id: id)
+                }
+                conditionWaiters.append(
+                    ConditionWaiter(
+                        condition: condition, continuation: continuation,
+                        deadlineTask: deadlineTask, id: id))
             }
-            if ContinuousClock.now >= deadline { return .timeout }
-            try? await Task.sleep(for: .milliseconds(100))
+        } onCancel: {
+            Task { [weak self] in
+                await self?.expireConditionWaiter(id: id)
+            }
+        }
+    }
+
+    private func evaluateWait(_ condition: WaitCondition) -> WaitEvaluation {
+        switch condition {
+        case .healthy:
+            if healthyForThisRun() { return .settled(nil) }
+            if phase == .crashed { return .settled(.crashed) }
+            if phase == .failed { return .settled(.failed) }
+            if phase == .stopped { return .settled(.stopped) }
+            return .pending
+        case .stopped:
+            return hasLiveRun ? .pending : .settled(nil)
+        }
+    }
+
+    private func settleConditionWaiters() {
+        guard !conditionWaiters.isEmpty else { return }
+        var remaining: [ConditionWaiter] = []
+        for waiter in conditionWaiters {
+            if case .settled(let result) = evaluateWait(waiter.condition) {
+                waiter.deadlineTask.cancel()
+                waiter.continuation.resume(returning: result)
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        conditionWaiters = remaining
+    }
+
+    private func expireConditionWaiter(id: UUID) {
+        guard let index = conditionWaiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = conditionWaiters.remove(at: index)
+        waiter.deadlineTask.cancel()
+        waiter.continuation.resume(returning: .timeout)
+    }
+
+    /** After a stop in this supervisor, waits until no port for the next run is
+        still held by a still-running process positively attributed to
+        `stoppedRun`. Returns the first port that stays held past
+        `stopTiming.portClearSeconds`, or nil when clear (including when
+        `listenerInfo` cannot name a listener). */
+    private func waitForStoppedRunPortsClear(stoppedRun: [ProcessIdentity]) async -> Int? {
+        guard !stoppedRun.isEmpty else { return nil }
+        let ports = nextRunCheckPorts()
+        guard !ports.isEmpty else { return nil }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(stopTiming.portClearSeconds))
+        while true {
+            var blocking: Int?
+            for port in ports {
+                let isListening = await portProbe.isListening(port)
+                guard isListening else { continue }
+                guard let listener = await portProbe.listenerInfo(port),
+                    Self.matchesStoppedRun(
+                        pid: listener.pid, identities: stoppedRun,
+                        isProcessRunning: portProbe.isProcessRunning)
+                else {
+                    continue
+                }
+                blocking = port
+                break
+            }
+            guard let busy = blocking else { return nil }
+            if ContinuousClock.now >= deadline { return busy }
+            try? await Task.sleep(for: .milliseconds(50))
         }
     }
 
@@ -890,20 +1181,18 @@ public actor ServerSupervisor {
         if stopInFlight?.generation == generation { stopInFlight?.begun = true }
         let pass = await beginStop(
             target: target, reason: reason, deliberate: deliberate, graceSeconds: graceSeconds)
-        /** The grace ends early only once the root and every SIGTERM candidate
-            have exited: a descendant still shutting down after the root is
-            gone keeps the rest of its grace rather than meeting SIGKILL the
-            moment the root exits. */
-        let deadline = ContinuousClock.now.advanced(by: .seconds(graceSeconds))
-        while ContinuousClock.now < deadline {
-            let rootRunning =
-                runTask != nil
-                && (pass.keys.rootIdentity.map(ProcessTree.isRunning) ?? (kill(target, 0) == 0))
-            if !rootRunning, !pass.candidates.contains(where: ProcessTree.isRunning) { break }
-            try? await Task.sleep(for: .milliseconds(100))
+        await RunTeardown.awaitGrace(
+            pass, graceSeconds: graceSeconds, pollInterval: .milliseconds(100)
+        ) {
+            runTask != nil
+                && (pass.rootIdentity.map(ProcessTree.isRunning) ?? (kill(target, 0) == 0))
         }
         let signaled = escalate(pass)
-        stoppedRunPids = Set([Int(target)] + signaled.map { Int($0.pid) })
+        var stopped = Set(signaled)
+        if let root = pass.rootIdentity {
+            stopped.insert(root)
+        }
+        stoppedRunIdentities = Array(stopped)
         guard await waitForStoppingToClear(timeout: stopWaitTimeout) else {
             await recordStuckStop(after: stopWaitTimeout)
             return .stillStopping
@@ -938,6 +1227,7 @@ public actor ServerSupervisor {
         removalReason = reason
         let wasTerminal = !hasLiveRun
         _ = await stop(reason: reason)
+        DaemonActivity.shared.forgetPhase(key: writerID.uuidString)
         guard hasLiveRun else { return wasTerminal ? .alreadyTerminal : .stopped }
         stateWritesAbandoned = true
         return .gaveUp
@@ -980,15 +1270,6 @@ public actor ServerSupervisor {
         TeardownKeys(rootIdentity: rootIdentity, snapshot: lastDescendantSnapshot)
     }
 
-    /** A SIGTERM pass, carried into the SIGKILL pass that escalates it. */
-    private struct TeardownPass: Sendable {
-        /** The union the SIGTERM pass signaled over. */
-        let candidates: [ProcessIdentity]
-        let keys: TeardownKeys
-        let signalGroup: Bool
-        let target: pid_t
-    }
-
     /** The opening of every stop of a known pid: records what the stop asked
         for, moves the phase to `.stopping`, writes the reason into the
         server's own log, and sends the SIGTERM pass. The teardown keys are
@@ -996,7 +1277,7 @@ public actor ServerSupervisor {
         run during the log append and clear the live fields. */
     private func beginStop(
         target: pid_t, reason: String, deliberate: Bool, graceSeconds: Double
-    ) async -> TeardownPass {
+    ) async -> RunTeardown.Pass {
         pendingStop = StopRequest(
             deliberate: deliberate, reason: reason,
             waitBound: stopWaitBound(graceSeconds: graceSeconds))
@@ -1006,53 +1287,15 @@ public actor ServerSupervisor {
         return terminate(target: target, keys: keys, signalGroup: true)
     }
 
-    private func terminate(target: pid_t, keys: TeardownKeys, signalGroup: Bool) -> TeardownPass {
-        TeardownPass(
-            candidates: signalRun(target: target, keys: keys, signalGroup: signalGroup, signal: SIGTERM),
-            keys: keys, signalGroup: signalGroup, target: target)
+    private func terminate(target: pid_t, keys: TeardownKeys, signalGroup: Bool) -> RunTeardown.Pass {
+        RunTeardown.begin(
+            target: target, rootIdentity: keys.rootIdentity, snapshot: keys.snapshot,
+            signalGroup: signalGroup)
     }
 
-    /** The SIGKILL pass over a freshly re-derived union (new children may have
-        appeared during the grace window) plus everything the SIGTERM pass
-        already reached: a descendant that ignored that pass and then became
-        invisible to every live source (setsid, the now-dead root's parent
-        chain, younger than the snapshot) is still re-signaled, revalidated
-        against its recorded identity. The group is signaled only while the
-        root still lives, and otherwise the survivors individually. Returns the
-        union it signaled, which `stopAndConfirm` waits on. */
     @discardableResult
-    private func escalate(_ pass: TeardownPass) -> [ProcessIdentity] {
-        signalRun(
-            target: pass.target, keys: pass.keys, signalGroup: pass.signalGroup, signal: SIGKILL,
-            priorCandidates: pass.candidates)
-    }
-
-    /** One revalidated teardown pass. Descendants come from every source at once
-        (the startup snapshot, a fresh parent-chain sweep, the root's session
-        members, and the lineage walk over kernel unique ids), so a child that
-        escaped the group by setpgid or setsid is still found, even one that
-        reparented after the last snapshot. With `signalGroup`, the root's
-        process group is signaled only while `target` still names the process
-        `keys.rootIdentity` recorded at spawn or adopt; once it has exited (or
-        been recycled) the group is never touched and only the descendants that
-        still match their recorded identity are signaled individually. The
-        crash path, whose root is already reaped, passes `signalGroup: false`,
-        so `kill(-pid)` can never follow a recycled id. This is the one home for
-        turning a run's descendants into kernel signals. Returns the candidate
-        union it signaled over, so an escalation pass can remember what to
-        re-signal even after every live source has lost it. */
-    @discardableResult
-    private func signalRun(
-        target: pid_t, keys: TeardownKeys, signalGroup: Bool, signal: Int32,
-        priorCandidates: [ProcessIdentity] = []
-    ) -> [ProcessIdentity] {
-        let candidates = ProcessTree.liveDescendants(
-            rootPid: target, rootIdentity: keys.rootIdentity, snapshot: keys.snapshot,
-            priorCandidates: priorCandidates)
-        ProcessTree.signalTree(
-            descendants: candidates, rootIdentity: signalGroup ? keys.rootIdentity : nil,
-            signal: signal)
-        return candidates
+    private func escalate(_ pass: RunTeardown.Pass) -> [ProcessIdentity] {
+        RunTeardown.escalate(pass)
     }
 
     public func status() async -> ServerStatus {
@@ -1132,10 +1375,10 @@ public actor ServerSupervisor {
         } else {
             initialDelayMs = defaultInitialProbeDelayMs
         }
-        healthTask = Task { [prober, weak self] in
+        healthTask = Task { [powerState, prober, weak self] in
             try? await Task.sleep(for: .milliseconds(initialDelayMs))
             while !Task.isCancelled {
-                let policy = await PowerState.shared.probePolicy()
+                let policy = powerState.probePolicy()
                 if case .skip = policy {
                     try? await Task.sleep(for: .milliseconds(intervalMs))
                     continue
@@ -1205,6 +1448,7 @@ public actor ServerSupervisor {
                 scanObservedPort()
                 postHealthEvent(.healthy)
             }
+            settleConditionWaiters()
         } else {
             consecutiveFailures += 1
             consecutiveSuccesses = 0
@@ -1497,7 +1741,7 @@ public actor ServerSupervisor {
         observedPort = nil
         recentLogTail = .unread
         lastDescendantSnapshot = []
-        stoppedRunPids = []
+        stoppedRunIdentities = []
         if let pending = pendingSpawn {
             declaredPort = pending.declaredPort
             effectivePort = pending.effectivePort
@@ -1508,7 +1752,7 @@ public actor ServerSupervisor {
             pendingSpawn = nil
         }
         clearRunHealth()
-        runningSpecHash = Self.specHash(spec)
+        runningSpecHash = currentSpecHash
     }
 
     /** Drops this run's health result. Called when the run ends and when the
@@ -1554,13 +1798,28 @@ public actor ServerSupervisor {
         /** This run has not exited. The previous process's code stays out of
             status, so a healthy restart does not read as a failure. */
         lastExit = nil
+        /** Read any recorded handoff offsets before the single state write
+            clears `spoolPositions` ahead of starting the tailers, so adoption
+            pays one atomic write instead of two and a daemon that dies right
+            after cannot leave stale offsets behind. */
+        let positions: SpoolPositions?
+        if case .adopted = supervision {
+            positions = await registry.persistedState(serverID: serverID)?.spoolPositions
+        } else {
+            positions = nil
+        }
+        await registryUpdate { entry in
+            if case .adopted(let boundPort) = supervision { entry.boundPort = boundPort }
+            entry.lastExit = nil
+            entry.phase = .starting
+            entry.pid = Int(childPid)
+            entry.resumeOnBoot = true
+            entry.spawnError = nil
+            entry.spoolPositions = nil
+            entry.startedAt = runStartedAt
+        }
         switch supervision {
         case .adopted:
-            /** The recorded positions serve this adoption only: cleared before
-                the tailers start, so a daemon that dies right after cannot
-                leave offsets for a later adoption to replay from. */
-            let positions = await registry.persistedState(serverID: serverID)?.spoolPositions
-            if positions != nil { await registryUpdate { $0.spoolPositions = nil } }
             await startTailers(startAtEnd: true, resumeFrom: positions)
             await logStore.append(stream: .sys, text: "adopted pid=\(childPid)")
             await events?.post(
@@ -1573,16 +1832,6 @@ public actor ServerSupervisor {
         }
         startHealthMonitor()
         startDescendantWatch()
-        await registryUpdate { entry in
-            if case .adopted(let boundPort) = supervision { entry.boundPort = boundPort }
-            entry.lastExit = nil
-            entry.phase = .starting
-            entry.pid = Int(childPid)
-            entry.resumeOnBoot = true
-            entry.spawnError = nil
-            entry.spoolPositions = nil
-            entry.startedAt = runStartedAt
-        }
         spawnWaiters.settleAll()
     }
 
@@ -1599,12 +1848,17 @@ public actor ServerSupervisor {
         await registryUpdate { $0.spoolPositions = positions }
     }
 
-    private func recordSpawn(pid childPid: pid_t) async {
+    private func recordSpawn(_ spawned: SpawnedProcess) async {
+        let childPid = spawned.pid
         pid = childPid
-        /** Nil when a short-lived root was already reaped before this hop ran:
-            teardown then never signals the group, and the lineage walk keys on
-            the snapshot's ids alone. */
-        rootIdentity = readIdentity(childPid)
+        /** Prefer the identity captured at spawn by the launcher while the
+            child was still its own; nil only when that read (or a test's
+            injected reader) found no live identity. */
+        if let readIdentity {
+            rootIdentity = readIdentity(childPid)
+        } else {
+            rootIdentity = spawned.identity ?? ProcessTree.identity(of: childPid)
+        }
         refreshDescendantSnapshot()
         if let removalReason {
             await stopRemovedSpawn(target: childPid, reason: removalReason)
@@ -1760,16 +2014,21 @@ public actor ServerSupervisor {
         terminalEvidence = tail
     }
 
-    private func recordSpawnFailure(_ error: SpawnError) async {
-        spawnError = error
+    private func recordSpawnFailure(_ error: SpawnError, generation: UInt64) async {
+        guard generation == runGeneration else { return }
         await logStore.append(stream: .sys, text: "spawn failed: \(error.message)")
+        guard generation == runGeneration else { return }
         await events?.post(kind: .failed, project: projectPath, server: spec.name, detail: error.message)
+        guard generation == runGeneration else { return }
+        let tail = await readLogTail()
+        guard generation == runGeneration else { return }
+        spawnError = error
         pid = nil
         startedAt = nil
         runTask = nil
         healthTask?.cancel()
         healthTask = nil
-        let tail = await readLogTail()
+        stoppedRunIdentities = []
         storeTerminalTail(tail)
         let evidence = terminalEvidence
         await registryUpdate { entry in
@@ -1779,6 +2038,7 @@ public actor ServerSupervisor {
             entry.startedAt = nil
             entry.terminalEvidence = evidence
         }
+        guard generation == runGeneration else { return }
         phase = .failed
         spawnWaiters.settleAll()
     }
@@ -1792,11 +2052,12 @@ public actor ServerSupervisor {
         let capturedPid = pid
         let capturedKeys = teardownKeys
         runGeneration += 1
+        let outcomeGeneration = runGeneration
         healthTask?.cancel()
         healthTask = nil
         switch outcome {
         case .spawnFailed(let error):
-            await recordSpawnFailure(error)
+            await recordSpawnFailure(error, generation: outcomeGeneration)
             return
         case .exited(let code):
             lastExit = LastExit(at: Date(), code: code, signal: nil)
@@ -1968,7 +2229,7 @@ public actor ServerSupervisor {
 
     private func specStaleFlag() -> Bool? {
         guard pid != nil, let running = runningSpecHash else { return nil }
-        return running == Self.specHash(spec) ? nil : true
+        return running == currentSpecHash ? nil : true
     }
 
     /** Parks the caller on `list` while `pending` holds, until the transition
@@ -1978,7 +2239,7 @@ public actor ServerSupervisor {
         registration. */
     private func park(
         on list: WaiterList, timeout: Duration?, activity kind: ActivityKind,
-        while pending: () -> Bool
+        clock: WaitClock = .continuous, while pending: () -> Bool
     ) async {
         let id = UUID()
         let activity = DaemonActivity.shared.begin(kind, label: serverID)
@@ -1990,7 +2251,15 @@ public actor ServerSupervisor {
             }
             let deadlineTask = timeout.map { timeout in
                 Task { [weak self] in
-                    try? await Task.sleep(for: timeout)
+                    do {
+                        if clock == .suspending {
+                            try await SuspendingClock().sleep(for: timeout)
+                        } else {
+                            try await Task.sleep(for: timeout)
+                        }
+                    } catch {
+                        return
+                    }
                     await self?.expireWaiter(id: id, on: list)
                 }
             }
@@ -2037,9 +2306,12 @@ public actor ServerSupervisor {
         hang the wire request that asked for it: `stop()` and `start()` by
         the stop's own wait bound, `ensure()` by its own timeout. Returns
         false only when the deadline fired first. */
-    private func waitForStoppingToClear(timeout: Duration) async -> Bool {
+    private func waitForStoppingToClear(timeout: Duration, clock: WaitClock = .continuous) async -> Bool {
         guard phase == .stopping else { return true }
-        await park(on: .stopping, timeout: timeout, activity: .stopWait) { phase == .stopping }
+        guard timeout > .zero else { return false }
+        await park(on: .stopping, timeout: timeout, activity: .stopWait, clock: clock) {
+            phase == .stopping
+        }
         return phase != .stopping
     }
 

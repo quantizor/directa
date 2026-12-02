@@ -32,16 +32,20 @@ public struct StateFile: Codable, Sendable {
 }
 
 /** Where a tailer stopped in one spool file: the spool's identity (device and
-    inode, so a replaced file is told from the one the tailer read) and the
-    byte offset of the first spool byte not yet in the structured log. */
+    inode, so a replaced file is told from the one the tailer read), the byte
+    offset of the first spool byte not yet in the structured log, and whether
+    the framer was discarding the remainder of a cut line at pause time.
+    `discarding` is optional so older state files keep parsing. */
 public struct SpoolPosition: Codable, Equatable, Sendable {
     public var bytesRead: UInt64
     public var device: Int
+    public var discarding: Bool?
     public var inode: UInt64
 
-    public init(bytesRead: UInt64, device: Int, inode: UInt64) {
+    public init(bytesRead: UInt64, device: Int, discarding: Bool? = nil, inode: UInt64) {
         self.bytesRead = bytesRead
         self.device = device
+        self.discarding = discarding
         self.inode = inode
     }
 }
@@ -202,7 +206,7 @@ public actor Registry {
     }
 
     /** Drop a project entirely (trust + ad-hoc servers). Used when the checkout
-        path is gone so registry/Spotlight stop claiming it. */
+        path is gone so the registry stops claiming it. */
     public func removeProject(_ path: String) throws {
         let project = Self.normalize(path)
         guard registry.projects[project] != nil else { return }

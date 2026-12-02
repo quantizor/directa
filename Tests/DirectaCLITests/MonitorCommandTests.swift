@@ -648,41 +648,70 @@ private actor FakeMonitorClock: MonitorClock {
     }
 }
 
-/** Every `directa monitor` budget flag validated at the parser boundary. */
+/** Every `directa monitor` budget flag validated inside `Monitor.run()` so bad
+    values reach the CLI usage envelope (exit 2, JSON error on stdout under
+    `--json`) rather than ArgumentParser's exit 64. */
 @Suite struct MonitorFlagOptionTests {
-    /** Direct calls to the transform functions: a value `Monitor.parse`
-        hands one of these throws the raw `ValidationError`, with a message
-        naming the offending value and the accepted range. */
-    private static let lineRanges = [
-        MonitorLimits.errorsPerArmRange, MonitorLimits.errorsPerMinuteRange, MonitorLimits.linesPerArmRange,
-        MonitorLimits.linesPerMinuteRange,
+    private static let lineSpecs: [(flag: String, range: ClosedRange<Int>)] = [
+        ("--errors-per-arm", MonitorLimits.errorsPerArmRange),
+        ("--errors-per-minute", MonitorLimits.errorsPerMinuteRange),
+        ("--lines-per-arm", MonitorLimits.linesPerArmRange),
+        ("--lines-per-minute", MonitorLimits.linesPerMinuteRange),
     ]
 
     @Test func everyFlagRejectsBelowItsRange() {
-        let low = #expect(throws: ValidationError.self) {
-            try MonitorFlagOption.lines(in: MonitorLimits.linesPerMinuteRange)("0")
+        #expect(
+            MonitorFlagOption.lines("0", flag: "--lines-per-minute", in: MonitorLimits.linesPerMinuteRange)
+                == .failure(
+                    WireError(code: .usage, message: "--lines-per-minute must be between 1 and 1200, got 0")))
+        for spec in Self.lineSpecs {
+            let result = MonitorFlagOption.lines(
+                String(spec.range.lowerBound - 1), flag: spec.flag, in: spec.range)
+            guard case .failure(let error) = result else {
+                Issue.record("expected failure below range for \(spec.flag)")
+                continue
+            }
+            #expect(error.code == .usage)
+            #expect(CLIRunner.exitStatus(for: error.code) == 2)
         }
-        #expect(low?.message == "must be between 1 and 1200, got 0")
-        for range in Self.lineRanges {
-            #expect(throws: ValidationError.self) { try MonitorFlagOption.lines(in: range)(String(range.lowerBound - 1)) }
-        }
-        let tickLow = #expect(throws: ValidationError.self) { try MonitorFlagOption.tick("0.1") }
-        #expect(tickLow?.message == "must be between 0.5 and 60 seconds, got 0.1")
+        #expect(
+            MonitorFlagOption.tick("0.1")
+                == .failure(
+                    WireError(code: .usage, message: "--tick must be between 0.5 and 60 seconds, got 0.1")))
     }
 
     @Test func everyFlagRejectsAboveItsRange() {
-        for range in Self.lineRanges {
-            #expect(throws: ValidationError.self) { try MonitorFlagOption.lines(in: range)(String(range.upperBound + 1)) }
+        for spec in Self.lineSpecs {
+            let result = MonitorFlagOption.lines(
+                String(spec.range.upperBound + 1), flag: spec.flag, in: spec.range)
+            guard case .failure(let error) = result else {
+                Issue.record("expected failure above range for \(spec.flag)")
+                continue
+            }
+            #expect(error.code == .usage)
         }
-        #expect(throws: ValidationError.self) { try MonitorFlagOption.tick("61") }
+        guard case .failure(let tickError) = MonitorFlagOption.tick("61") else {
+            Issue.record("expected failure above range for --tick")
+            return
+        }
+        #expect(tickError.code == .usage)
     }
 
     @Test func garbageTextIsRejectedForEveryFlag() {
-        for range in Self.lineRanges {
-            #expect(throws: ValidationError.self) { try MonitorFlagOption.lines(in: range)("soon") }
+        for spec in Self.lineSpecs {
+            guard case .failure(let error) = MonitorFlagOption.lines("soon", flag: spec.flag, in: spec.range) else {
+                Issue.record("expected failure on garbage text for \(spec.flag)")
+                continue
+            }
+            #expect(error.code == .usage)
         }
-        #expect(throws: ValidationError.self) { try MonitorFlagOption.tick("soon") }
-        #expect(throws: ValidationError.self) { try MonitorFlagOption.tick("nan") }
+        for badTick in ["soon", "nan", "inf"] {
+            guard case .failure(let error) = MonitorFlagOption.tick(badTick) else {
+                Issue.record("expected failure on '\(badTick)' for --tick")
+                continue
+            }
+            #expect(error.code == .usage)
+        }
     }
 
     @Test func rangeTextReadsLikeTheHelp() {
@@ -690,48 +719,63 @@ private actor FakeMonitorClock: MonitorClock {
         #expect(MonitorFlagOption.rangeText(MonitorLimits.tickRange) == "0.5-60")
     }
 
-    /** Every flag actually routes through its validator at the CLI's own
-        parser boundary (not just when called directly): a bad value fails
-        `Monitor.parse` itself. `ArgumentParser` wraps the transform's thrown
-        `ValidationError` in its own `CommandError`, so this asserts
-        `(any Error).self` rather than `ValidationError.self`. */
-    @Test func everyFlagIsWiredThroughItsValidatorAtTheParserBoundary() {
-        #expect(throws: (any Error).self) { try Monitor.parse(["web", "--lines-per-minute", "0"]) }
-        #expect(throws: (any Error).self) { try Monitor.parse(["web", "--lines-per-arm", "0"]) }
-        #expect(throws: (any Error).self) { try Monitor.parse(["web", "--errors-per-minute", "0"]) }
-        #expect(throws: (any Error).self) { try Monitor.parse(["web", "--errors-per-arm", "0"]) }
-        #expect(throws: (any Error).self) { try Monitor.parse(["web", "--tick", "0.1"]) }
+    /** Every bad flag (including negative numbers like `-1`) gets past
+        ArgumentParser so `Monitor.run()` emits the JSON error envelope and
+        exits 2 instead of ArgumentParser exiting 64. */
+    @Test func badFlagValuesGetPastTheParserToTheUsageEnvelope() throws {
+        let cases: [[String]] = [
+            ["web", "--lines-per-minute", "0", "--json"],
+            ["web", "--lines-per-minute", "-1", "--json"],
+            ["web", "--lines-per-arm", "0"],
+            ["web", "--errors-per-minute", "0"],
+            ["web", "--errors-per-arm", "0"],
+            ["web", "--tick", "0.1"],
+            ["web", "--tick", "-1"],
+            ["web", "--tick", "nan"],
+        ]
+        for args in cases {
+            let parsed = try Monitor.parse(args)
+            guard case .failure(let error) = parsed.resolveOptions() else {
+                Issue.record("expected resolveOptions failure for \(args)")
+                continue
+            }
+            #expect(error.code == .usage)
+            #expect(CLIRunner.exitStatus(for: error.code) == 2)
+        }
     }
 
-    @Test func aBoundaryValueOnEachEndOfEveryRangeParses() throws {
+    @Test func aBoundaryValueOnEachEndOfEveryRangeResolves() throws {
         let low = try Monitor.parse([
             "web", "--lines-per-minute", "1", "--lines-per-arm", "1", "--errors-per-minute", "1",
             "--errors-per-arm", "1", "--tick", "0.5",
         ])
-        #expect(low.linesPerMinute == 1)
-        #expect(low.linesPerArm == 1)
-        #expect(low.errorsPerMinute == 1)
-        #expect(low.errorsPerArm == 1)
-        #expect(low.tick == 0.5)
+        let lowResolved = try low.resolveOptions().get()
+        #expect(lowResolved.budgets.linesPerMinute == 1)
+        #expect(lowResolved.budgets.linesPerArm == 1)
+        #expect(lowResolved.budgets.errorsPerMinute == 1)
+        #expect(lowResolved.budgets.errorsPerArm == 1)
+        #expect(lowResolved.tick == 0.5)
 
         let high = try Monitor.parse([
             "web", "--lines-per-minute", "1200", "--lines-per-arm", "20000", "--errors-per-minute", "600",
             "--errors-per-arm", "5000", "--tick", "60",
         ])
-        #expect(high.linesPerMinute == 1200)
-        #expect(high.linesPerArm == 20000)
-        #expect(high.errorsPerMinute == 600)
-        #expect(high.errorsPerArm == 5000)
-        #expect(high.tick == 60)
+        let highResolved = try high.resolveOptions().get()
+        #expect(highResolved.budgets.linesPerMinute == 1200)
+        #expect(highResolved.budgets.linesPerArm == 20000)
+        #expect(highResolved.budgets.errorsPerMinute == 600)
+        #expect(highResolved.budgets.errorsPerArm == 5000)
+        #expect(highResolved.tick == 60)
     }
 
     @Test func defaultsMatchMonitorLimits() throws {
         let parsed = try Monitor.parse(["web"])
-        #expect(parsed.linesPerMinute == MonitorLimits.linesPerMinuteDefault)
-        #expect(parsed.linesPerArm == MonitorLimits.linesPerArmDefault)
-        #expect(parsed.errorsPerMinute == MonitorLimits.errorsPerMinuteDefault)
-        #expect(parsed.errorsPerArm == MonitorLimits.errorsPerArmDefault)
-        #expect(parsed.tick == MonitorLimits.tickDefault)
+        let resolved = try parsed.resolveOptions().get()
+        #expect(resolved.budgets.linesPerMinute == MonitorLimits.linesPerMinuteDefault)
+        #expect(resolved.budgets.linesPerArm == MonitorLimits.linesPerArmDefault)
+        #expect(resolved.budgets.errorsPerMinute == MonitorLimits.errorsPerMinuteDefault)
+        #expect(resolved.budgets.errorsPerArm == MonitorLimits.errorsPerArmDefault)
+        #expect(resolved.tick == MonitorLimits.tickDefault)
     }
 }
 

@@ -76,8 +76,17 @@ public final class DaemonTelemetry: Sendable {
             if let mark = TelemetryMark.forActivity(event, daemonPid: pid, time: Date()) {
                 log.append(mark)
             }
-            if case .began(let token) = event, token.triggersBurst {
+            switch event {
+            case .began(let token) where token.triggersBurst:
                 sampler.wakeNow()
+            case .ended(let token, _, let seconds)
+                where !token.isSelfDirected && token.kind.triggersSlowBurst
+                    && seconds > TelemetryMark.slowOperationSeconds:
+                sampler.wakeNow()
+            case .laneWaited:
+                sampler.wakeNow()
+            default:
+                break
             }
         }
         sampler.start()

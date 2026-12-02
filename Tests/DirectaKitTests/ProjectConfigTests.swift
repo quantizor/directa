@@ -76,7 +76,9 @@ import Testing
         let ok = ProjectFileConfig(
             lifecycle: ["switch": [["pnpm", "install"]]],
             servers: ["a": ProjectFileServer(command: ["x"])])
-        #expect(ProjectConfigLoader.validate(config: ok, project: "/p").errors.isEmpty)
+        let okView = ProjectConfigLoader.validate(config: ok, project: "/p")
+        #expect(okView.errors.isEmpty)
+        #expect(okView.lifecycle == ["switch": [["pnpm", "install"]]])
     }
 
     @Test func aMonorepoSizedFileStillValidates() {

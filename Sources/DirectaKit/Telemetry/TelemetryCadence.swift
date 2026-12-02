@@ -35,7 +35,7 @@ public enum TelemetryCadence {
         }
 
         public static let standard = Policy(
-            baselineSeconds: 10, burstSeconds: 1, burstThreadFraction: 0.5, burstTailSeconds: 60,
+            baselineSeconds: 60, burstSeconds: 1, burstThreadFraction: 0.5, burstTailSeconds: 15,
             thresholdCooldownSeconds: 60, thresholdThreadFraction: 0.75)
 
         public func burstThreads(limit: Int) -> Int {

@@ -157,6 +157,13 @@ import Testing
         let next = PortMaterializer.materialize(spec: spec, effectivePort: nil)
         #expect(next.heads?["admin"] == "/admin")
     }
+
+    @Test func relativeHealthcheckWithoutHostResolvesAgainstLoopbackPortBase() {
+        let health = HealthCheckSpec(type: .http, url: "/health")
+        let spec = ServerSpec(command: ["serve"], healthcheck: health, name: "api", port: 4000)
+        let next = PortMaterializer.materialize(spec: spec, effectivePort: 4000)
+        #expect(next.healthcheck?.url == "http://127.0.0.1:4000/health")
+    }
 }
 
 @Suite struct LocalOverlayTests {

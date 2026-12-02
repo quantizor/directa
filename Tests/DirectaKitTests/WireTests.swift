@@ -611,6 +611,109 @@ import Testing
         )
         #expect(LogsQueryParams(grep: "error|warn", name: "w", project: "/p").refusal() == nil)
     }
+
+    /** `HealthCheckSpec.insecure` is optional so existing configs without it
+        keep parsing and encode unchanged, while `insecure: true` round-trips
+        in sorted key order. */
+    @Test func healthCheckSpecInsecureRoundTripsAndOmitsWhenNil() throws {
+        let plain = HealthCheckSpec(type: .http, url: "https://127.0.0.1:8443/health")
+        #expect(
+            try encoded(plain)
+                == #"{"type":"http","url":"https://127.0.0.1:8443/health"}"#)
+        let insecure = HealthCheckSpec(
+            insecure: true, type: .http, url: "https://127.0.0.1:8443/health")
+        let insecureJSON = try encoded(insecure)
+        #expect(
+            insecureJSON
+                == #"{"insecure":true,"type":"http","url":"https://127.0.0.1:8443/health"}"#)
+        #expect(
+            try JSONCoding.decoder().decode(HealthCheckSpec.self, from: Data(insecureJSON.utf8))
+                == insecure)
+        #expect(
+            try JSONCoding.decoder().decode(
+                HealthCheckSpec.self,
+                from: Data(#"{"type":"http","url":"https://127.0.0.1:8443/health"}"#.utf8)
+            ).insecure == nil)
+    }
+
+    /** Every project-scoped wire param conforms to `ProjectScoped` so the
+        daemon's decode seam can normalize `project` generically. */
+    @Test func projectScopedParamsMutateProjectThroughTheProtocol() {
+        func normalized<T: ProjectScoped>(_ value: T) -> String {
+            var copy = value
+            copy.project = "/canonical"
+            return copy.project
+        }
+        #expect(normalized(ServerTargetParams(name: "web", project: "/raw")) == "/canonical")
+        #expect(normalized(ProjectParams(project: "/raw")) == "/canonical")
+        #expect(
+            normalized(
+                RegisterParams(project: "/raw", spec: ServerSpec(command: ["x"], name: "web")))
+                == "/canonical")
+        #expect(
+            normalized(EnsureParams(name: "web", project: "/raw", timeoutSeconds: 5))
+                == "/canonical")
+        #expect(
+            normalized(
+                WaitParams(condition: .healthy, name: "web", project: "/raw", timeoutSeconds: 5))
+                == "/canonical")
+        #expect(normalized(RestartParams(project: "/raw")) == "/canonical")
+        #expect(normalized(GroupParams(project: "/raw")) == "/canonical")
+        #expect(
+            normalized(LockParams(holderPid: 1, project: "/raw", resource: "db")) == "/canonical")
+        #expect(normalized(LockStatusParams(project: "/raw", resource: "db")) == "/canonical")
+        #expect(normalized(ProjectOnlyParams(project: "/raw")) == "/canonical")
+        #expect(
+            normalized(WriteConfigParams(baselineHash: "", content: "{}", project: "/raw"))
+                == "/canonical")
+        #expect(normalized(InitConfigParams(mode: .create, project: "/raw")) == "/canonical")
+        #expect(normalized(LogsQueryParams(name: "web", project: "/raw")) == "/canonical")
+        #expect(normalized(MarkParams(project: "/raw", text: "m")) == "/canonical")
+    }
+
+    @Test func serverSpecValidationRejectsInvalidHealthcheckURLs() {
+        let empty = ServerSpec(
+            command: ["x"], healthcheck: HealthCheckSpec(type: .http, url: ""), name: "api", port: 3000)
+        #expect(empty.validationErrors().contains { $0.contains("healthcheck url is empty") })
+
+        let relativeNoBase = ServerSpec(
+            command: ["x"], healthcheck: HealthCheckSpec(type: .http, url: "/health"), name: "api")
+        #expect(
+            relativeNoBase.validationErrors().contains {
+                $0.contains("healthcheck url") && $0.contains("no port or url to resolve it against")
+            })
+
+        let relativeWithPort = ServerSpec(
+            command: ["x"], healthcheck: HealthCheckSpec(type: .http, url: "/health"), name: "api",
+            port: 3000)
+        #expect(relativeWithPort.validationErrors().isEmpty)
+
+        let relativeWithURL = ServerSpec(
+            command: ["x"], healthcheck: HealthCheckSpec(type: .http, url: "/health"), name: "api",
+            url: "http://app.localhost:3000/")
+        #expect(relativeWithURL.validationErrors().isEmpty)
+
+        let hostless = ServerSpec(
+            command: ["x"], healthcheck: HealthCheckSpec(type: .http, url: "health"), name: "api",
+            port: 3000)
+        #expect(
+            hostless.validationErrors().contains {
+                $0.contains("healthcheck url") && $0.contains("neither an absolute URL nor a path starting with '/'")
+            })
+
+        let emptyHost = ServerSpec(
+            command: ["x"], healthcheck: HealthCheckSpec(type: .http, url: "http:///health"), name: "api",
+            port: 3000)
+        #expect(
+            emptyHost.validationErrors().contains {
+                $0.contains("healthcheck url") && $0.contains("neither an absolute URL nor a path starting with '/'")
+            })
+
+        let tokenized = ServerSpec(
+            command: ["x"], healthcheck: HealthCheckSpec(type: .http, url: "http://{host}:{port}/health"),
+            name: "api", port: 3000)
+        #expect(tokenized.validationErrors().isEmpty)
+    }
 }
 
 @Suite(.temporaryTree) struct PathTests {

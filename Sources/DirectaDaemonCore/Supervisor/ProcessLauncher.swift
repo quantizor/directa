@@ -34,6 +34,20 @@ public struct SpawnCapture: Sendable {
     }
 }
 
+/** A newly spawned root process reported to `onSpawned`, carrying the
+    `ProcessIdentity` captured at spawn before any actor hop so teardown keeps
+    the root's kernel unique id even if the root exits before the supervisor
+    actor runs. */
+public struct SpawnedProcess: Equatable, Sendable {
+    public let identity: ProcessIdentity?
+    public let pid: pid_t
+
+    public init(identity: ProcessIdentity?, pid: pid_t) {
+        self.identity = identity
+        self.pid = pid
+    }
+}
+
 /** Seam isolating swift-subprocess from the supervisor. The fallback,
     if the API churns, is posix_spawn with POSIX_SPAWN_SETSID, its exit watched
     through `ExitWatcher` exactly as `LaunchdJobLauncher`'s children are; the
@@ -61,6 +75,21 @@ public protocol ProcessLauncher: Sendable {
         onSpawn: @escaping @Sendable (pid_t) async -> Void
     ) async -> ProcessOutcome
 
+    /** Identity-preserving variant of `run`: captures the child's
+        `ProcessIdentity` (including its kernel unique id) synchronously at
+        spawn while the process is still the launcher's own, before handing
+        control across any actor hop. Production launchers implement this
+        directly; test doubles that only implement the `pid_t` overload inherit
+        a default forwarder. */
+    func run(
+        argv: [String],
+        capture: SpawnCapture,
+        cwd: String?,
+        environment: [String: String],
+        onExitedBeforeWatch: @escaping @Sendable (pid_t?) async -> Void,
+        onSpawned: @escaping @Sendable (SpawnedProcess) async -> Void
+    ) async -> ProcessOutcome
+
     /** Arms the exit watch for a process this launcher did not spawn, before
         the caller records anything about it. False means the pid cannot be
         watched (an implementation with no way to watch a non-child, or a pid
@@ -77,6 +106,38 @@ public protocol ProcessLauncher: Sendable {
     func adopt(pid: pid_t, label: String) async -> ProcessOutcome
 }
 
+extension ProcessLauncher {
+    public func run(
+        argv: [String],
+        capture: SpawnCapture,
+        cwd: String?,
+        environment: [String: String],
+        onExitedBeforeWatch: @escaping @Sendable (pid_t?) async -> Void,
+        onSpawn: @escaping @Sendable (pid_t) async -> Void
+    ) async -> ProcessOutcome {
+        await run(
+            argv: argv, capture: capture, cwd: cwd, environment: environment,
+            onExitedBeforeWatch: onExitedBeforeWatch,
+            onSpawned: { spawned in await onSpawn(spawned.pid) })
+    }
+
+    public func run(
+        argv: [String],
+        capture: SpawnCapture,
+        cwd: String?,
+        environment: [String: String],
+        onExitedBeforeWatch: @escaping @Sendable (pid_t?) async -> Void,
+        onSpawned: @escaping @Sendable (SpawnedProcess) async -> Void
+    ) async -> ProcessOutcome {
+        await run(
+            argv: argv, capture: capture, cwd: cwd, environment: environment,
+            onExitedBeforeWatch: onExitedBeforeWatch,
+            onSpawn: { pid in
+                await onSpawned(SpawnedProcess(identity: ProcessTree.identity(of: pid), pid: pid))
+            })
+    }
+}
+
 public struct SubprocessLauncher: ProcessLauncher {
     public init() {}
 
@@ -86,7 +147,7 @@ public struct SubprocessLauncher: ProcessLauncher {
         cwd: String?,
         environment: [String: String],
         onExitedBeforeWatch: @escaping @Sendable (pid_t?) async -> Void,
-        onSpawn: @escaping @Sendable (pid_t) async -> Void
+        onSpawned: @escaping @Sendable (SpawnedProcess) async -> Void
     ) async -> ProcessOutcome {
         guard let first = argv.first, !first.isEmpty else {
             return .spawnFailed(SpawnError(errno: Int(EINVAL), message: "empty command"))
@@ -115,7 +176,9 @@ public struct SubprocessLauncher: ProcessLauncher {
                 output: .fileDescriptor(outFD, closeAfterSpawningProcess: false),
                 error: .fileDescriptor(errFD, closeAfterSpawningProcess: false)
             ) { execution in
-                await onSpawn(execution.processIdentifier.value)
+                let pid = execution.processIdentifier.value
+                let identity = ProcessTree.identity(of: pid)
+                await onSpawned(SpawnedProcess(identity: identity, pid: pid))
             }
             switch result.terminationStatus {
             case .exited(let code):

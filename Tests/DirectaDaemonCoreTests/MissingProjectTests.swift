@@ -13,10 +13,6 @@ import Testing
     belongs to the terminal case only, or a live server's stop is recorded
     twice. */
 @Suite(.temporaryTree) struct MissingProjectTests {
-    private func makeEnv() throws -> RouterEnv {
-        try makeRouterEnv(named: "missing-project")
-    }
-
     /** Never binds a port and exits only on signal, so starting it proves
         nothing about health or port ownership, only that a supervisor exists. */
     private func sleeperSpec(name: String) -> ServerSpec {
@@ -24,7 +20,7 @@ import Testing
     }
 
     @Test func forgottenLiveServerPostsExactlyOneStoppedEvent() async throws {
-        let env = try makeEnv()
+        let env = try makeRouterEnv(named: "missing-project")
         let registry = Registry(paths: env.paths)
         try await registry.register(project: env.project, spec: sleeperSpec(name: "web"))
         let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
@@ -59,7 +55,7 @@ import Testing
         `recordOutcome` still posts the one `stopped` event; the teardown adds
         none of its own. */
     @Test func forgottenServerWhoseStopHangsStaysForgotten() async throws {
-        let env = try makeEnv()
+        let env = try makeRouterEnv(named: "missing-project")
         let registry = Registry(paths: env.paths)
         try await registry.register(project: env.project, spec: sleeperSpec(name: "web"))
         let gate = AdoptGate()
@@ -95,7 +91,7 @@ import Testing
         logged at error level rather than dropped silently, and the forget
         still completes. */
     @Test func forgetLogsARetirementItCannotSave() async throws {
-        let env = try makeEnv()
+        let env = try makeRouterEnv(named: "missing-project")
         let registry = Registry(paths: env.paths)
         try await registry.register(project: env.project, spec: sleeperSpec(name: "web"))
         let gate = AdoptGate()
@@ -133,17 +129,17 @@ import Testing
     }
 
     @Test func forgottenTerminalServerStillPostsAStoppedEvent() async throws {
-        let env = try makeEnv()
+        let env = try makeRouterEnv(named: "missing-project")
         let registry = Registry(paths: env.paths)
-        try await registry.register(project: env.project, spec: sleeperSpec(name: "web"))
         let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
 
-        /** A plain status query lazily creates a resident supervisor (so
+        /** Registering through the router creates a resident supervisor (so
             `forgetMissingProject` finds one in `supervisors`) that never spawned
             anything, leaving it at the terminal `.stopped` phase `stop()`
             no-ops on. */
         _ = try await router.call(
-            .serverStatus, ProjectParams(project: env.project), ServerListResult.self)
+            .serverRegister, RegisterParams(project: env.project, spec: sleeperSpec(name: "web")),
+            ServerResult.self)
 
         let canonicalProject = canonicalProjectPath(env.project)
         try FileManager.default.removeItem(atPath: env.project)
@@ -166,7 +162,7 @@ import Testing
         being forgotten on the schedule the first miss started: a later check
         past that original interval sees the path present and does nothing. */
     @Test func aPathThatReappearsIsNeverForgotten() async throws {
-        let env = try makeEnv()
+        let env = try makeRouterEnv(named: "missing-project")
         let registry = Registry(paths: env.paths)
         try await registry.register(project: env.project, spec: sleeperSpec(name: "web"))
         let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
@@ -191,5 +187,26 @@ import Testing
         _ = try await router.call(
             .serverStop, ServerTargetParams(name: "web", project: env.project),
             ServerResult.self)
+    }
+
+    @Test func pruneMissingProjectsCleansOrphanedStateRowsWithoutRegistryEntry() async throws {
+        let env = try makeRouterEnv(named: "missing-project")
+        let registry = Registry(paths: env.paths)
+        let canonicalProject = canonicalProjectPath(env.project)
+        let id = serverID(project: canonicalProject, name: "web")
+        try await registry.updateState(serverID: id, writer: .router) { entry in
+            entry.phase = .stopped
+            entry.resumeOnBoot = true
+        }
+        #expect(await registry.project(canonicalProject) == nil)
+        let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
+
+        try FileManager.default.removeItem(atPath: env.project)
+        let now = Date()
+        #expect(await router.pruneMissingProjects(now: now) == 0)
+        #expect(
+            await router.pruneMissingProjects(
+                now: now.addingTimeInterval(Router.missingProjectSweepIntervalSeconds)) == 1)
+        #expect(await registry.persistedState(serverID: id) == nil)
     }
 }

@@ -55,12 +55,16 @@ test: sweep-test-temp sweep-swift-temp
 	@root="$$(mktemp -d "$$(getconf DARWIN_USER_TEMP_DIR)directa-run.XXXXXX")" || exit 1; \
 	echo $$$$ > "$$root/.owner"; \
 	SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH=$(TEST_PARALLEL_WIDTH) \
+	DIRECTA_TEST_RUN_ID="$$root" \
 	DIRECTA_TEST_TEMP_ROOT="$$root" swift test --disable-xctest; status=$$?; \
-	procs="$$(pgrep -fl -- "$$root" || true)"; \
-	if [ -n "$$procs" ]; then \
-		echo "error: the test run left processes running that name $$root:" >&2; \
-		echo "$$procs" >&2; \
-		for pid in $$(pgrep -f -- "$$root" || true); do kill -KILL "$$pid" 2>/dev/null || true; done; \
+	pids="$$( ( \
+		pgrep -f -- "$$root" || true; \
+		ps -axEww -o pid=,command= | awk -v id="$$root" 'BEGIN { tag = "DIRECTA_TEST_RUN_ID=" id } index($$0, tag) > 0 { print $$1 }' \
+	) | sort -nu | awk -v me="$$$$" '$$1 != me' )"; \
+	if [ -n "$$pids" ]; then \
+		echo "error: the test run left processes running for $$root:" >&2; \
+		ps -o pid=,command= -p "$$(printf '%s' "$$pids" | tr '\n' ',' | sed 's/,$$//')" >&2 || echo "$$pids" >&2; \
+		for pid in $$pids; do kill -KILL "$$pid" 2>/dev/null || true; done; \
 		echo "fix: a test must stop every process it spawns before it returns; the processes above were killed" >&2; \
 		rm -rf "$$root"; \
 		exit 1; \

@@ -16,7 +16,7 @@ private func makeRecoverEnv() throws -> RecoverEnv {
     let project = base.appending(path: "proj")
     try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
     return RecoverEnv(
-        paths: DirectaPaths(dataDir: base.appending(path: "data"), logsDir: base.appending(path: "logs")),
+        paths: .scratch(in: base),
         projectPath: project.path)
 }
 
@@ -1601,6 +1601,59 @@ private func logTexts(router: Router, project: String, name: String) async throw
         #expect(try await pausedNames(router, env, resource: "data") == [])
         #expect(await registry.isTrusted(project: env.projectPath) == false)
         try await release(router, env, resource: "data")
+    }
+
+    @Test func aDeferredSurvivorRemovedFromConfigBeforeSettleIsBouncedAndBootedOut() async throws {
+        let env = try makeRecoverEnv()
+        let registry = Registry(paths: env.paths)
+        let survivor = try spawnSurvivor()
+        defer { if kill(survivor, 0) == 0 { kill(survivor, SIGKILL) } }
+        let webJSON = """
+            {
+              "web": {
+                "command": ["/bin/sh", "-c", "sleep 30"]
+              }
+            }
+            """
+        try writeDevservers(project: env.projectPath, serversJSON: webJSON)
+        try await registry.setTrusted(project: env.projectPath)
+        let id = serverID(project: env.projectPath, name: "web")
+        try await registry.updateState(serverID: id, writer: .router) { entry in
+            entry.phase = .running
+            entry.pid = Int(survivor)
+            entry.resumeOnBoot = true
+            entry.startedAt = Date()
+        }
+
+        let bootedOut = OSAllocatedUnfairLock(initialState: [String]())
+        let listingCalls = OSAllocatedUnfairLock(initialState: 0)
+        let label = "dev.quantizor.directa.job.deferred-removed"
+        let agentJobs = AgentJobs(
+            bootOut: { job in bootedOut.withLock { $0.append(job.label) } },
+            listChildJobs: {
+                let count = listingCalls.withLock { value -> Int in
+                    value += 1
+                    return value
+                }
+                if count <= 2 { return .unavailable(reason: "launchctl busy") }
+                return .listed([LaunchdJobs.ChildJob(label: label, pid: survivor)])
+            })
+        let router = Router(
+            agentJobs: agentJobs,
+            deferredSurvivorRetry: DeferredSurvivorRetry(
+                firstDelay: .milliseconds(10), longestDelay: .milliseconds(20), window: .seconds(2)),
+            launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
+        await router.recoverAtStartup()
+        #expect(kill(survivor, 0) == 0)
+
+        /** Remove `web` from devservers.json while it is deferred. */
+        try writeDevservers(project: env.projectPath, serversJSON: "{}")
+
+        await router.settleDeferredSurvivors()
+
+        #expect(try await awaitExit(survivor, within: .seconds(5)))
+        #expect(bootedOut.withLock { $0 } == [label])
+        #expect(await registry.persistedState(serverID: id) == nil)
     }
 
     private static func lockedDatabase(locks: [String]) -> String {

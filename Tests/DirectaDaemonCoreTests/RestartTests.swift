@@ -10,7 +10,7 @@ import os
     It has two defects a single daemon-side transition removes: another session's
     ensure can land between the two commands, and a refusal (a held resource, a
     broken config) arrives only after the server is already down. */
-@Suite(.serialized, .temporaryTree) struct RestartTests {
+@Suite(.temporaryTree) struct RestartTests {
     /** A port per test (`offset` into this run's block): a case that fails
         before its teardown would otherwise leave a listener behind and fail
         the next one for an unrelated reason. */
@@ -43,7 +43,7 @@ import os
               "servers": {
                 "db": {
                   "command": ["\(fixture)", "--listen-tcp", "\(port)"\(floodFlag)],
-                  "healthcheck": { "type": "tcp", "port": \(port) },
+                  "healthcheck": { "intervalMs": 50, "port": \(port), "type": "tcp" },
                   "locks": ["data"],
                   "port": \(port)\(waitForField)\(headsField)
                 }
@@ -268,26 +268,45 @@ import os
 
     /** A bad save must not take a healthy server down. */
     @Test func restartWithABrokenConfigLeavesTheServerRunning() async throws {
+        let port = TestPorts.port(414)
         let env = try env(offset: 414)
         let registry = Registry(paths: env.paths)
         try await registry.setTrusted(project: env.project)
         let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
-        _ = try await router.call(
+        let ensuredOutcome = try await router.attempt(
             .serverEnsure,
             EnsureParams(name: "db", project: env.project, timeoutSeconds: 10), EnsureResult.self)
+        guard case .success(let ensured) = ensuredOutcome else {
+            if case .failure(let error) = ensuredOutcome, error.code == .portHeld {
+                let listener = await PortGuard.listenerInfo(port: port)
+                Issue.record(
+                    "ensure refused port \(port) as portHeld (listener: \(String(describing: listener)), error: \(error))")
+            } else {
+                Issue.record("ensure failed unexpectedly: \(ensuredOutcome)")
+            }
+            return
+        }
+        let ensuredPid = ensured.server.pid
         try Data("{ not json".utf8)
             .write(to: URL(fileURLWithPath: env.project).appending(path: "devservers.json"))
 
-        await #expect(throws: WireError.self) {
-            _ = try await router.call(
-                .serverRestart,
-                RestartParams(names: ["db"], project: env.project, timeoutSeconds: 10),
-                GroupResult.self)
+        let restartOutcome = try await router.attempt(
+            .serverRestart,
+            RestartParams(names: ["db"], project: env.project, timeoutSeconds: 10),
+            GroupResult.self)
+        guard case .failure(let restartError) = restartOutcome else {
+            Issue.record("expected broken config to refuse restart (ensured pid: \(ensuredPid.map(String.init) ?? "nil"))")
+            return
         }
+        #expect(
+            restartError.code != .portHeld,
+            "restart failed with portHeld instead of config error (ensured pid: \(ensuredPid.map(String.init) ?? "nil"), error: \(restartError))")
         /** Restore the config before reading status: the status path parses it
             too, so a broken file would fail the assertion for the wrong reason. */
-        try writeConfig(port: TestPorts.port(414), project: env.project)
-        #expect(try await phase(router, env.project, "db") == .running)
+        try writeConfig(port: port, project: env.project)
+        #expect(
+            try await phase(router, env.project, "db") == .running,
+            "expected ensured pid \(ensuredPid.map(String.init) ?? "nil") to stay running")
         _ = try await router.call(
             .serverStop, ServerTargetParams(name: "db", project: env.project),
             ServerResult.self)
@@ -460,7 +479,7 @@ import os
             """
                 "\(name)": {
                   "command": ["\(fixture)", "--listen-tcp", "\(port)"],
-                  "healthcheck": { "type": "tcp", "port": \(port) },\(locks)
+                  "healthcheck": { "intervalMs": 50, "port": \(port), "type": "tcp" },\(locks)
                   "port": \(port),
                   "url": "http://127.0.0.1:{port}/"
                 }
@@ -952,7 +971,7 @@ import os
               "servers": {
                 "db": {
                   "command": ["/bin/sh", "-c", "\(script)"],
-                  "healthcheck": { "type": "tcp", "port": \(port) },
+                  "healthcheck": { "intervalMs": 50, "port": \(port), "type": "tcp" },
                   "port": \(port)
                 }
               },
@@ -1049,61 +1068,6 @@ import os
     }
 }
 
-/** A port probe that reports every port free and fires one status read through
-    the router per probe, so a read lands exactly where the probe is asked: in
-    a restart, between the stop and the spawn. A read's own probes (latent
-    conflict checks) do not fire another. */
-final class StatusReadingProbe: Sendable {
-    private struct State {
-        var armed = false
-        var project = ""
-        var reading = false
-        var reads = 0
-        var router: Router?
-    }
-
-    private let state = OSAllocatedUnfairLock(initialState: State())
-
-    var reads: Int { state.withLock { $0.reads } }
-
-    var probe: PortProbe {
-        PortProbe(isListening: { [self] _ in
-            await readStatus()
-            return false
-        })
-    }
-
-    func arm() {
-        state.withLock { $0.armed = true }
-    }
-
-    func attach(router: Router, project: String) {
-        state.withLock {
-            $0.project = project
-            $0.router = router
-        }
-    }
-
-    private func readStatus() async {
-        let target = state.withLock { state -> (Router, String)? in
-            guard state.armed, !state.reading, let router = state.router else { return nil }
-            state.reading = true
-            return (router, state.project)
-        }
-        guard let (router, project) = target else { return }
-        do {
-            _ = try await router.call(
-                .serverStatus, ProjectParams(name: "db", project: project), ServerListResult.self)
-        } catch {
-            Issue.record("the status read in the stopped gap failed: \(error)")
-        }
-        state.withLock {
-            $0.reading = false
-            $0.reads += 1
-        }
-    }
-}
-
 /** A port probe that answers like the real one, except that its second
     caller waits until `release`: of two concurrent ensures, the second sits in
     its prepare while the first brings the server up, then resumes and finds a
@@ -1127,63 +1091,5 @@ final class HeldSecondProbe: Sendable {
 
     func release() {
         gate.open()
-    }
-}
-
-/** The port probe of a stop-then-spawn test, scripted around the first run's
-    process: while that process is alive the ports read free (the pre-checks
-    pass), and once it is gone a stand-in listener holds them for
-    `pollsBeforeLeaving` probes (forever by default). `listenerInfo` names
-    the stand-in: the first run's own pid or a pid outside it. With
-    `listensFromWatch` the stand-in listens from the moment `watch` names the
-    first run, so it is already there before any stop: the shape of a process
-    that shares the port with the run. */
-final class LingeringListener: Sendable {
-    enum Reported { case outsider, stoppedRun }
-
-    private struct State {
-        var firstRun: pid_t?
-        var polls = 0
-    }
-
-    private let listensFromWatch: Bool
-    private let pollsBeforeLeaving: Int
-    private let reports: Reported
-    private let state = OSAllocatedUnfairLock(initialState: State())
-
-    init(listensFromWatch: Bool = false, pollsBeforeLeaving: Int = .max, reports: Reported) {
-        self.listensFromWatch = listensFromWatch
-        self.pollsBeforeLeaving = pollsBeforeLeaving
-        self.reports = reports
-    }
-
-    /** Probes answered while the stand-in held the ports. */
-    var polls: Int { state.withLock { $0.polls } }
-
-    var probe: PortProbe {
-        PortProbe(
-            isListening: { [self] _ in listening() },
-            listenerInfo: { [self] _ in (pid: Int(reportedPid), command: "stand-in listener") })
-    }
-
-    var reportedPid: pid_t {
-        switch reports {
-        case .outsider: getpid()
-        case .stoppedRun: state.withLock { $0.firstRun } ?? 0
-        }
-    }
-
-    func watch(pid: pid_t) {
-        state.withLock { $0.firstRun = pid }
-    }
-
-    private func listening() -> Bool {
-        state.withLock { state in
-            guard let pid = state.firstRun else { return false }
-            if listensFromWatch { return true }
-            guard kill(pid, 0) != 0 else { return false }
-            state.polls += 1
-            return state.polls <= pollsBeforeLeaving
-        }
     }
 }

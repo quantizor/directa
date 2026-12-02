@@ -5,7 +5,7 @@ import Foundation
     declared port implies a TCP probe, and nothing at all means "alive past a
     stabilization window". */
 public enum EffectiveHealthcheck: Equatable, Sendable {
-    case http(url: String, timeoutMs: Int)
+    case http(url: String, timeoutMs: Int, insecure: Bool = false)
     case none(stabilizationMs: Int)
     case tcp(port: Int, timeoutMs: Int)
 
@@ -14,7 +14,8 @@ public enum EffectiveHealthcheck: Equatable, Sendable {
         switch spec.healthcheck?.type {
         case .http:
             if let url = spec.healthcheck?.url {
-                return .http(url: url, timeoutMs: timeoutMs)
+                return .http(
+                    url: url, timeoutMs: timeoutMs, insecure: spec.healthcheck?.insecure == true)
             }
         case .tcp:
             if let port = spec.healthcheck?.port ?? spec.port {
@@ -65,6 +66,18 @@ public struct HealthProbeOutcome: Equatable, Sendable {
 }
 
 public struct NetworkHealthProber: HealthProber {
+    private static func makeSession(insecure: Bool) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        let ceiling = Double(HealthCheckSpec.durationRange.upperBound) / 1000
+        config.timeoutIntervalForRequest = ceiling
+        config.timeoutIntervalForResource = ceiling
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.waitsForConnectivity = false
+        let delegate = insecure ? RedirectStopper.insecure : RedirectStopper.shared
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }
+
     /** Dedicated ephemeral session so probes do not share URLSession.shared
         caches. Its timeouts sit at the ceiling `timeoutMs` may take, because
         a session-wide resource timeout caps every request below whatever its
@@ -73,16 +86,10 @@ public struct NetworkHealthProber: HealthProber {
         The session keeps no HTTP cache and every request ignores cached
         answers. A cached 200 would answer the probe without a connect, which
         reports a server healthy when nothing is listening on its port. */
-    static let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        let ceiling = Double(HealthCheckSpec.durationRange.upperBound) / 1000
-        config.timeoutIntervalForRequest = ceiling
-        config.timeoutIntervalForResource = ceiling
-        config.urlCache = nil
-        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        config.waitsForConnectivity = false
-        return URLSession(configuration: config, delegate: RedirectStopper.shared, delegateQueue: nil)
-    }()
+    static let session: URLSession = makeSession(insecure: false)
+    /** Companion session for `insecure: true` HTTP healthchecks against local
+        HTTPS dev servers using untrusted or self-signed certificates. */
+    static let insecureSession: URLSession = makeSession(insecure: true)
 
     /** Where the TCP connect waits, so a slow healthcheck never queues ahead
         of the `system` lane's launchctl, lsof, and ps calls. */
@@ -103,8 +110,8 @@ public struct NetworkHealthProber: HealthProber {
                 only answers "is the process still the thing we care about", which
                 the supervisor already knows. */
             return .pass
-        case .http(let url, let timeoutMs):
-            return await httpProbe(url: url, timeoutMs: Self.bounded(timeoutMs))
+        case .http(let url, let timeoutMs, let insecure):
+            return await httpProbe(insecure: insecure, timeoutMs: Self.bounded(timeoutMs), url: url)
         case .tcp(let port, let timeoutMs):
             /** The connect waits in `poll(2)` for up to the configured timeout. */
             let bounded = Self.bounded(timeoutMs)
@@ -136,25 +143,29 @@ public struct NetworkHealthProber: HealthProber {
         return "timed out after \(seconds)s"
     }
 
-    private func httpProbe(url: String, timeoutMs: Int) async -> HealthProbeOutcome {
+    private func httpProbe(insecure: Bool, timeoutMs: Int, url: String) async -> HealthProbeOutcome {
         guard let parsed = URL(string: url) else { return .fail("invalid URL") }
         let clock = ContinuousClock()
         let began = clock.now
         var request = URLRequest(url: parsed)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        /** `*.localhost` is probed at loopback because App Transport Security
-            refuses plain http to `*.localhost` (error -1022), with or without an
-            embedded Info.plist, while it allows the literal loopback addresses and
-            bare `localhost`. The Host header keeps vhost-aware dev servers
-            routing. The bind stack is not
+        /** Plain HTTP to `*.localhost` is probed at loopback because App
+            Transport Security refuses plain http to `*.localhost` (error -1022),
+            with or without an embedded Info.plist, while it allows the literal
+            loopback addresses and bare `localhost`. HTTPS keeps its hostname so
+            TLS SNI and certificate verification see the declared host. The Host
+            header keeps vhost-aware dev servers routing. The bind stack is not
             knowable ahead (Vite 5+ binds `::1` only), so IPv6 loopback is
             tried when IPv4 refuses the connection, and only then. */
-        let localhostName = parsed.host.flatMap { $0.hasSuffix(".localhost") ? $0 : nil }
+        let isPlainHTTP = parsed.scheme?.lowercased() == "http"
+        let localhostName = isPlainHTTP
+            ? parsed.host.flatMap { $0.hasSuffix(".localhost") ? $0 : nil }
+            : nil
         if let localhostName, let rewritten = Self.rewrite(parsed, host: "127.0.0.1") {
             request.url = rewritten
             request.setValue(localhostName, forHTTPHeaderField: "Host")
         }
-        let first = await Self.send(request, timeoutMs: timeoutMs)
+        let first = await Self.send(request, insecure: insecure, timeoutMs: timeoutMs)
         guard case .refused = first, let localhostName, let rewritten = Self.rewrite(parsed, host: "[::1]")
         else { return Self.outcome(first, timeoutMs: timeoutMs) }
         /** One bound for the whole probe: the retry gets what the first
@@ -164,7 +175,7 @@ public struct NetworkHealthProber: HealthProber {
         var v6 = URLRequest(url: rewritten)
         v6.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         v6.setValue(localhostName, forHTTPHeaderField: "Host")
-        let second = await Self.send(v6, timeoutMs: max(1, timeoutMs - spentMs))
+        let second = await Self.send(v6, insecure: insecure, timeoutMs: max(1, timeoutMs - spentMs))
         return Self.outcome(second, timeoutMs: timeoutMs)
     }
 
@@ -196,12 +207,12 @@ public struct NetworkHealthProber: HealthProber {
         timeout only bounds the wait between bytes, so a server trickling its
         answer could outlast `timeoutMs`; the race ends the probe at the
         deadline whatever the connection is doing. */
-    private static func send(_ request: URLRequest, timeoutMs: Int) async -> Answer {
+    private static func send(_ request: URLRequest, insecure: Bool, timeoutMs: Int) async -> Answer {
         var timed = request
         timed.timeoutInterval = Double(timeoutMs) / 1000
         let prepared = timed
         return await withTaskGroup(of: Answer.self) { group in
-            group.addTask { await answer(to: prepared) }
+            group.addTask { await answer(to: prepared, insecure: insecure) }
             group.addTask {
                 guard (try? await Task.sleep(for: .milliseconds(timeoutMs))) != nil else { return .failed }
                 return .timedOut
@@ -215,9 +226,10 @@ public struct NetworkHealthProber: HealthProber {
     /** A 3xx IS a healthy answer (login redirects abound in dev apps);
         following it would re-enter hostname resolution the loopback rewrite
         just avoided, so redirects never get followed. */
-    private static func answer(to request: URLRequest) async -> Answer {
+    private static func answer(to request: URLRequest, insecure: Bool) async -> Answer {
         do {
-            let (_, response) = try await session.data(for: request)
+            let activeSession = insecure ? insecureSession : session
+            let (_, response) = try await activeSession.data(for: request)
             guard let http = response as? HTTPURLResponse else { return .noValidAnswer }
             return .answered(status: http.statusCode)
         } catch let error as URLError {
@@ -233,9 +245,33 @@ public struct NetworkHealthProber: HealthProber {
         }
     }
 
-    /** Refuses redirect-following so the probe judges the first response. */
-    final class RedirectStopper: NSObject, URLSessionTaskDelegate {
-        static let shared = RedirectStopper()
+    /** Refuses redirect-following so the probe judges the first response, and
+        accepts untrusted server certificates only when `allowInsecureTLS` is
+        true. */
+    final class RedirectStopper: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        static let insecure = RedirectStopper(allowInsecureTLS: true)
+        static let shared = RedirectStopper(allowInsecureTLS: false)
+
+        private let allowInsecureTLS: Bool
+
+        private init(allowInsecureTLS: Bool) {
+            self.allowInsecureTLS = allowInsecureTLS
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            if allowInsecureTLS,
+                challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+                let trust = challenge.protectionSpace.serverTrust
+            {
+                completionHandler(.useCredential, URLCredential(trust: trust))
+                return
+            }
+            completionHandler(.performDefaultHandling, nil)
+        }
 
         func urlSession(
             _ session: URLSession,

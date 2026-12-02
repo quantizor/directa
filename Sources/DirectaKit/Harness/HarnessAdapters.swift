@@ -1,5 +1,124 @@
 import Foundation
 
+enum FlatHookList {
+    static func contains(command: String, in list: [[String: Any]]) -> Bool {
+        list.contains { ($0["command"] as? String) == command }
+    }
+
+    static func recordedPath(in value: Any?, suffix: String) -> String? {
+        for entry in (value as? [[String: Any]]) ?? [] {
+            if let command = entry["command"] as? String,
+                command.hasSuffix(suffix)
+            {
+                return String(command.dropLast(suffix.count))
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    static func remove(
+        from container: inout [String: Any], key: String, matching predicate: (String) -> Bool
+    ) -> Bool {
+        guard var list = container[key] as? [[String: Any]] else { return false }
+        let before = list.count
+        list.removeAll { predicate(($0["command"] as? String) ?? "") }
+        guard list.count != before else { return false }
+        if list.isEmpty {
+            container.removeValue(forKey: key)
+        } else {
+            container[key] = list
+        }
+        return true
+    }
+
+    static func repair(
+        in list: inout [[String: Any]], matching predicate: (String) -> Bool, command: String
+    ) -> Bool {
+        var changed = false
+        for index in list.indices {
+            guard let existing = list[index]["command"] as? String,
+                predicate(existing),
+                existing != command
+            else { continue }
+            list[index]["command"] = command
+            changed = true
+        }
+        return changed
+    }
+}
+
+enum NestedHookGroups {
+    static func contains(command: String, in groups: [[String: Any]]) -> Bool {
+        groups.contains { group in
+            ((group["hooks"] as? [[String: Any]]) ?? []).contains { hook in
+                (hook["command"] as? String) == command
+            }
+        }
+    }
+
+    static func recordedPath(in value: Any?, suffix: String) -> String? {
+        for group in (value as? [[String: Any]]) ?? [] {
+            for hook in (group["hooks"] as? [[String: Any]]) ?? [] {
+                if let command = hook["command"] as? String,
+                    command.hasSuffix(suffix)
+                {
+                    return String(command.dropLast(suffix.count))
+                }
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    static func remove(
+        from hooks: inout [String: Any], key: String, matching predicate: (String) -> Bool
+    ) -> Bool {
+        guard var groups = hooks[key] as? [[String: Any]] else { return false }
+        var removed = false
+        groups = groups.compactMap { group in
+            guard var entryHooks = group["hooks"] as? [[String: Any]] else { return group }
+            let before = entryHooks.count
+            entryHooks.removeAll { predicate(($0["command"] as? String) ?? "") }
+            if entryHooks.count != before { removed = true }
+            if entryHooks.isEmpty { return nil }
+            var updated = group
+            updated["hooks"] = entryHooks
+            return updated
+        }
+        guard removed else { return false }
+        if groups.isEmpty {
+            hooks.removeValue(forKey: key)
+        } else {
+            hooks[key] = groups
+        }
+        return true
+    }
+
+    static func repair(
+        in groups: inout [[String: Any]], matching predicate: (String) -> Bool, command: String
+    ) -> Bool {
+        var changed = false
+        for groupIndex in groups.indices {
+            guard var entryHooks = groups[groupIndex]["hooks"] as? [[String: Any]] else { continue }
+            var groupChanged = false
+            for hookIndex in entryHooks.indices {
+                guard let existing = entryHooks[hookIndex]["command"] as? String,
+                    predicate(existing),
+                    existing != command
+                else { continue }
+                entryHooks[hookIndex]["command"] = command
+                groupChanged = true
+            }
+            if groupChanged {
+                groups[groupIndex]["hooks"] = entryHooks
+                changed = true
+            }
+        }
+        return changed
+    }
+}
+
 /** Antigravity's own fields on the shared conversation record: the last step
     count, and how many times new err lines have pulled the model back. */
 public struct AntigravityConversation: Codable, Equatable, Sendable {
@@ -55,19 +174,29 @@ public struct AntigravityAdapter: HarnessAdapter {
         var settings = try loadSettings()
         var directaGroup = settings["directa"] as? [String: Any] ?? [:]
         var preInvocation = directaGroup["PreInvocation"] as? [[String: Any]] ?? []
-        let repaired = repairAntigravityPreInvocation(preInvocation: &preInvocation, command: command)
-        let sessionPresent = preInvocation.contains { ($0["command"] as? String) == command }
+        let preRepaired = FlatHookList.repair(
+            in: &preInvocation,
+            matching: { $0.contains("directa hook antigravity-session-start") },
+            command: command)
+        let sessionPresent = FlatHookList.contains(command: command, in: preInvocation)
         if !sessionPresent { preInvocation.append(["command": command, "type": "command"]) }
         var postInvocation = directaGroup["PostInvocation"] as? [[String: Any]] ?? []
-        let postPresent = postInvocation.contains { ($0["command"] as? String) == post }
+        let postRepaired = FlatHookList.repair(
+            in: &postInvocation,
+            matching: { $0.contains("directa hook antigravity-post-invocation") },
+            command: post)
+        let postPresent = FlatHookList.contains(command: post, in: postInvocation)
         if !postPresent { postInvocation.append(["command": post, "type": "command"]) }
-        if repaired != nil || !sessionPresent || !postPresent {
+        let repaired = preRepaired || postRepaired
+        if repaired || !sessionPresent || !postPresent {
             directaGroup["PostInvocation"] = postInvocation
             directaGroup["PreInvocation"] = preInvocation
             settings["directa"] = directaGroup
             try writeSettings(settings)
         }
-        if let repaired { return repaired }
+        if repaired {
+            return "Antigravity PreInvocation hook path repaired in \(settingsURL.path)"
+        }
         if !sessionPresent || !postPresent {
             return "Antigravity PreInvocation hook installed in \(settingsURL.path)"
         }
@@ -76,32 +205,17 @@ public struct AntigravityAdapter: HarnessAdapter {
 
     public func uninstall() throws -> String {
         var settings = try loadSettings()
-        guard var directaGroup = settings["directa"] as? [String: Any],
-            var preInvocation = directaGroup["PreInvocation"] as? [[String: Any]]
-        else {
+        guard var directaGroup = settings["directa"] as? [String: Any] else {
             return "Antigravity hook not present (\(settingsURL.path))"
         }
-        let before = preInvocation.count
-        preInvocation.removeAll { entry in
-            ((entry["command"] as? String) ?? "").contains("directa hook antigravity-session-start")
-        }
-        var postInvocation = directaGroup["PostInvocation"] as? [[String: Any]] ?? []
-        let postBefore = postInvocation.count
-        postInvocation.removeAll { entry in
-            ((entry["command"] as? String) ?? "").contains("directa hook antigravity-post-invocation")
-        }
-        guard preInvocation.count != before || postInvocation.count != postBefore else {
+        let preRemoved = FlatHookList.remove(
+            from: &directaGroup, key: "PreInvocation",
+            matching: { $0.contains("directa hook antigravity-session-start") })
+        let postRemoved = FlatHookList.remove(
+            from: &directaGroup, key: "PostInvocation",
+            matching: { $0.contains("directa hook antigravity-post-invocation") })
+        guard preRemoved || postRemoved else {
             return "Antigravity hook not present (\(settingsURL.path))"
-        }
-        if preInvocation.isEmpty {
-            directaGroup.removeValue(forKey: "PreInvocation")
-        } else {
-            directaGroup["PreInvocation"] = preInvocation
-        }
-        if postInvocation.isEmpty {
-            directaGroup.removeValue(forKey: "PostInvocation")
-        } else {
-            directaGroup["PostInvocation"] = postInvocation
         }
         if directaGroup.isEmpty {
             settings.removeValue(forKey: "directa")
@@ -116,12 +230,18 @@ public struct AntigravityAdapter: HarnessAdapter {
         guard harnessPresent else { return .harnessAbsent }
         guard let settings = try? loadSettings(),
             let directaGroup = settings["directa"] as? [String: Any],
-            let path = flatRecordedPath(
+            let path = FlatHookList.recordedPath(
                 in: directaGroup["PreInvocation"], suffix: " hook antigravity-session-start"),
-            flatRecordedPath(
-                in: directaGroup["PostInvocation"], suffix: " hook antigravity-post-invocation") != nil
+            let postPath = FlatHookList.recordedPath(
+                in: directaGroup["PostInvocation"], suffix: " hook antigravity-post-invocation")
         else { return .notInstalled }
-        return .installed(path: path, pathExists: FileManager.default.isExecutableFile(atPath: path))
+        let fm = FileManager.default
+        let preExists = fm.isExecutableFile(atPath: path)
+        let postExists = fm.isExecutableFile(atPath: postPath)
+        let pathExists = preExists && postExists
+        return .installed(
+            path: pathExists ? path : (preExists ? postPath : path),
+            pathExists: pathExists)
     }
 
     /** The step count to store. A named count wins. The first look with no
@@ -158,22 +278,6 @@ public struct AntigravityAdapter: HarnessAdapter {
         if pull { pulls += 1 }
         record.antigravity = AntigravityConversation(lastInitialNumSteps: steps, pullBacks: pulls)
         return pull
-    }
-
-    private func repairAntigravityPreInvocation(
-        preInvocation: inout [[String: Any]], command: String
-    ) -> String? {
-        var changed = false
-        for i in preInvocation.indices {
-            guard let existing = preInvocation[i]["command"] as? String,
-                existing.contains("directa hook antigravity-session-start"),
-                existing != command
-            else { continue }
-            preInvocation[i]["command"] = command
-            changed = true
-        }
-        return changed
-            ? "Antigravity PreInvocation hook path repaired in \(settingsURL.path)" : nil
     }
 }
 
@@ -212,26 +316,40 @@ public struct ClaudeCodeAdapter: HarnessAdapter {
         var settings = try loadSettings()
         var hooks = settings["hooks"] as? [String: Any] ?? [:]
         var sessionStart = hooks["SessionStart"] as? [[String: Any]] ?? []
-        let repaired = repairClaudeSessionStart(sessionStart: &sessionStart, command: command)
-        let sessionPresent = sessionStart.contains { entry in
-            ((entry["hooks"] as? [[String: Any]]) ?? []).contains { hook in
-                (hook["command"] as? String) == command
-            }
-        }
+        let sessionRepaired = NestedHookGroups.repair(
+            in: &sessionStart,
+            matching: { $0.contains("directa hook claude-session-start") },
+            command: command)
+        let sessionPresent = NestedHookGroups.contains(command: command, in: sessionStart)
         if !sessionPresent {
             sessionStart.append([
                 "hooks": [["command": command, "type": "command"]],
                 "matcher": "startup|resume|clear|compact",
             ])
         }
-        let postAdded = ensureClaudePostTool(&hooks, command: post)
-        if repaired != nil || !sessionPresent || postAdded {
+        var postTool = hooks["PostToolUse"] as? [[String: Any]] ?? []
+        let postRepaired = NestedHookGroups.repair(
+            in: &postTool,
+            matching: { $0.contains("directa hook claude-post-tool") },
+            command: post)
+        let postPresent = NestedHookGroups.contains(command: post, in: postTool)
+        if !postPresent {
+            postTool.append([
+                "hooks": [["command": post, "type": "command"]],
+                "matcher": "*",
+            ])
+        }
+        let repaired = sessionRepaired || postRepaired
+        if repaired || !sessionPresent || !postPresent {
+            hooks["PostToolUse"] = postTool
             hooks["SessionStart"] = sessionStart
             settings["hooks"] = hooks
             try writeSettings(settings)
         }
-        if let repaired { return repaired }
-        if !sessionPresent || postAdded {
+        if repaired {
+            return "Claude Code SessionStart hook path repaired in \(settingsURL.path)"
+        }
+        if !sessionPresent || !postPresent {
             return "Claude Code SessionStart hook installed (matcher startup|resume|clear|compact) in \(settingsURL.path)"
         }
         return "Claude Code SessionStart hook already installed (\(settingsURL.path))"
@@ -239,54 +357,20 @@ public struct ClaudeCodeAdapter: HarnessAdapter {
 
     public func uninstall() throws -> String {
         var settings = try loadSettings()
-        guard var hooks = settings["hooks"] as? [String: Any],
-            var sessionStart = hooks["SessionStart"] as? [[String: Any]]
-        else {
+        guard var hooks = settings["hooks"] as? [String: Any] else {
             return "Claude Code SessionStart hook not present (\(settingsURL.path))"
         }
-        var removed = false
-        sessionStart = sessionStart.compactMap { entry in
-            guard var entryHooks = entry["hooks"] as? [[String: Any]] else { return entry }
-            let before = entryHooks.count
-            entryHooks.removeAll { hook in
-                let command = (hook["command"] as? String) ?? ""
-                return command.contains("directa hook claude-session-start")
-                    || command.contains("directa hook claude-post-tool")
-            }
-            if entryHooks.count != before { removed = true }
-            /** An entry left with no hooks held only directa's, so drop it whole
-                rather than leaving a matcher pointing at nothing. */
-            if entryHooks.isEmpty { return nil }
-            var updated = entry
-            updated["hooks"] = entryHooks
-            return updated
-        }
-        guard removed else {
+        let sessionRemoved = NestedHookGroups.remove(
+            from: &hooks, key: "SessionStart",
+            matching: {
+                $0.contains("directa hook claude-session-start")
+                    || $0.contains("directa hook claude-post-tool")
+            })
+        let postRemoved = NestedHookGroups.remove(
+            from: &hooks, key: "PostToolUse",
+            matching: { $0.contains("directa hook claude-post-tool") })
+        guard sessionRemoved || postRemoved else {
             return "Claude Code SessionStart hook not present (\(settingsURL.path))"
-        }
-        if sessionStart.isEmpty {
-            hooks.removeValue(forKey: "SessionStart")
-        } else {
-            hooks["SessionStart"] = sessionStart
-        }
-        if var postTool = hooks["PostToolUse"] as? [[String: Any]] {
-            postTool = postTool.compactMap { entry in
-                guard var entryHooks = entry["hooks"] as? [[String: Any]] else { return entry }
-                let before = entryHooks.count
-                entryHooks.removeAll { hook in
-                    ((hook["command"] as? String) ?? "").contains("directa hook claude-post-tool")
-                }
-                if entryHooks.count != before { removed = true }
-                if entryHooks.isEmpty { return nil }
-                var updated = entry
-                updated["hooks"] = entryHooks
-                return updated
-            }
-            if postTool.isEmpty {
-                hooks.removeValue(forKey: "PostToolUse")
-            } else {
-                hooks["PostToolUse"] = postTool
-            }
         }
         if hooks.isEmpty {
             settings.removeValue(forKey: "hooks")
@@ -301,61 +385,18 @@ public struct ClaudeCodeAdapter: HarnessAdapter {
         guard harnessPresent else { return .harnessAbsent }
         guard let settings = try? loadSettings(),
             let hooks = settings["hooks"] as? [String: Any],
-            let path = recordedClaudePath(in: hooks["SessionStart"], suffix: " hook claude-session-start"),
-            recordedClaudePath(in: hooks["PostToolUse"], suffix: " hook claude-post-tool") != nil
+            let path = NestedHookGroups.recordedPath(
+                in: hooks["SessionStart"], suffix: " hook claude-session-start"),
+            let postPath = NestedHookGroups.recordedPath(
+                in: hooks["PostToolUse"], suffix: " hook claude-post-tool")
         else { return .notInstalled }
-        return .installed(path: path, pathExists: FileManager.default.isExecutableFile(atPath: path))
-    }
-
-    private func recordedClaudePath(in value: Any?, suffix: String) -> String? {
-        for entry in (value as? [[String: Any]]) ?? [] {
-            for hook in (entry["hooks"] as? [[String: Any]]) ?? [] {
-                if let command = hook["command"] as? String,
-                    let path = recordedPath(from: command, suffix: suffix)
-                {
-                    return path
-                }
-            }
-        }
-        return nil
-    }
-
-    private func ensureClaudePostTool(_ hooks: inout [String: Any], command: String) -> Bool {
-        var groups = hooks["PostToolUse"] as? [[String: Any]] ?? []
-        let present = groups.contains { entry in
-            ((entry["hooks"] as? [[String: Any]]) ?? []).contains { hook in
-                (hook["command"] as? String) == command
-            }
-        }
-        if present { return false }
-        groups.append([
-            "hooks": [["command": command, "type": "command"]],
-            "matcher": "*",
-        ])
-        hooks["PostToolUse"] = groups
-        return true
-    }
-
-    /** Rewrite a prior install whose command path no longer resolves (e.g. a
-        bare `directa` that was resolved relative to cwd at install time). */
-    private func repairClaudeSessionStart(sessionStart: inout [[String: Any]], command: String)
-        -> String?
-    {
-        var changed = false
-        for i in sessionStart.indices {
-            guard var entryHooks = sessionStart[i]["hooks"] as? [[String: Any]] else { continue }
-            for j in entryHooks.indices {
-                guard let existing = entryHooks[j]["command"] as? String,
-                    existing.contains("directa hook claude-session-start"),
-                    existing != command
-                else { continue }
-                entryHooks[j]["command"] = command
-                changed = true
-            }
-            if changed { sessionStart[i]["hooks"] = entryHooks }
-        }
-        return changed
-            ? "Claude Code SessionStart hook path repaired in \(settingsURL.path)" : nil
+        let fm = FileManager.default
+        let preExists = fm.isExecutableFile(atPath: path)
+        let postExists = fm.isExecutableFile(atPath: postPath)
+        let pathExists = preExists && postExists
+        return .installed(
+            path: pathExists ? path : (preExists ? postPath : path),
+            pathExists: pathExists)
     }
 }
 
@@ -392,19 +433,29 @@ public struct CursorAdapter: HarnessAdapter {
         if settings["version"] == nil { settings["version"] = 1 }
         var hooks = settings["hooks"] as? [String: Any] ?? [:]
         var sessionStart = hooks["sessionStart"] as? [[String: Any]] ?? []
-        let repaired = repairCursorSessionStart(sessionStart: &sessionStart, command: command)
-        let sessionPresent = sessionStart.contains { ($0["command"] as? String) == command }
+        let sessionRepaired = FlatHookList.repair(
+            in: &sessionStart,
+            matching: { $0.contains("directa hook cursor-session-start") },
+            command: command)
+        let sessionPresent = FlatHookList.contains(command: command, in: sessionStart)
         if !sessionPresent { sessionStart.append(["command": command]) }
         var postTool = hooks["postToolUse"] as? [[String: Any]] ?? []
-        let postPresent = postTool.contains { ($0["command"] as? String) == post }
+        let postRepaired = FlatHookList.repair(
+            in: &postTool,
+            matching: { $0.contains("directa hook cursor-post-tool") },
+            command: post)
+        let postPresent = FlatHookList.contains(command: post, in: postTool)
         if !postPresent { postTool.append(["command": post]) }
-        if repaired != nil || !sessionPresent || !postPresent {
+        let repaired = sessionRepaired || postRepaired
+        if repaired || !sessionPresent || !postPresent {
             hooks["postToolUse"] = postTool
             hooks["sessionStart"] = sessionStart
             settings["hooks"] = hooks
             try writeSettings(settings)
         }
-        if let repaired { return repaired }
+        if repaired {
+            return "Cursor sessionStart hook path repaired in \(settingsURL.path)"
+        }
         if !sessionPresent || !postPresent {
             return "Cursor sessionStart hook installed in \(settingsURL.path)"
         }
@@ -413,32 +464,17 @@ public struct CursorAdapter: HarnessAdapter {
 
     public func uninstall() throws -> String {
         var settings = try loadSettings()
-        guard var hooks = settings["hooks"] as? [String: Any],
-            var sessionStart = hooks["sessionStart"] as? [[String: Any]]
-        else {
+        guard var hooks = settings["hooks"] as? [String: Any] else {
             return "Cursor sessionStart hook not present (\(settingsURL.path))"
         }
-        let before = sessionStart.count
-        sessionStart.removeAll { entry in
-            ((entry["command"] as? String) ?? "").contains("directa hook cursor-session-start")
-        }
-        var postTool = hooks["postToolUse"] as? [[String: Any]] ?? []
-        let postBefore = postTool.count
-        postTool.removeAll { entry in
-            ((entry["command"] as? String) ?? "").contains("directa hook cursor-post-tool")
-        }
-        guard sessionStart.count != before || postTool.count != postBefore else {
+        let sessionRemoved = FlatHookList.remove(
+            from: &hooks, key: "sessionStart",
+            matching: { $0.contains("directa hook cursor-session-start") })
+        let postRemoved = FlatHookList.remove(
+            from: &hooks, key: "postToolUse",
+            matching: { $0.contains("directa hook cursor-post-tool") })
+        guard sessionRemoved || postRemoved else {
             return "Cursor sessionStart hook not present (\(settingsURL.path))"
-        }
-        if sessionStart.isEmpty {
-            hooks.removeValue(forKey: "sessionStart")
-        } else {
-            hooks["sessionStart"] = sessionStart
-        }
-        if postTool.isEmpty {
-            hooks.removeValue(forKey: "postToolUse")
-        } else {
-            hooks["postToolUse"] = postTool
         }
         if hooks.isEmpty {
             settings.removeValue(forKey: "hooks")
@@ -454,25 +490,18 @@ public struct CursorAdapter: HarnessAdapter {
         guard harnessPresent else { return .harnessAbsent }
         guard let settings = try? loadSettings(),
             let hooks = settings["hooks"] as? [String: Any],
-            let path = flatRecordedPath(in: hooks["sessionStart"], suffix: " hook cursor-session-start"),
-            flatRecordedPath(in: hooks["postToolUse"], suffix: " hook cursor-post-tool") != nil
+            let path = FlatHookList.recordedPath(
+                in: hooks["sessionStart"], suffix: " hook cursor-session-start"),
+            let postPath = FlatHookList.recordedPath(
+                in: hooks["postToolUse"], suffix: " hook cursor-post-tool")
         else { return .notInstalled }
-        return .installed(path: path, pathExists: FileManager.default.isExecutableFile(atPath: path))
-    }
-
-    private func repairCursorSessionStart(sessionStart: inout [[String: Any]], command: String)
-        -> String?
-    {
-        var changed = false
-        for i in sessionStart.indices {
-            guard let existing = sessionStart[i]["command"] as? String,
-                existing.contains("directa hook cursor-session-start"),
-                existing != command
-            else { continue }
-            sessionStart[i]["command"] = command
-            changed = true
-        }
-        return changed ? "Cursor sessionStart hook path repaired in \(settingsURL.path)" : nil
+        let fm = FileManager.default
+        let preExists = fm.isExecutableFile(atPath: path)
+        let postExists = fm.isExecutableFile(atPath: postPath)
+        let pathExists = preExists && postExists
+        return .installed(
+            path: pathExists ? path : (preExists ? postPath : path),
+            pathExists: pathExists)
     }
 }
 
@@ -596,21 +625,30 @@ public struct GrokAdapter: HarnessAdapter {
     }
 
     public func hookState() -> HarnessHookState {
+        hookState(events: Self.registeredEvents)
+    }
+
+    func hookState(events: [String]) -> HarnessHookState {
         guard harnessPresent else { return .harnessAbsent }
         let suffix = GrokWiring.commandSuffix
         guard let settings = try? loadSettings(),
             let hooks = settings["hooks"] as? [String: Any]
         else { return .notInstalled }
-        var path: String?
-        for event in Self.registeredEvents {
-            guard let groups = hooks[event] as? [[String: Any]],
-                let found = recordedGrokPath(in: groups, suffix: suffix)
+        var firstPath: String?
+        var firstMissingPath: String?
+        for event in events {
+            guard let found = NestedHookGroups.recordedPath(in: hooks[event], suffix: suffix)
             else { return .notInstalled }
-            if path == nil { path = found }
+            if firstPath == nil { firstPath = found }
+            if firstMissingPath == nil, !FileManager.default.isExecutableFile(atPath: found) {
+                firstMissingPath = found
+            }
         }
-        guard let path else { return .notInstalled }
-        return .installed(
-            path: path, pathExists: FileManager.default.isExecutableFile(atPath: path))
+        guard let firstPath else { return .notInstalled }
+        if let firstMissingPath {
+            return .installed(path: firstMissingPath, pathExists: false)
+        }
+        return .installed(path: firstPath, pathExists: true)
     }
 
     private static let handlerTimeoutSeconds = 10
@@ -623,12 +661,7 @@ public struct GrokAdapter: HarnessAdapter {
         var added = false
         for event in Self.registeredEvents {
             var groups = hooks[event] as? [[String: Any]] ?? []
-            let present = groups.contains { group in
-                ((group["hooks"] as? [[String: Any]]) ?? []).contains { hook in
-                    (hook["command"] as? String) == command
-                }
-            }
-            if present { continue }
+            if NestedHookGroups.contains(command: command, in: groups) { continue }
             groups.append(["hooks": [handler(command: command)]])
             hooks[event] = groups
             added = true
@@ -636,36 +669,14 @@ public struct GrokAdapter: HarnessAdapter {
         return added
     }
 
-    private func recordedGrokPath(in groups: [[String: Any]], suffix: String) -> String? {
-        for group in groups {
-            for hook in (group["hooks"] as? [[String: Any]]) ?? [] {
-                if let command = hook["command"] as? String,
-                    let path = recordedPath(from: command, suffix: suffix)
-                {
-                    return path
-                }
-            }
-        }
-        return nil
-    }
-
     private func repairGrokHooks(hooks: inout [String: Any], command: String) -> String? {
         var changed = false
         for event in Array(hooks.keys) {
             guard var groups = hooks[event] as? [[String: Any]] else { continue }
-            for i in groups.indices {
-                guard var entryHooks = groups[i]["hooks"] as? [[String: Any]] else { continue }
-                for j in entryHooks.indices {
-                    guard let existing = entryHooks[j]["command"] as? String,
-                        GrokWiring.isOurCommand(existing),
-                        existing != command
-                    else { continue }
-                    entryHooks[j]["command"] = command
-                    changed = true
-                }
-                if changed { groups[i]["hooks"] = entryHooks }
+            if NestedHookGroups.repair(in: &groups, matching: GrokWiring.isOurCommand, command: command) {
+                hooks[event] = groups
+                changed = true
             }
-            if changed { hooks[event] = groups }
         }
         return changed ? "Grok Build hook path repaired in \(settingsURL.path)" : nil
     }
@@ -683,23 +694,8 @@ public struct GrokAdapter: HarnessAdapter {
     private func removeDirectaHandlers(from hooks: inout [String: Any], events: [String]) -> Bool {
         var removed = false
         for event in events {
-            guard var groups = hooks[event] as? [[String: Any]] else { continue }
-            groups = groups.compactMap { group in
-                guard var entryHooks = group["hooks"] as? [[String: Any]] else { return group }
-                let before = entryHooks.count
-                entryHooks.removeAll { hook in
-                    GrokWiring.isOurCommand((hook["command"] as? String) ?? "")
-                }
-                if entryHooks.count != before { removed = true }
-                if entryHooks.isEmpty { return nil }
-                var updated = group
-                updated["hooks"] = entryHooks
-                return updated
-            }
-            if groups.isEmpty {
-                hooks.removeValue(forKey: event)
-            } else {
-                hooks[event] = groups
+            if NestedHookGroups.remove(from: &hooks, key: event, matching: GrokWiring.isOurCommand) {
+                removed = true
             }
         }
         return removed

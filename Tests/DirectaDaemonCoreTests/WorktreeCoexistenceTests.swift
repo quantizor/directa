@@ -321,7 +321,11 @@ import Testing
         #expect(await registry.persistedState(serverID: serverID(project: wtProject, name: "web")) == nil)
         #expect(kill(pid_t(wtPid), 0) != 0)
         #expect(kill(pid_t(mainPid), 0) == 0)
-        #expect(!LoopbackProbe.isListening(port: wtPort))
+        let stillListening = await PortGuard.isListening(port: wtPort)
+        let listenerPids = stillListening ? await PortGuard.listenerPids(port: wtPort) : []
+        #expect(
+            !stillListening,
+            "port \(wtPort) still has a listener after pruning worktree pid \(wtPid) (listening pids: \(listenerPids))")
 
         /** Second prune is a no-op: machine-wide status still lists main only. */
         let again = try await router.call(.serverStatus, ProjectParams(project: ""), ServerListResult.self)

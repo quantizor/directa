@@ -25,7 +25,7 @@ Identity and stack
 Codebase map (depth: docs/architecture.md)
 - Sources/DirectaKit: shared core, the unit-test target of record.
   - Model/Models.swift: specs, phases, ServerStatus. displayPort is the one home for which port field a human sees; ServerPhase.hasLiveRun(pid:) (surfaced as ServerStatus.hasLiveRun) for whether a process is alive; ServerStatus.heldPorts(claim:) for which ports a server holds. ServerSpec.validationErrors screens a registered spec like a committed one.
-  - Protocol/Wire.swift: JSONCoding, typed request/response/event frames, NDJSON framing, stable error codes.
+  - Protocol/Wire.swift: JSONCoding, typed request/response/event frames, NDJSON framing, stable error codes, ProjectScoped (conformed to by every project-scoped params struct so the Router canonicalizes at decode).
   - Client/DaemonClient.swift: the socket client actor the CLI and app share.
   - Paths/Paths.swift: path constants, canonical project path, AtomicFile, SHA-256. agent.path holds the daemon's login-shell PATH.
   - Concurrency/BlockingLane.swift: the one home for work that blocks its thread. Lanes: `repository` (git), `health` (healthcheck connects), `system` (launchctl, lsof, ps, the port pre-check's loopback probes). Each blocking helper has an async overload that hops onto its lane.
@@ -35,7 +35,7 @@ Codebase map (depth: docs/architecture.md)
   - Harness/: HarnessAdapter and the per-harness adapters, HookPayload and HookPayloadGate, HookChange and HookSnapshotStore. Adding a harness: CONTRIBUTING.md.
   - Monitor/MonitorStream.swift: the pure shaper behind `directa monitor`. MonitorLimits is the one home for every monitor tunable and its hard ceiling.
   - Shell/ShellWord.swift: the one home for putting a value into a command a reader pastes.
-  - Spotlight/SpotlightLabel; Net/: LoopbackProbe, PortClaim + PortMaterializer, SiblingRebind, PortCollision.
+  - Net/: LoopbackProbe, PortClaim + PortMaterializer, SiblingRebind, PortCollision.
   - Config/: ProjectConfig (ProjectConfigLoader.serverNotFound is the one not-found message for a server name), ConfigProjection, EffectiveHost, LocalOverlay, LockResource, WatchPolicy + WatchPaths, MissingProjectPolicy (the one rule every automatic missing-project prune uses).
   - Resource/ResourceIdentity.swift: fingerprint of a lock resource's state.
   - Client/StatusFollowPolicy.swift: the one home for how the app follows status (park on `server.awaitChange`, read on change, fall back to polling an older daemon).
@@ -45,14 +45,14 @@ Codebase map (depth: docs/architecture.md)
   - Log/DirectaLog.swift (OSLog facade); Events/: DaemonRestartBurstCounter, EventDetailFormats (the one home for event detail strings a reader interprets).
   - Telemetry/: DaemonActivity, TelemetryRecords, TelemetryCadence, TelemetryLog, DaemonIncident (docs/macos-lifecycle.md "Daemon telemetry").
 - Sources/DirectaDaemonCore: daemon logic as a library.
-  - Supervisor/ServerSupervisor.swift: per-server actor (spawn, spool capture, phase machine, ensure/wait, teardown). signalRun is the one signalling path.
+  - Supervisor/ServerSupervisor.swift: per-server actor (spawn, spool capture, phase machine, ensure/wait, teardown). RunTeardown owns signalRun, grace waits, and escalation as the one signalling path.
   - Supervisor/ProcessTree.swift: liveDescendants is the one home for the four-source descendant union; narrowed/isAlive for turning a pid read off disk or the wire into a kernel call.
-  - Supervisor/ProcessLauncher.swift (LaunchdJobLauncher under the SMAppService agent); Supervisor/ExitWatcher.swift, the one process-wide exit watcher.
-  - Health/: HealthProber (EffectiveHealthcheck, PortGuard), PowerState.
+  - Supervisor/ProcessLauncher.swift (LaunchdJobLauncher under the SMAppService agent; reports SpawnedProcess with root ProcessIdentity captured at spawn); Supervisor/ExitWatcher.swift, the one process-wide exit watcher.
+  - Health/: HealthProber (EffectiveHealthcheck, PortGuard), PowerState (OSAllocatedUnfairLock; wakes on DarkWake and wire traffic).
   - Registry/Registry.swift: owner of registry.json and state.json. retireState with ServerSupervisor.stopForRemoval is the home for a removed server's row.
-  - Control/: PortProbe (the seam every Router port check asks), ControlServer.swift (the Router; prepareSpawn is the one funnel every start-shaped path takes and the one home for the trust gate), AgentJobs (the one seam for launchd child jobs), Why.swift.
+  - Control/: PortProbe (the seam every Router port check asks), ControlServer.swift (the Router; decodeProjectScoped over ProjectScoped is the decode/canonicalize seam; prepareSpawn takes a required SpawnTrigger as the one funnel every start-shaped path takes and the one home for the trust gate; read-only status builds idle ServerStatus without instantiating a ServerSupervisor), AgentJobs (the one seam for launchd child jobs), Why.swift.
   - Events/EventStore.swift; Events/StatusChangeSignal.swift, the one home for whether status changed (the token `server.awaitChange` parks on; a status-visible mutation bumps it).
-  - LogStore/ (LogStore + SpoolTailer; TimestampClamp is the one home for the monotonic clamp and its ahead-of-the-clock rotation rule, used by LogStore and EventStore), Telemetry/ (TelemetrySampler, ProcessSampler, DaemonTelemetry).
+  - LogStore/ (LogStore + SpoolTailer, which advances past a mid-line catch-up discard on pause and detects a mid-line resume offset on adopt; TimestampClamp is the one home for the monotonic clamp and its ahead-of-the-clock rotation rule, used by LogStore and EventStore), Telemetry/ (TelemetrySampler, ProcessSampler, DaemonTelemetry).
 - Sources/ddirecta: thin main, identical under launchd and --foreground; boot order and sweeps: docs/architecture.md.
 - Sources/directa: the CLI.
   - CLI.swift: every command as a struct. GlobalOptions.resolveProject is the one home for cwd-to-project resolution. Past the size where splitting is worth asking about.
@@ -137,7 +137,7 @@ Persistence (no database, no migrations)
 
 Process and platform invariants
 - Output capture is spool-file fds, never pipes: children must survive daemon death without SIGPIPE. Do not introduce pipe-based capture anywhere. A spool is never truncated or renamed while its child runs (the child's fd cannot be reopened or repositioned); the tailer bounds its disk use by punching holes behind what it has ingested (docs/design.md, output capture).
-- Teardown signals the process group and every live descendant through signalRun over ProcessTree.liveDescendants, the union of four sources: a parent-chain snapshot, its 200ms refreshes in the first minute of a start or adopt while still starting (health probes refresh it after; merged in, never replacing it), a session sweep keyed on the root pid as session id (never read back with getsid), and a kernel unique-id lineage walk. Each descendant is signaled only while its pid still names the identity recorded (start time and unique id); the root's group only while its pid names the root identity recorded at spawn or adopt; the crash path withholds the group signal. The sweeps refuse the daemon's own session, unique id, and ancestors. Keep the union and the revalidation when touching stop() or the crash exit path. Mechanism: docs/design.md (Daemon internals) and docs/architecture.md.
+- Teardown signals the process group and every live descendant through RunTeardown.signalRun over ProcessTree.liveDescendants, the union of four sources: a parent-chain snapshot, its 200ms refreshes in the first minute of a start or adopt while still starting (health probes refresh it after; merged in, never replacing it), a session sweep keyed on the root pid as session id (never read back with getsid), and a kernel unique-id lineage walk. Each descendant is signaled only while its pid still names the identity recorded (start time and unique id); the root's group only while its pid names the root identity recorded at spawn or adopt; the crash path withholds the group signal. The sweeps refuse the daemon's own session, unique id, and ancestors. Keep the union and the revalidation when touching stop() or the crash exit path. Mechanism: docs/design.md (Daemon internals) and docs/architecture.md.
 - Nothing reachable from async code, product or test, blocks a cooperative-pool thread on a subprocess, socket, semaphore, pipe read, or sleep: product code goes through a BlockingLane, test code through offPool. A sync helper called inside an async function (including inside `#expect(...)`, whose closure is synchronous) escapes the async-overload guard; wrap it in a lane explicitly. Guardrail: scripts/test-narrow-pool.sh. Why: docs/architecture.md.
 - Code reaches main only after CI passed on it (a PR, or a branch run): the local Swift can be newer than CI's (the macos-26 runner's default), and a construct one compiles cleanly the other can reject or miscompile into a runtime abort. Guardrail: CI's Toolchain step prints the version; its Test step backtraces a crash.
 - Binary upgrades stage and rename(2); never overwrite a running signed Mach-O.

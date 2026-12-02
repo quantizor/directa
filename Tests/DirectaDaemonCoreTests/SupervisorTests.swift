@@ -351,9 +351,10 @@ private func makeEnv() throws -> RouterEnv {
         #expect(await registry.persistedState(serverID: id)?.stallStreak == 2)
 
         /** The classification survives a daemon restart through the state file. */
+        let reloadedState = await Registry(paths: paths).persistedState(serverID: id)
         let rehydrated = ServerSupervisor(
-            launcher: SubprocessLauncher(), paths: paths, projectPath: env.project,
-            registry: registry, spec: spec, stallBounds: bounds)
+            launcher: SubprocessLauncher(), paths: paths, persistedState: reloadedState,
+            projectPath: env.project, registry: registry, spec: spec, stallBounds: bounds)
         #expect(await rehydrated.status().blockedOn == "interactive-auth")
 
         /** A run that dies differently (instantly, here) breaks the pattern. */
@@ -1030,7 +1031,8 @@ private func makeEnv() throws -> RouterEnv {
         }
         let registry = Registry(paths: paths)
         let supervisor = ServerSupervisor(
-            launcher: SubprocessLauncher(), paths: paths, projectPath: env.project,
+            launcher: SubprocessLauncher(), paths: paths,
+            persistedState: await registry.persistedState(serverID: id), projectPath: env.project,
             registry: registry, spec: ServerSpec(command: ["/bin/sh", "-c", "sleep 30"], name: "web"))
         let status = await supervisor.status()
         #expect(status.phase == .crashed)
@@ -1056,7 +1058,8 @@ private func makeEnv() throws -> RouterEnv {
         }
         let registry = Registry(paths: paths)
         let supervisor = ServerSupervisor(
-            launcher: SubprocessLauncher(), paths: paths, projectPath: env.project,
+            launcher: SubprocessLauncher(), paths: paths,
+            persistedState: await registry.persistedState(serverID: id), projectPath: env.project,
             registry: registry, spec: ServerSpec(command: ["/bin/sh", "-c", "sleep 30"], name: "web"))
         let first = await supervisor.status()
         #expect(first.phase == .crashed)
@@ -1736,6 +1739,554 @@ private func makeEnv() throws -> RouterEnv {
         #expect(settled.pid == nil)
         #expect(await registry.persistedState(serverID: id) == nil)
     }
+
+    /** `SubprocessLauncher.run(..., onSpawned:)` captures the child's
+        `ProcessIdentity` (including its kernel unique id) synchronously inside
+        the spawn closure before any actor hop. */
+    @Test func subprocessLauncherCapturesRootProcessIdentityAtSpawn() async throws {
+        let dir = try TemporaryTree.directory(named: "spawn-id")
+        let outURL = dir.appending(path: "out.spool")
+        let errURL = dir.appending(path: "err.spool")
+        let outFD = open(outURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        let errFD = open(errURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        try #require(outFD >= 0 && errFD >= 0)
+        defer {
+            close(outFD)
+            close(errFD)
+        }
+        let captured = OSAllocatedUnfairLock<SpawnedProcess?>(initialState: nil)
+        let outcome = await SubprocessLauncher().run(
+            argv: ["/bin/sh", "-c", "exit 0"],
+            capture: SpawnCapture(
+                stderrFD: errFD, stderrPath: errURL.path, stdoutFD: outFD, stdoutPath: outURL.path),
+            cwd: nil,
+            environment: [:],
+            onExitedBeforeWatch: { _ in },
+            onSpawned: { spawned in
+                captured.withLock { $0 = spawned }
+            })
+        if case .exited(let code) = outcome {
+            #expect(code == 0)
+        } else {
+            Issue.record("expected exited(0), got \(outcome)")
+        }
+        let spawned = try #require(captured.withLock { $0 })
+        #expect(spawned.pid > 0)
+        let identity = try #require(spawned.identity)
+        #expect(identity.pid == spawned.pid)
+        #expect(identity.uniqueID != nil)
+    }
+
+    /** `ServerSupervisor` uses the `ProcessIdentity` delivered by `onSpawned`
+        rather than re-reading `ProcessTree.identity(of:)` after the actor hop.
+        Delivering a mismatched start time through `onSpawned` (with no
+        `readIdentity` override) causes `stop()` to withhold the group signal
+        against the live process, proving the spawn-time identity was kept. */
+    @Test func supervisorUsesRootIdentityDeliveredByOnSpawned() async throws {
+        let env = try makeEnv()
+        let gate = AdoptGate()
+        let launcher = PreCapturedIdentityLauncher(gate: gate)
+        let supervisor = ServerSupervisor(
+            launcher: launcher, paths: env.paths, projectPath: env.project,
+            registry: Registry(paths: env.paths), spec: ServerSpec(command: ["/bin/true"], name: "web"),
+            stopTiming: StopTiming(graceSeconds: 0.15, overtimeSeconds: 0.15))
+        defer { gate.signal(.exitedStatusUnknown) }
+        let root = try #require(await supervisor.start().pid.flatMap { pid_t(exactly: $0) })
+        defer { kill(root, SIGKILL) }
+
+        let stopped = await supervisor.stop(reason: "test")
+        #expect(stopped.phase == .stopping)
+        #expect(
+            kill(root, 0) == 0,
+            "stop signaled pid \(root), meaning ServerSupervisor ignored the spawn-time identity")
+
+        kill(root, SIGKILL)
+        gate.signal(.signaled(signal: Int(SIGKILL)))
+        #expect(try await awaitPhase(supervisor, .stopped).phase == .stopped)
+    }
+
+    /** `Router.decodeProjectScoped` canonicalizes symlinks and trailing slashes
+        at the decode seam, while `allowEmptyProject: true` preserves an empty
+        machine-wide project string. */
+    @Test func routerDecodeProjectScopedCanonicalizesAndHonorsEmptyOptOut() throws {
+        let dir = try TemporaryTree.directory(named: "scoped")
+        let link = dir.deletingLastPathComponent().appending(path: "scoped-link-\(UUID().uuidString)")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: dir)
+        defer { try? FileManager.default.removeItem(at: link) }
+        let expected = canonicalProjectPath(dir.path)
+
+        let targetLine = try NDJSON.encodeLine(
+            WireRequest(
+                id: "1", method: WireMethod.serverStart.rawValue,
+                params: ServerTargetParams(name: "web", project: link.path + "/")))
+        let decodedTarget = try Router.decodeProjectScoped(
+            ServerTargetParams.self, from: targetLine, using: JSONCoding.decoder())
+        #expect(decodedTarget.project == expected)
+
+        let emptyLine = try NDJSON.encodeLine(
+            WireRequest(
+                id: "2", method: WireMethod.serverStatus.rawValue,
+                params: ProjectParams(project: "")))
+        let decodedMachineWide = try Router.decodeProjectScoped(
+            ProjectParams.self, from: emptyLine, using: JSONCoding.decoder(),
+            allowEmptyProject: true)
+        #expect(decodedMachineWide.project == "")
+    }
+
+    /** `server.unregister` delegates unknown names to `ProjectConfigLoader.serverNotFound`
+        (naming another project that defines it when one exists) and gives a
+        clear devservers.json hint when the name is committed rather than ad hoc. */
+    @Test func serverUnregisterNotFoundAlignsWithServerNotFound() async throws {
+        let env = try makeEnv()
+        let project = canonicalProjectPath(env.project)
+        let other = try TemporaryTree.directory(named: "other-proj")
+        let otherCanonical = canonicalProjectPath(other.path)
+        let registry = Registry(paths: env.paths)
+        let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
+
+        let nowhere = try await router.attempt(
+            .serverUnregister, ServerTargetParams(name: "missing", project: env.project),
+            WireEmpty.self)
+        guard case .failure(let nowhereError) = nowhere else {
+            Issue.record("expected notFound for missing server")
+            return
+        }
+        #expect(
+            nowhereError
+                == ProjectConfigLoader.serverNotFound(name: "missing", project: project))
+
+        _ = try await router.call(
+            .serverRegister,
+            RegisterParams(project: otherCanonical, spec: ServerSpec(command: ["echo"], name: "api")),
+            ServerResult.self)
+        let elsewhere = try await router.attempt(
+            .serverUnregister, ServerTargetParams(name: "api", project: env.project),
+            WireEmpty.self)
+        guard case .failure(let elsewhereError) = elsewhere else {
+            Issue.record("expected notFound naming other project")
+            return
+        }
+        #expect(
+            elsewhereError
+                == ProjectConfigLoader.serverNotFound(
+                    name: "api", project: project, elsewhere: [otherCanonical]))
+
+        try Data(#"{"servers":{"web":{"command":["echo"]}},"version":1}"#.utf8)
+            .write(to: URL(fileURLWithPath: env.project).appending(path: "devservers.json"))
+        let committed = try await router.attempt(
+            .serverUnregister, ServerTargetParams(name: "web", project: env.project),
+            WireEmpty.self)
+        guard case .failure(let committedError) = committed else {
+            Issue.record("expected notFound for committed-only server")
+            return
+        }
+        #expect(committedError.code == .notFound)
+        #expect(
+            committedError.hint
+                == "run: directa status --project \(ShellWord.singleQuoted(project))")
+        #expect(committedError.message.contains("devservers.json"))
+    }
+
+    /** `EffectiveHealthcheck.resolve` carries `insecure` through, and
+        `NetworkHealthProber` rejects a self-signed HTTPS server by default but
+        passes when `insecure: true`. */
+    @Test func httpHealthcheckInsecureAcceptsSelfSignedHTTPSOnlyWhenEnabled() async throws {
+        let dir = try TemporaryTree.directory(named: "https-probe")
+        let port = TestPorts.port(492)
+        let url = "https://127.0.0.1:\(port)/health"
+
+        let strictSpec = ServerSpec(
+            command: ["x"], healthcheck: HealthCheckSpec(type: .http, url: url), name: "web")
+        #expect(
+            EffectiveHealthcheck.resolve(spec: strictSpec)
+                == .http(url: url, timeoutMs: 1500, insecure: false))
+        let insecureSpec = ServerSpec(
+            command: ["x"],
+            healthcheck: HealthCheckSpec(insecure: true, type: .http, url: url), name: "web")
+        #expect(
+            EffectiveHealthcheck.resolve(spec: insecureSpec)
+                == .http(url: url, timeoutMs: 1500, insecure: true))
+
+        let certPath = dir.appending(path: "cert.pem").path
+        let keyPath = dir.appending(path: "key.pem").path
+        let genStatus = try await offPool {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+            proc.arguments = [
+                "req", "-x509", "-newkey", "rsa:2048", "-keyout", keyPath, "-out", certPath,
+                "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1",
+            ]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            try proc.run()
+            proc.waitUntilExit()
+            return proc.terminationStatus
+        }
+        try #require(genStatus == 0, "openssl failed to generate self-signed test cert")
+
+        let serverScript = """
+            import http.server, ssl, sys
+            class S(http.server.HTTPServer):
+                allow_reuse_address = True
+            class H(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'ok')
+                def log_message(self, *args):
+                    pass
+            httpd = S(('127.0.0.1', int(sys.argv[1])), H)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(sys.argv[2], sys.argv[3])
+            httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+            httpd.serve_forever()
+            """
+        let errLog = URL(fileURLWithPath: certPath).deletingLastPathComponent()
+            .appending(path: "https-server.err").path
+        let serverPid = try spawnReapedSessionLeader([
+            "/bin/sh", "-c",
+            "exec /usr/bin/python3 -c \"$1\" \"$2\" \"$3\" \"$4\" 2>\"$5\"",
+            "_", serverScript, "\(port)", certPath, keyPath, errLog,
+        ])
+        defer { kill(serverPid, SIGKILL) }
+
+        let listening = try await eventually(within: .seconds(15)) {
+            await PortGuard.isListening(port: port)
+        }
+        let serverErr = (try? String(contentsOfFile: errLog, encoding: .utf8)) ?? ""
+        try #require(
+            listening,
+            "self-signed HTTPS test server never opened port \(port) (stderr: \(serverErr))")
+
+        let prober = NetworkHealthProber()
+        let strictOutcome = await prober.probe(.http(url: url, timeoutMs: 2000, insecure: false))
+        #expect(!strictOutcome.passed)
+
+        let insecureOutcome = await prober.probe(.http(url: url, timeoutMs: 2000, insecure: true))
+        #expect(insecureOutcome == .pass)
+    }
+
+    /** `nextRunCheckPorts` includes HTTP healthcheck ports only when the host
+        is loopback (`localhost`, `*.localhost`, `127.0.0.1`, `::1`), never a
+        remote host whose port number has no relation to a local listener. */
+    @Test func nextRunCheckPortsOnlyIncludesLoopbackHTTPHealthcheckPorts() async throws {
+        let env = try makeEnv()
+        let registry = Registry(paths: env.paths)
+        let remoteSpec = ServerSpec(
+            command: ["echo"],
+            healthcheck: HealthCheckSpec(type: .http, url: "https://api.example.com:8443/health"),
+            name: "remote")
+        let remoteSupervisor = ServerSupervisor(
+            launcher: SubprocessLauncher(), paths: env.paths, projectPath: env.project,
+            registry: registry, spec: remoteSpec)
+        #expect(await remoteSupervisor.nextRunCheckPorts() == [])
+
+        for url in [
+            "http://localhost:3101/health",
+            "http://myproj.localhost:3102/health",
+            "http://127.0.0.1:3103/health",
+            "http://[::1]:3104/health",
+        ] {
+            let expectedPort = try #require(URL(string: url)?.port)
+            let localSpec = ServerSpec(
+                command: ["echo"],
+                healthcheck: HealthCheckSpec(type: .http, url: url),
+                name: "local-\(expectedPort)")
+            let localSupervisor = ServerSupervisor(
+                launcher: SubprocessLauncher(), paths: env.paths, projectPath: env.project,
+                registry: registry, spec: localSpec)
+            #expect(await localSupervisor.nextRunCheckPorts() == [expectedPort])
+        }
+    }
+
+    /** When `listenerInfo` returns `nil` (lsof restricted or unavailable),
+        `start()` must not fail closed and refuse to restart after a stop. */
+    @Test func startDoesNotFailClosedWhenListenerInfoReturnsNilAfterStop() async throws {
+        let env = try makeEnv()
+        let port = TestPorts.port(493)
+        let probe = PortProbe(
+            isListening: { $0 == port },
+            listenerInfo: { _ in nil })
+        let spec = ServerSpec(
+            command: ["/bin/sh", "-c", "sleep 30"],
+            healthcheck: HealthCheckSpec(port: port, type: .tcp),
+            name: "nil-lsof", port: port)
+        let supervisor = ServerSupervisor(
+            launcher: SubprocessLauncher(), paths: env.paths, portProbe: probe,
+            prober: AlwaysHealthyProber(), projectPath: env.project,
+            registry: Registry(paths: env.paths), spec: spec,
+            stopTiming: StopTiming(graceSeconds: 1, overtimeSeconds: 1, portClearSeconds: 0.2))
+        let first = await supervisor.start()
+        try #require(first.pid != nil)
+        _ = await supervisor.stop(graceSeconds: 1, reason: "test stop")
+
+        let second = await supervisor.start()
+        #expect(second.phase == .starting || second.phase == .running)
+        #expect(second.pid != nil)
+        _ = await supervisor.stop(graceSeconds: 1, reason: "test cleanup")
+    }
+
+    /** Concurrent `start()` calls arriving while the first `start()` is
+        suspended in `waitForStoppedRunPortsClear` must join the single-flight
+        attempt rather than spawning two copies. */
+    @Test func concurrentStartJoinsDuringStoppedRunPortWaitWithoutDoubleSpawn() async throws {
+        let env = try makeEnv()
+        let port = TestPorts.port(494)
+        let spawnCount = OSAllocatedUnfairLock(initialState: 0)
+        let portChecks = OSAllocatedUnfairLock(initialState: 0)
+        let enteredPortWait = DispatchSemaphore(value: 0)
+        let releasePortWait = DispatchSemaphore(value: 0)
+        let stoppedOnce = OSAllocatedUnfairLock(initialState: false)
+        let firstPid = OSAllocatedUnfairLock<pid_t?>(initialState: nil)
+
+        struct CountingLauncher: NeverAdopts {
+            let spawnCount: OSAllocatedUnfairLock<Int>
+            let inner = SubprocessLauncher()
+
+            func run(
+                argv: [String], capture: SpawnCapture, cwd: String?, environment: [String: String],
+                onExitedBeforeWatch: @escaping @Sendable (pid_t?) async -> Void,
+                onSpawned: @escaping @Sendable (SpawnedProcess) async -> Void
+            ) async -> ProcessOutcome {
+                spawnCount.withLock { $0 += 1 }
+                return await inner.run(
+                    argv: argv, capture: capture, cwd: cwd, environment: environment,
+                    onExitedBeforeWatch: onExitedBeforeWatch, onSpawned: onSpawned)
+            }
+        }
+
+        let probe = PortProbe(
+            isListening: { candidate in
+                guard candidate == port, stoppedOnce.withLock({ $0 }) else { return false }
+                portChecks.withLock { $0 += 1 }
+                enteredPortWait.signal()
+                await offPool { _ = releasePortWait.wait(timeout: .now() + 10) }
+                return false
+            },
+            listenerInfo: { _ in
+                firstPid.withLock { $0 }.map { (pid: Int($0), command: "test") }
+            })
+        let spec = ServerSpec(
+            command: ["/bin/sh", "-c", "sleep 30"],
+            healthcheck: HealthCheckSpec(port: port, type: .tcp),
+            name: "single-flight", port: port)
+        let supervisor = ServerSupervisor(
+            launcher: CountingLauncher(spawnCount: spawnCount), paths: env.paths, portProbe: probe,
+            prober: AlwaysHealthyProber(), projectPath: env.project,
+            registry: Registry(paths: env.paths), spec: spec,
+            stopTiming: StopTiming(graceSeconds: 1, overtimeSeconds: 1, portClearSeconds: 2))
+
+        let first = await supervisor.start()
+        firstPid.withLock { $0 = first.pid.map(pid_t.init) }
+        try #require(first.pid != nil)
+        _ = await supervisor.stop(graceSeconds: 1, reason: "test stop")
+        stoppedOnce.withLock { $0 = true }
+
+        let startedAt = ContinuousClock.now
+        async let a = supervisor.start()
+        let inWait = await offPool { enteredPortWait.wait(timeout: .now() + 5) == .success }
+        defer { releasePortWait.signal() }
+        try #require(inWait, "first start never entered waitForStoppedRunPortsClear")
+
+        async let b = supervisor.start()
+        /** Wait until second caller has had a chance to enter the actor. */
+        try await Task.sleep(for: .milliseconds(50))
+        releasePortWait.signal()
+
+        let (sa, sb) = await (a, b)
+        let elapsed = startedAt.duration(to: .now)
+        #expect(sa.pid != nil)
+        #expect(sa.pid == sb.pid)
+        #expect(portChecks.withLock { $0 } == 1, "second start entered waitForStoppedRunPortsClear instead of joining")
+        #expect(elapsed < .seconds(3))
+        #expect(spawnCount.withLock { $0 } == 2, "expected 1 initial spawn + 1 single-flight respawn")
+        _ = await supervisor.stop(graceSeconds: 1, reason: "test cleanup")
+    }
+
+    /** A stopped run's PID that was recycled (so `isProcessRunning` is false
+        for the recorded `ProcessIdentity`) must not block the next `start()`. */
+    @Test func recycledPidFromStoppedRunDoesNotBlockNextStart() async throws {
+        let env = try makeEnv()
+        let port = TestPorts.port(496)
+        let stoppedPid = OSAllocatedUnfairLock<pid_t?>(initialState: nil)
+        let afterStop = OSAllocatedUnfairLock(initialState: false)
+        let probe = PortProbe(
+            isListening: { candidate in candidate == port && afterStop.withLock { $0 } },
+            isProcessRunning: { _ in false },
+            listenerInfo: { _ in
+                stoppedPid.withLock { $0 }.map { (pid: Int($0), command: "recycled-process") }
+            })
+        let spec = ServerSpec(
+            command: ["/bin/sh", "-c", "sleep 30"],
+            healthcheck: HealthCheckSpec(port: port, type: .tcp),
+            name: "recycled-pid", port: port)
+        let supervisor = ServerSupervisor(
+            launcher: SubprocessLauncher(), paths: env.paths, portProbe: probe,
+            prober: AlwaysHealthyProber(), projectPath: env.project,
+            registry: Registry(paths: env.paths), spec: spec,
+            stopTiming: StopTiming(graceSeconds: 1, overtimeSeconds: 1, portClearSeconds: 0.2))
+
+        let first = await supervisor.start()
+        stoppedPid.withLock { $0 = first.pid.map(pid_t.init) }
+        try #require(first.pid != nil)
+        _ = await supervisor.stop(graceSeconds: 1, reason: "test stop")
+        afterStop.withLock { $0 = true }
+
+        let second = await supervisor.start()
+        #expect(second.phase == .starting || second.phase == .running)
+        #expect(second.pid != nil)
+        _ = await supervisor.stop(graceSeconds: 1, reason: "test cleanup")
+    }
+
+    /** `server.ensure` through `Router.prepareSpawn` must bound its `.stopping`
+        wait by the caller's `timeoutSeconds` instead of waiting a full
+        `stopBound` when the caller asked for a short timeout. */
+    @Test func routerEnsureRespectsShortTimeoutWhileServerIsStopping() async throws {
+        let env = try makeEnv()
+        let gate = AdoptGate()
+        let registry = Registry(paths: env.paths)
+        try await registry.register(
+            project: env.project,
+            spec: ServerSpec(command: ["/bin/true"], name: "stuck"))
+        let router = Router(
+            launcher: StuckRunLauncher(gate: gate), paths: env.paths, registry: registry,
+            stopTiming: StopTiming(graceSeconds: 6, overtimeSeconds: 6))
+
+        let started = try await router.call(
+            .serverStart, ServerTargetParams(name: "stuck", project: env.project),
+            ServerResult.self)
+        try #require(started.server.pid != nil)
+
+        async let stopped = router.call(
+            .serverStop, ServerTargetParams(name: "stuck", project: env.project),
+            ServerResult.self)
+        defer { gate.signal(.exitedStatusUnknown) }
+        let enteredStopping = try await eventually(within: .seconds(2)) {
+            let list = try await router.call(
+                .serverStatus, ProjectParams(name: "stuck", project: env.project),
+                ServerListResult.self)
+            return list.servers.first?.phase == .stopping
+        }
+        try #require(enteredStopping)
+
+        let begin = ContinuousClock.now
+        let ensured = try await router.call(
+            .serverEnsure,
+            EnsureParams(name: "stuck", project: env.project, timeoutSeconds: 0.2),
+            EnsureResult.self)
+        let elapsed = begin.duration(to: .now)
+        #expect(ensured.reason == .timeout)
+        #expect(ensured.server.phase == .stopping)
+        #expect(elapsed < .seconds(2), "ensure waited \(elapsed) instead of respecting 0.2s timeout")
+
+        gate.signal(.signaled(signal: Int(SIGKILL)))
+        _ = try await stopped
+    }
+
+    /** An ad-hoc registered server with `--port` and a relative
+        `--healthcheck-url` (or `{host}`) synthesizes a default project host at
+        spawn so the HTTP healthcheck probes the resolved URL cleanly, while
+        raw wire `server.register` rejects invalid healthcheck URLs. */
+    @Test func adHocRegisterWithPortAndRelativeHealthcheckResolvesDefaultHost() async throws {
+        let env = try makeEnv()
+        let port = TestPorts.port(495)
+        let registry = Registry(paths: env.paths)
+        let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
+
+        let invalid = try await router.attempt(
+            .serverRegister,
+            RegisterParams(
+                project: env.project,
+                spec: ServerSpec(
+                    command: ["echo"], healthcheck: HealthCheckSpec(type: .http, url: "/health"),
+                    name: "bad-adhoc")),
+            ServerResult.self)
+        if case .failure(let error) = invalid {
+            #expect(error.code == .configInvalid)
+        } else {
+            Issue.record("expected configInvalid for relative healthcheck url with no port or url")
+        }
+
+        let spec = ServerSpec(
+            command: ["/bin/sh", "-c", "sleep 30"],
+            healthcheck: HealthCheckSpec(type: .http, url: "/health"),
+            name: "adhoc", port: port)
+        _ = try await router.call(
+            .serverRegister, RegisterParams(project: env.project, spec: spec), ServerResult.self)
+        let started = try await router.call(
+            .serverStart, ServerTargetParams(name: "adhoc", project: env.project),
+            ServerResult.self)
+        let slug = ProjectConfigLoader.defaultSlug(project: canonicalProjectPath(env.project))
+        #expect(started.server.url == "http://\(slug).localhost:\(port)/")
+        _ = try await router.call(
+            .serverStop, ServerTargetParams(name: "adhoc", project: env.project),
+            ServerResult.self)
+    }
+
+    /** A restart whose pre-existing listener cannot be named by `listenerInfo`
+        (`nil`) must not fail closed as a stopped-run listener. */
+    @Test func restartDoesNotFailClosedWhenPreExistingListenerInfoIsNil() async throws {
+        let env = try makeEnv()
+        let port = TestPorts.port(497)
+        let afterStart = OSAllocatedUnfairLock(initialState: false)
+        let probe = PortProbe(
+            isListening: { candidate in candidate == port && afterStart.withLock { $0 } },
+            listenerInfo: { _ in nil })
+        let registry = Registry(paths: env.paths)
+        try await registry.register(
+            project: env.project,
+            spec: ServerSpec(
+                command: ["/bin/sh", "-c", "sleep 30"],
+                healthcheck: HealthCheckSpec(type: .none),
+                name: "shared-nil", port: port))
+        let router = Router(
+            launcher: SubprocessLauncher(), paths: env.paths, portProbe: probe, registry: registry,
+            stopTiming: StopTiming(graceSeconds: 1, overtimeSeconds: 1, portClearSeconds: 0.2))
+        let first = try await router.call(
+            .serverStart, ServerTargetParams(name: "shared-nil", project: env.project),
+            ServerResult.self)
+        try #require(first.server.pid != nil)
+        afterStart.withLock { $0 = true }
+
+        let restarted = try await router.call(
+            .serverRestart,
+            RestartParams(names: ["shared-nil"], project: env.project, timeoutSeconds: 5),
+            GroupResult.self)
+        let server = try #require(restarted.results.first?.server)
+        #expect(server.phase == .running || server.phase == .starting)
+        #expect(server.pid != nil && server.pid != first.server.pid)
+        _ = try await router.call(
+            .serverStop, ServerTargetParams(name: "shared-nil", project: env.project),
+            ServerResult.self)
+    }
+}
+
+/** Reports a real live pid with a pre-captured mismatched `ProcessIdentity`
+    through `onSpawned`, proving `ServerSupervisor` trusts the identity captured
+    at spawn instead of re-reading `ProcessTree.identity(of:)` after the actor
+    hop. */
+private struct PreCapturedIdentityLauncher: NeverAdopts {
+    let gate: AdoptGate
+
+    func run(
+        argv: [String], capture: SpawnCapture, cwd: String?, environment: [String: String],
+        onExitedBeforeWatch: @escaping @Sendable (pid_t?) async -> Void,
+        onSpawned: @escaping @Sendable (SpawnedProcess) async -> Void
+    ) async -> ProcessOutcome {
+        let pid: pid_t
+        do {
+            pid = try spawnSurvivor()
+        } catch {
+            return .spawnFailed(SpawnError(message: "failed to spawn survivor: \(error)"))
+        }
+        let mismatched = ProcessTree.identity(of: pid).map {
+            ProcessIdentity(
+                pid: $0.pid, startMicroseconds: $0.startMicroseconds,
+                startSeconds: $0.startSeconds - 60, uniqueID: unissuedUniqueID)
+        }
+        await onSpawned(SpawnedProcess(identity: mismatched, pid: pid))
+        return await gate.outcome()
+    }
 }
 
 /** Adopts through `gate` like `FakeAdoptLauncher`, and runs a test's hook from
@@ -1909,6 +2460,26 @@ private struct NeverHealthyProber: HealthProber {
         #expect(
             await registry.persistedState(serverID: serverID(project: canonical, name: "web"))?
                 .resumeOnBoot == nil)
+    }
+
+    @Test func stoppedPhaseIsNotKeptInDaemonActivityPhases() async throws {
+        let env = try makeEnv()
+        let registry = Registry(paths: env.paths)
+        let spec = ServerSpec(command: ["/bin/sh", "-c", "sleep 30"], name: "phase-leak")
+        let beforeStopped = DaemonActivity.shared.snapshot().serverPhases[.stopped] ?? 0
+        let supervisor = ServerSupervisor(
+            launcher: SubprocessLauncher(), paths: env.paths, projectPath: env.project,
+            registry: registry, spec: spec)
+        #expect((DaemonActivity.shared.snapshot().serverPhases[.stopped] ?? 0) == beforeStopped)
+
+        _ = await supervisor.start()
+        let liveCount =
+            (DaemonActivity.shared.snapshot().serverPhases[.starting] ?? 0)
+            + (DaemonActivity.shared.snapshot().serverPhases[.running] ?? 0)
+        #expect(liveCount >= 1)
+
+        _ = await supervisor.stop(graceSeconds: 1, reason: "test cleanup")
+        #expect((DaemonActivity.shared.snapshot().serverPhases[.stopped] ?? 0) == beforeStopped)
     }
 }
 

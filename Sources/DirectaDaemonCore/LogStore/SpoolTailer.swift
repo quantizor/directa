@@ -267,9 +267,39 @@ actor SpoolTailer {
         await drain(yieldsToCancellation: false, finalizing: true)
         await reportSkipped(skipReport.flush(now: .now))
         guard let info = spoolStat() else { return nil }
+        if framer.isDiscarding {
+            advancePastDiscardedLine(limit: UInt64(info.st_size))
+        }
         return SpoolPosition(
             bytesRead: offset - min(offset, UInt64(framer.pendingByteCount)), device: Int(info.st_dev),
-            inode: UInt64(info.st_ino))
+            discarding: framer.isDiscarding, inode: UInt64(info.st_ino))
+    }
+
+    /** When `pause()` lands while the framer is still discarding the tail of a
+        line a catch-up skip cut in half, scans forward up to `limit` (bounded so
+        a flood cannot stall handoff) for that line's newline so the recorded
+        resume offset lands past the dropped line. If no newline is present yet,
+        `offset` stays at the end of what was discarded and the adopting tailer
+        detects the mid-line offset on resume and discards the remainder. */
+    private func advancePastDiscardedLine(limit: UInt64) {
+        guard let spool else { return }
+        let budget = UInt64(maxCatchUpBytes > 0 ? maxCatchUpBytes : 1_048_576)
+        var scanned: UInt64 = 0
+        while framer.isDiscarding, offset < limit, scanned < budget {
+            let remaining = min(UInt64(readChunkBytes), min(limit - offset, budget - scanned))
+            guard remaining > 0 else { break }
+            var chunk = Data(count: Int(remaining))
+            let got = chunk.withUnsafeMutableBytes { PositionalRead.read(spool, at: Int(offset), into: $0) }
+            guard got > 0 else { break }
+            chunk.count = got
+            scanned += UInt64(got)
+            if let newlineOffset = chunk.firstIndex(of: 0x0A) {
+                offset += UInt64(newlineOffset - chunk.startIndex + 1)
+                framer.reset()
+                return
+            }
+            offset += UInt64(got)
+        }
     }
 
     /** Reads the unread tail one chunk per pass, re-reading the size before
@@ -426,6 +456,18 @@ actor SpoolTailer {
         return resumeFrom.bytesRead
     }
 
+    /** True when the byte just before `position` ends a line (`0x0A`), or when
+        the byte cannot be read. */
+    private func precededByNewline(at position: UInt64) -> Bool {
+        guard let spool, position > 0 else { return true }
+        var byte: UInt8 = 0
+        let got = withUnsafeMutableBytes(of: &byte) {
+            PositionalRead.read(spool, at: Int(position - 1), into: $0)
+        }
+        guard got == 1 else { return true }
+        return byte == 0x0A
+    }
+
     /** Up to `readChunkBytes` from `offset`; empty at end of file. */
     private func readChunk() -> Data? {
         guard let spool else { return nil }
@@ -448,8 +490,24 @@ actor SpoolTailer {
         which is why the two sizes are separate. */
     private func skipToReadable(size: UInt64, fileSize: UInt64) async -> Bool {
         if seedingAtEnd {
-            offset = resumableOffset(size: size) ?? size
+            let resumed = resumableOffset(size: size)
+            let seed = resumed ?? size
+            offset = seed
             framer.reset()
+            /** When resuming a matching handoff position that recorded
+                `discarding`, trust that flag directly: a >16 KiB line segment
+                flushed before pause leaves `seed` mid-line with `discarding`
+                false (must keep ingesting), while a mid-line catch-up skip
+                ending on `0x00` has `discarding` true (must discard). Fall
+                back to the byte-before check only when seeding at end or
+                resuming a legacy position with `discarding == nil`. */
+            if resumed != nil, let discarding = resumeFrom?.discarding {
+                if discarding {
+                    framer.discardThroughNextNewline()
+                }
+            } else if seed > 0, !precededByNewline(at: seed) {
+                framer.discardThroughNextNewline()
+            }
             seedingAtEnd = false
         }
         if fileSize < offset {

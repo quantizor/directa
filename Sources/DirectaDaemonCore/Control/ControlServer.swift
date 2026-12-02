@@ -22,6 +22,7 @@ public actor Router {
     private let launcher: any ProcessLauncher
     private let paths: DirectaPaths
     private let portProbe: PortProbe
+    private let powerState: PowerState
     private let registry: Registry
     /** Handed to every supervisor this router creates. */
     private let stopTiming: StopTiming
@@ -67,12 +68,12 @@ public actor Router {
     private var pendingLockAcquires: Set<String> = []
 
     /** What the per-row restore decision needs, captured when the row was
-        deferred. */
+        deferred. The spec is re-read at settle time so config edits or
+        removals made while deferred take effect. */
     private struct DeferredSurvivor {
         let name: String
         let persisted: PersistedServerState
         let project: String
-        let spec: ServerSpec
     }
 
     /** Restarts an `ensure` of an unhealthy server started and has not
@@ -89,6 +90,11 @@ public actor Router {
         flight or finished: a removed server must leave none behind. */
     var ensureRestartRecordCount: Int {
         Set(unhealthyEnsureRestarts.keys).union(finishedUnhealthyEnsureRestarts.keys).count
+    }
+
+    /** Server ids currently resident in the supervisor pool. */
+    var residentSupervisorIDs: Set<String> {
+        Set(supervisors.keys)
     }
 
     private static let daemonRestartHint = "run: directa daemon restart"
@@ -108,6 +114,7 @@ public actor Router {
             DaemonTelemetry.exit(code: 0, reason: reason)
         },
         launcher: any ProcessLauncher, paths: DirectaPaths, portProbe: PortProbe = .live,
+        powerState: PowerState = .shared,
         registry: Registry,
         stopTiming: StopTiming = .standard,
         watchEnabled: Bool = ProcessInfo.processInfo.environment[WatchPolicy.disableEnvironmentKey] != "1"
@@ -120,6 +127,7 @@ public actor Router {
         self.launcher = launcher
         self.paths = paths
         self.portProbe = portProbe
+        self.powerState = powerState
         self.registry = registry
         self.stopTiming = stopTiming
         self.resourceLocks =
@@ -156,7 +164,7 @@ public actor Router {
     private static func normalizedLocks(_ locks: [String: LockHolder]) -> [String: LockHolder] {
         var out: [String: LockHolder] = [:]
         for (key, holder) in locks {
-            guard let separator = key.range(of: "::") else {
+            guard let separator = key.range(of: "::", options: .backwards) else {
                 out[key] = holder
                 continue
             }
@@ -165,6 +173,37 @@ public actor Router {
             out[lockKey(project: project, resource: resource)] = holder
         }
         return out
+    }
+
+    /** Who initiated a spawn or restart: an explicit user command approves the
+        project's committed devservers.json, while an autonomous path refuses
+        an unapproved project and names its reason in refusal and skip logs. */
+    enum SpawnTrigger: Equatable, Sendable {
+        case autonomous(reason: String)
+        case userCommand
+    }
+
+    /** Merged committed devservers.json plus ad-hoc registry specs for one
+        project, computed once per request and threaded through resolution and
+        spawn preparation. */
+    private struct MergedSpecs {
+        let fileNames: Set<String>
+        let host: String?
+        let specs: [ServerSpec]
+    }
+
+    /** Decodes a project-scoped wire request and canonicalizes its `project`
+        path once at the decode seam. Machine-wide arms (`server.status`) opt
+        out for an empty project string explicitly via `allowEmptyProject`. */
+    static func decodeProjectScoped<T: Codable & Sendable & ProjectScoped>(
+        _ type: T.Type, from line: Data, using decoder: JSONDecoder,
+        allowEmptyProject: Bool = false
+    ) throws -> T {
+        var params = try decoder.decode(WireRequest<T>.self, from: line).params
+        if !allowEmptyProject || !params.project.isEmpty {
+            params.project = canonicalProjectPath(params.project)
+        }
+        return params
     }
 
     /** Decodes the typed request for `method` and returns the encoded response
@@ -177,6 +216,9 @@ public actor Router {
     /** `head` is `line`'s already-decoded `{id, method}`, nil when it did not
         decode, for a caller that read it first. */
     public func handle(line: Data, head: WireRequestHead?) async -> Data {
+        if powerState.isAsleep {
+            powerState.recordWake()
+        }
         let decoder = JSONCoding.decoder()
         guard let head else {
             return (try? NDJSON.encodeLine(
@@ -219,9 +261,10 @@ public actor Router {
                     return frame
                 }
                 let frame = try respond(id: head.id, result: WireEmpty())
+                let initiator = requestsHandoff ? "daemon.shutdown (handoff)" : "daemon.shutdown"
                 Task { [weak self] in
                     guard let self else { return }
-                    await self.drainAll()
+                    await self.drainAll(initiator: initiator)
                     /** Deliberate shutdown stays down: the intent marker keeps
                         auto-bootstrap from resurrecting the daemon, and exit 0
                         satisfies KeepAlive={SuccessfulExit:false}. */
@@ -235,68 +278,71 @@ public actor Router {
                     after: request.params.after, timeoutSeconds: request.params.timeoutSeconds)
                 return try respond(id: head.id, result: result)
             case .serverRegister:
-                let request = try decoder.decode(WireRequest<RegisterParams>.self, from: line)
-                let project = canonicalProjectPath(request.params.project)
+                let params = try Self.decodeProjectScoped(RegisterParams.self, from: line, using: decoder)
+                let project = params.project
                 /** register validates like a committed spec: a spec `config check`
                     would reject must not be spawnable through this seam. */
-                let specErrors = request.params.spec.validationErrors()
+                let specErrors = params.spec.validationErrors()
                 guard specErrors.isEmpty else {
                     throw WireError(
                         code: .configInvalid,
                         hint: "run: directa config check",
                         message: specErrors.joined(separator: "; "))
                 }
-                try await registry.register(project: project, spec: request.params.spec)
-                let supervisor = await supervisor(project: project, spec: request.params.spec)
+                try await registry.register(project: project, spec: params.spec)
+                let supervisor = await supervisor(project: project, spec: params.spec)
                 await events.post(
-                    kind: .registered, project: project, server: request.params.spec.name)
+                    kind: .registered, project: project, server: params.spec.name)
                 return try respond(
                     id: head.id, result: ServerResult(server: reported(await supervisor.status())))
             case .serverEnsure:
-                let request = try decoder.decode(WireRequest<EnsureParams>.self, from: line)
-                let project = canonicalProjectPath(request.params.project)
+                let params = try Self.decodeProjectScoped(EnsureParams.self, from: line, using: decoder)
+                let merged = try await mergedSpecs(project: params.project)
                 let target = ServerTargetParams(
-                    name: request.params.name, port: request.params.port, project: project)
-                let supervisor = try await resolvedSupervisor(target)
+                    name: params.name, port: params.port, project: params.project)
+                let supervisor = try await resolvedSupervisor(target, merged: merged)
                 let result = try await ensureServer(
-                    request.params, target: target, supervisor: supervisor)
+                    params, merged: merged, supervisor: supervisor, target: target)
                 DirectaLog.daemon.info(
-                    "ensure \(target.name)@\(project) -> \(result.server.phase.rawValue)")
+                    "ensure \(target.name)@\(params.project) -> \(result.server.phase.rawValue)")
                 return try respond(id: head.id, result: result)
             case .serverStart:
-                let request = try decoder.decode(WireRequest<ServerTargetParams>.self, from: line)
-                let project = canonicalProjectPath(request.params.project)
-                let target = ServerTargetParams(
-                    name: request.params.name, port: request.params.port, project: project)
-                let supervisor = try await resolvedSupervisor(target)
-                try await prepareSpawn(
-                    target: target, supervisor: supervisor, portOverride: request.params.port,
-                    userInitiated: true)
-                return try respond(id: head.id, result: ServerResult(server: await supervisor.start()))
+                let target = try Self.decodeProjectScoped(
+                    ServerTargetParams.self, from: line, using: decoder)
+                let merged = try await mergedSpecs(project: target.project)
+                let supervisor = try await resolvedSupervisor(target, merged: merged)
+                let prepared = try await prepareSpawn(
+                    target: target, supervisor: supervisor, portOverride: target.port,
+                    merged: merged, trigger: .userCommand)
+                let status =
+                    if case .stillStopping = prepared {
+                        reported(await supervisor.status())
+                    } else {
+                        await supervisor.start()
+                    }
+                return try respond(id: head.id, result: ServerResult(server: status))
             case .serverStatus:
-                let request = try decoder.decode(WireRequest<ProjectParams>.self, from: line)
                 /** Empty project means machine-wide; do not canonicalize it or it
                     becomes the daemon cwd and the sweep never runs. */
-                let project = request.params.project.isEmpty
-                    ? ""
-                    : canonicalProjectPath(request.params.project)
-                let params = ProjectParams(name: request.params.name, project: project)
+                let params = try Self.decodeProjectScoped(
+                    ProjectParams.self, from: line, using: decoder, allowEmptyProject: true)
                 return try respond(id: head.id, result: try await statusList(params))
             case .projectTrust:
-                let request = try decoder.decode(WireRequest<ProjectOnlyParams>.self, from: line)
-                try await registry.setTrusted(
-                    project: canonicalProjectPath(request.params.project))
+                let params = try Self.decodeProjectScoped(ProjectOnlyParams.self, from: line, using: decoder)
+                try await registry.setTrusted(project: params.project)
                 events.changes.bump()
                 return try respond(id: head.id, result: WireEmpty())
             case .projectForget:
-                let request = try decoder.decode(WireRequest<ProjectOnlyParams>.self, from: line)
                 /** Canonicalized like every other arm: the recorded key is
                     already canonical and canonicalizes to itself after its
                     directory is gone, so the `project` string a prior
                     `server.status` returned, or any spelling that resolves to
                     it, reaches every piece of the teardown. */
-                let project = canonicalProjectPath(request.params.project)
-                guard await registry.project(project) != nil else {
+                let project = try Self.decodeProjectScoped(
+                    ProjectOnlyParams.self, from: line, using: decoder
+                ).project
+                let known = await knownProjects()
+                guard known.contains(project) else {
                     throw WireError(
                         code: .notFound,
                         hint: "run: directa status --json",
@@ -316,8 +362,9 @@ public actor Router {
                 return try respond(
                     id: head.id, result: await removeOrphanLogDirectory(named: request.params.directory))
             case .projectCheck:
-                let request = try decoder.decode(WireRequest<ProjectOnlyParams>.self, from: line)
-                let project = canonicalProjectPath(request.params.project)
+                let project = try Self.decodeProjectScoped(
+                    ProjectOnlyParams.self, from: line, using: decoder
+                ).project
                 let url = ProjectConfigLoader.configURL(project: project)
                 guard FileManager.default.fileExists(atPath: url.path) else {
                     return try respond(
@@ -347,13 +394,13 @@ public actor Router {
                     return try respond(id: head.id, result: CheckResult(errors: [error.message]))
                 }
             case .projectInitConfig:
-                let request = try decoder.decode(WireRequest<InitConfigParams>.self, from: line)
-                let result = try await initConfig(request.params)
+                let params = try Self.decodeProjectScoped(InitConfigParams.self, from: line, using: decoder)
+                let result = try await initConfig(params)
                 events.changes.bump()
                 return try respond(id: head.id, result: result)
             case .projectWriteConfig:
-                let request = try decoder.decode(WireRequest<WriteConfigParams>.self, from: line)
-                let project = canonicalProjectPath(request.params.project)
+                let params = try Self.decodeProjectScoped(WriteConfigParams.self, from: line, using: decoder)
+                let project = params.project
                 let url = ProjectConfigLoader.configURL(project: project)
                 /** writeConfig edits a project's committed config in place, so it
                     may only target a project directa already tracks or one whose
@@ -375,7 +422,7 @@ public actor Router {
                 let currentHash = (try? Data(contentsOf: url)).map {
                     DirectaPaths.hash8(String(decoding: $0, as: UTF8.self))
                 } ?? ""
-                guard currentHash == request.params.baselineHash else {
+                guard currentHash == params.baselineHash else {
                     throw WireError(
                         code: .configInvalid,
                         message:
@@ -385,7 +432,7 @@ public actor Router {
                 let parsed: ProjectFileConfig
                 do {
                     parsed = try JSONCoding.decoder().decode(
-                        ProjectFileConfig.self, from: Data(request.params.content.utf8))
+                        ProjectFileConfig.self, from: Data(params.content.utf8))
                 } catch {
                     throw ProjectConfigLoader.configError(from: error, at: url)
                 }
@@ -396,7 +443,7 @@ public actor Router {
                         hint: "run: directa config check",
                         message: view.errors.joined(separator: "; "))
                 }
-                try AtomicFile.write(Data(request.params.content.utf8), to: url)
+                try AtomicFile.write(Data(params.content.utf8), to: url)
                 configCache[project] = nil
                 events.changes.bump()
                 return try respond(
@@ -404,98 +451,103 @@ public actor Router {
                     result: CheckResult(
                         host: view.host, servers: view.specs.map(\.name), warnings: view.warnings))
             case .groupUp:
-                let request = try decoder.decode(WireRequest<GroupParams>.self, from: line)
-                var params = request.params
-                params.project = canonicalProjectPath(params.project)
+                let params = try Self.decodeProjectScoped(GroupParams.self, from: line, using: decoder)
                 return try respond(id: head.id, result: try await groupUp(params))
             case .groupDown:
-                let request = try decoder.decode(WireRequest<GroupParams>.self, from: line)
-                var params = request.params
-                params.project = canonicalProjectPath(params.project)
+                let params = try Self.decodeProjectScoped(GroupParams.self, from: line, using: decoder)
                 return try respond(id: head.id, result: try await groupDown(params))
             case .serverStop:
-                let request = try decoder.decode(WireRequest<ServerTargetParams>.self, from: line)
-                let target = ServerTargetParams(
-                    name: request.params.name, port: request.params.port,
-                    project: canonicalProjectPath(request.params.project))
+                let target = try Self.decodeProjectScoped(
+                    ServerTargetParams.self, from: line, using: decoder)
                 try await refuseWhileDeferred(project: target.project, name: target.name)
                 let supervisor = try await resolvedSupervisor(target)
                 let stopped = await supervisor.stop(reason: "requested by stop")
                 DirectaLog.daemon.info("stop \(target.name)@\(target.project)")
                 return try respond(id: head.id, result: ServerResult(server: stopped))
             case .serverRestart:
-                let request = try decoder.decode(WireRequest<RestartParams>.self, from: line)
-                var params = request.params
-                params.project = canonicalProjectPath(params.project)
+                let params = try Self.decodeProjectScoped(RestartParams.self, from: line, using: decoder)
                 return try respond(
                     id: head.id,
                     result: try await restartServers(
-                        params, reason: "requested by restart", userInitiated: true))
+                        params, reason: "requested by restart", trigger: .userCommand))
             case .serverWait:
-                let request = try decoder.decode(WireRequest<WaitParams>.self, from: line)
-                let target = ServerTargetParams(
-                    name: request.params.name,
-                    project: canonicalProjectPath(request.params.project))
+                let params = try Self.decodeProjectScoped(WaitParams.self, from: line, using: decoder)
+                let target = ServerTargetParams(name: params.name, project: params.project)
                 try await refuseWhileDeferred(project: target.project, name: target.name)
                 let supervisor = try await resolvedSupervisor(target)
                 let reason = await supervisor.wait(
-                    for: request.params.condition, timeoutSeconds: request.params.timeoutSeconds)
+                    for: params.condition, timeoutSeconds: params.timeoutSeconds)
                 return try respond(
                     id: head.id,
                     result: EnsureResult(reason: reason, server: reported(await supervisor.status())))
             case .lockAcquire:
-                let request = try decoder.decode(WireRequest<LockParams>.self, from: line)
-                var params = request.params
-                params.project = canonicalProjectPath(params.project)
+                let params = try Self.decodeProjectScoped(LockParams.self, from: line, using: decoder)
                 let result = try await acquireLock(params)
                 return try respond(id: head.id, result: result)
             case .lockStatus:
-                let request = try decoder.decode(WireRequest<LockStatusParams>.self, from: line)
-                let params = LockStatusParams(
-                    project: canonicalProjectPath(request.params.project),
-                    resource: request.params.resource)
+                let params = try Self.decodeProjectScoped(LockStatusParams.self, from: line, using: decoder)
                 return try respond(id: head.id, result: await lockStatus(params))
             case .lockRelease:
-                let request = try decoder.decode(WireRequest<LockParams>.self, from: line)
-                var params = request.params
-                params.project = canonicalProjectPath(params.project)
+                let params = try Self.decodeProjectScoped(LockParams.self, from: line, using: decoder)
                 let result = try await releaseLock(params)
                 return try respond(id: head.id, result: result)
             case .logsQuery:
-                let request = try decoder.decode(WireRequest<LogsQueryParams>.self, from: line)
-                let target = ServerTargetParams(
-                    name: request.params.name,
-                    project: canonicalProjectPath(request.params.project))
-                if let refusal = request.params.refusal() { throw refusal }
-                let supervisor = try await resolvedSupervisor(target)
-                var since = request.params.since
-                if let markID = request.params.sinceMark {
-                    guard let markDate = await supervisor.resolveMark(markID) else {
-                        throw WireError(
-                            code: .notFound,
-                            hint: "run: directa logs \(ShellWord.argument(request.params.name)) --stream mark",
-                            message: "no mark with id '\(markID)' in \(request.params.name)'s log")
-                    }
-                    since = markDate
+                let params = try Self.decodeProjectScoped(LogsQueryParams.self, from: line, using: decoder)
+                if let refusal = params.refusal() { throw refusal }
+                let merged = try await mergedSpecs(project: params.project)
+                guard merged.specs.contains(where: { $0.name == params.name }) else {
+                    throw await serverNotFound(name: params.name, project: params.project)
                 }
-                let window = await supervisor.logQuery(LogQueryOptions(request.params, since: since))
+                let id = serverID(project: params.project, name: params.name)
+                var since = params.since
+                let window: LogWindow
+                if let supervisor = supervisors[id] {
+                    if let markID = params.sinceMark {
+                        guard let markDate = await supervisor.resolveMark(markID) else {
+                            throw WireError(
+                                code: .notFound,
+                                hint: "run: directa logs \(ShellWord.argument(params.name)) --stream mark",
+                                message: "no mark with id '\(markID)' in \(params.name)'s log")
+                        }
+                        since = markDate
+                    }
+                    window = await supervisor.logQuery(LogQueryOptions(params, since: since))
+                } else {
+                    let logFile = paths.structuredLogFile(project: params.project, server: params.name)
+                    if let markID = params.sinceMark {
+                        let markDate = await BlockingLane.system.run {
+                            LogQuery.markDate(current: logFile, markID: markID)
+                        }
+                        guard let markDate else {
+                            throw WireError(
+                                code: .notFound,
+                                hint: "run: directa logs \(ShellWord.argument(params.name)) --stream mark",
+                                message: "no mark with id '\(markID)' in \(params.name)'s log")
+                        }
+                        since = markDate
+                    }
+                    let options = LogQueryOptions(params, since: since)
+                    window = await BlockingLane.system.run {
+                        LogQuery.window(current: logFile, options: options)
+                    }
+                }
                 return try respond(
                     id: head.id,
                     result: LogsQueryResult(cursor: window.cursor, lines: window.lines, totals: window.totals))
             case .logsMark:
-                let request = try decoder.decode(WireRequest<MarkParams>.self, from: line)
-                let project = canonicalProjectPath(request.params.project)
-                let label = request.params.label ?? "cli"
+                let params = try Self.decodeProjectScoped(MarkParams.self, from: line, using: decoder)
+                let project = params.project
+                let label = params.label ?? "cli"
                 var marks: [PlacedMark] = []
-                if request.params.all == true {
+                if params.all == true {
                     for spec in await registry.specs(project: project) {
                         let supervisor = await supervisor(project: project, spec: spec)
-                        marks.append(await supervisor.placeMark(label: label, text: request.params.text))
+                        marks.append(await supervisor.placeMark(label: label, text: params.text))
                     }
-                } else if let name = request.params.name {
+                } else if let name = params.name {
                     let target = ServerTargetParams(name: name, project: project)
                     let supervisor = try await resolvedSupervisor(target)
-                    marks.append(await supervisor.placeMark(label: label, text: request.params.text))
+                    marks.append(await supervisor.placeMark(label: label, text: params.text))
                 } else {
                     throw WireError(code: .usage, message: "mark needs a server name or --all")
                 }
@@ -525,11 +577,13 @@ public actor Router {
                     project: project, since: since, tail: request.params.tail)
                 return try respond(id: head.id, result: EventsQueryResult(events: events))
             case .serverWhy:
-                let request = try decoder.decode(WireRequest<ServerTargetParams>.self, from: line)
-                let project = canonicalProjectPath(request.params.project)
-                let target = ServerTargetParams(name: request.params.name, project: project)
-                _ = try await resolvedSupervisor(target)
+                let target = try Self.decodeProjectScoped(
+                    ServerTargetParams.self, from: line, using: decoder)
+                let project = target.project
                 let merged = try await mergedSpecs(project: project)
+                guard merged.specs.contains(where: { $0.name == target.name }) else {
+                    throw await serverNotFound(name: target.name, project: project)
+                }
                 var statuses: [String: ServerStatus] = [:]
                 for status in await annotatedStatuses(merged.specs.map { (project: project, spec: $0) }) {
                     statuses[status.server] = status
@@ -554,7 +608,7 @@ public actor Router {
                     }
                 }
                 let result = WhyEngine.diagnose(
-                    target: request.params.name,
+                    target: target.name,
                     statuses: statuses,
                     specs: specsByName,
                     evidenceLines: { server in
@@ -572,23 +626,28 @@ public actor Router {
                     lastStopDetail: { lastStoppedDetail[$0] })
                 return try respond(id: head.id, result: result)
             case .serverUnregister:
-                let request = try decoder.decode(WireRequest<ServerTargetParams>.self, from: line)
                 /** Canonicalized like every other project-scoped method: the
                     supervisor pool is keyed on canonical paths, so a symlinked
                     or trailing-slash spelling from the app or a deep link
                     dropped the registry row and left the supervisor resident. */
-                let project = canonicalProjectPath(request.params.project)
-                let name = request.params.name
+                let target = try Self.decodeProjectScoped(
+                    ServerTargetParams.self, from: line, using: decoder)
+                let project = target.project
+                let name = target.name
                 /** A name declared only in the project's committed
                     devservers.json was never written into the registry, so
                     unregistering it is not the no-op `Registry.unregister`
                     makes of it: the caller asked to remove something specific
                     and nothing by that name is there to remove. */
                 guard await registry.spec(project: project, name: name) != nil else {
-                    throw WireError(
-                        code: .notFound,
-                        hint: "run: directa status --json",
-                        message: "'\(name)' is not registered as an ad hoc server for \(project)")
+                    if (try? loadConfig(project: project))?.specs.contains(where: { $0.name == name }) == true {
+                        throw WireError(
+                            code: .notFound,
+                            hint: "run: directa status --project \(ShellWord.singleQuoted(project))",
+                            message:
+                                "'\(name)' in \(project) is declared in devservers.json, not registered ad hoc; edit devservers.json to remove it")
+                    }
+                    throw await serverNotFound(name: name, project: project)
                 }
                 try await refuseWhileDeferred(project: project, name: name)
                 let id = serverID(project: project, name: name)
@@ -612,7 +671,23 @@ public actor Router {
                         id: id, name: name, project: project, reason: RemovalReason.unregistered)
                     == .gaveUp
                 if !stopGaveUp {
-                    await clearBootIntent(name: name, project: project)
+                    let declaredInConfig: Bool
+                    do {
+                        declaredInConfig =
+                            try loadConfig(project: project)?.specs.contains(where: { $0.name == name }) == true
+                    } catch {
+                        declaredInConfig = true
+                    }
+                    if declaredInConfig {
+                        await clearBootIntent(name: name, project: project)
+                    } else {
+                        do {
+                            try await registry.removeState(serverID: id)
+                        } catch {
+                            DirectaLog.daemon.error(
+                                "unregister \(name)@\(project): could not remove its state row (\(error.localizedDescription))")
+                        }
+                    }
                 }
                 try await registry.unregister(project: project, name: name)
                 await events.post(kind: .unregistered, project: project, server: name)
@@ -640,13 +715,14 @@ public actor Router {
         boot restores what was running. A deferred survivor no supervisor owns
         is stopped too (`drainDeferredSurvivor`), so a shutdown or uninstall
         leaves no server running unsupervised. */
-    public func drainAll() async {
+    public func drainAll(initiator: String = "daemon.shutdown") async {
         drainingDeferredSurvivors = true
+        let reason = "daemon shutting down: \(initiator)"
         let deferredIDs = Array(deferredSurvivors.keys)
         await withTaskGroup(of: Void.self) { group in
             for supervisor in supervisors.values {
                 group.addTask {
-                    _ = await supervisor.stop(deliberate: false, reason: "daemon shutting down")
+                    _ = await supervisor.stop(deliberate: false, reason: reason)
                 }
             }
             for id in deferredIDs {
@@ -690,9 +766,9 @@ public actor Router {
     /** SIGTERM's drain, skipped after a handoff exit began: the bounce that
         follows a handoff terminates the old daemon, and draining then would
         stop the servers the handoff exists to keep. */
-    public func drainOnTermination() async {
+    public func drainOnTermination(initiator: String = "SIGTERM") async {
         guard !handedOff else { return }
-        await drainAll()
+        await drainAll(initiator: initiator)
     }
 
     /** How long a project's checkout path must be observed continuously
@@ -720,12 +796,26 @@ public actor Router {
         and drops registry/state/locks/supervisors. `now` is a parameter
         rather than `Date()` read inline so tests can move time forward
         without sleeping. */
+    /** Union of project paths known across registry.json, state.json, and
+        resident supervisors so projects with orphaned state rows or resident
+        supervisors are never invisible to pruning or `project.forget`. */
+    private func knownProjects() async -> Set<String> {
+        var projects = Set(await registry.allProjects())
+        for id in await registry.allPersistedState().keys {
+            if let parsed = parseServerID(id) { projects.insert(parsed.project) }
+        }
+        for id in supervisors.keys {
+            if let parsed = parseServerID(id) { projects.insert(parsed.project) }
+        }
+        return projects
+    }
+
     @discardableResult
     public func pruneMissingProjects(now: Date = Date()) async -> Int {
         var pruned = 0
-        let projects = await registry.allProjects()
+        let projects = await knownProjects()
         missingProjectFirstMissedAt = missingProjectFirstMissedAt.filter { projects.contains($0.key) }
-        for project in projects {
+        for project in projects.sorted() {
             let exists = FileManager.default.fileExists(atPath: project)
             switch MissingProjectPolicy.decide(
                 exists: exists, firstMissedAt: missingProjectFirstMissedAt[project], now: now,
@@ -781,7 +871,7 @@ public actor Router {
         Adoption bypasses `prepareSpawn`'s trust gate deliberately: it re-attaches
         to a process a prior *trusted* daemon already spawned, acting on
         `state.json` rather than re-materializing a project's committed config,
-        so it never opens the untrusted-config surface `userInitiated` guards.
+        so it never opens the untrusted-config surface `SpawnTrigger` guards.
         `reconcileLocksAtStartup` above does not assume a supervised child is
         dead: it only reconciles locks held by external harness processes, a
         different identity than the server pid adoption re-attaches to. */
@@ -855,7 +945,7 @@ public actor Router {
                     DirectaLog.daemon.error(
                         "recover defer \(name)@\(project): launchd's job list is unavailable; leaving live pid \(identity.pid) alone")
                     deferredSurvivors[id] = DeferredSurvivor(
-                        name: name, persisted: persisted, project: project, spec: spec)
+                        name: name, persisted: persisted, project: project)
                     continue
                 }
                 let decision = await decideRecoveredRow(
@@ -928,8 +1018,9 @@ public actor Router {
         deferred survivor that died or was replaced while deferred is judged
         as it is now. */
     private func decideRecoveredRow(
-        adoptableChildJobs: [pid_t: LaunchdJobs.ChildJob], id: String, name: String,
-        persisted: PersistedServerState, project: String, spec: ServerSpec
+        adoptableChildJobs: [pid_t: LaunchdJobs.ChildJob], bootOutOnDiscard: Bool = false,
+        id: String, name: String, persisted: PersistedServerState, project: String,
+        shouldContinue: (() -> Bool)? = nil, spec: ServerSpec
     ) async -> RecoveredRowDecision {
         let restores = persisted.restoresAtBoot
         if let identity = ProcessTree.provenIdentity(
@@ -939,6 +1030,7 @@ public actor Router {
                 retired it) keeps its pid only so its leftover run can be
                 bounced here: it is never adopted or restarted. */
             if restores, let job = adoptableChildJobs[identity.pid],
+                shouldContinue?() ?? true,
                 await adoptSurvivor(
                     boundPort: persisted.boundPort, job: job, name: name, pid: identity.pid,
                     project: project, spec: spec, startedAt: persisted.startedAt)
@@ -946,11 +1038,16 @@ public actor Router {
                 return .adopted
             }
             await bounceOrphan(identity, project: project, name: name)
+            if bootOutOnDiscard, let agentJobs, let job = adoptableChildJobs[identity.pid] {
+                await agentJobs.bootOut(job)
+            }
         } else if persisted.leftActive {
+            guard shouldContinue?() ?? true else { return .finished }
             await events.post(
                 kind: .crashed, project: project, server: name,
                 detail: DaemonRestartDetail.crashed)
         }
+        guard shouldContinue?() ?? true else { return .finished }
         guard restores else {
             try? await registry.updateState(serverID: id, writer: .router) { entry in
                 entry.pid = nil
@@ -993,20 +1090,30 @@ public actor Router {
                 ) { $0.phase = .stopped }
                 continue
             }
+            guard FileManager.default.fileExists(atPath: item.project),
+                await registry.isTrusted(project: item.project)
+            else { continue }
+            let id = serverID(project: item.project, name: item.spec.name)
+            let wasResident = supervisors[id] != nil
             let supervisor = await self.supervisor(project: item.project, spec: item.spec)
+            let reason = "recover"
+            let prepared: PrepareOutcome
             do {
-                try await self.prepareSpawn(
+                prepared = try await self.prepareSpawn(
                     target: ServerTargetParams(name: item.spec.name, project: item.project),
-                    supervisor: supervisor)
+                    supervisor: supervisor, trigger: .autonomous(reason: reason))
             } catch let error as WireError {
+                if !wasResident { supervisors.removeValue(forKey: id) }
                 DirectaLog.daemon.error(
-                    "recover skip \(item.spec.name)@\(item.project): \(error.message)")
+                    "\(reason) skip \(item.spec.name)@\(item.project): \(error.message)")
                 continue
             } catch {
+                if !wasResident { supervisors.removeValue(forKey: id) }
                 DirectaLog.daemon.error(
-                    "recover skip \(item.spec.name)@\(item.project): \(error.localizedDescription)")
+                    "\(reason) skip \(item.spec.name)@\(item.project): \(error.localizedDescription)")
                 continue
             }
+            if case .stillStopping = prepared { continue }
             DirectaLog.daemon.info("recover start \(item.spec.name)@\(item.project)")
             _ = await supervisor.start()
         }
@@ -1093,18 +1200,53 @@ public actor Router {
         id: String, adoptableChildJobs: [pid_t: LaunchdJobs.ChildJob]
     ) async {
         guard !drainingDeferredSurvivors, let survivor = deferredSurvivors[id],
+            FileManager.default.fileExists(atPath: survivor.project),
             settlingDeferredSurvivors.insert(id).inserted
         else { return }
         defer { settlingDeferredSurvivors.remove(id) }
-        let decision = await decideRecoveredRow(
-            adoptableChildJobs: adoptableChildJobs, id: id, name: survivor.name,
-            persisted: survivor.persisted, project: survivor.project, spec: survivor.spec)
-        guard deferredSurvivors[id] != nil else { return }
-        deferredSurvivors[id] = nil
-        DirectaLog.daemon.info(
-            "recover settle \(survivor.name)@\(survivor.project): \(decision)")
-        if decision == .restart {
-            await startRecovered([(project: survivor.project, spec: survivor.spec)])
+        let canSettle: () -> Bool = {
+            !self.drainingDeferredSurvivors && self.deferredSurvivors[id] != nil
+                && FileManager.default.fileExists(atPath: survivor.project)
+        }
+        let resolved = await resolveSpecForRecover(project: survivor.project, name: survivor.name)
+        guard canSettle() else { return }
+        switch resolved {
+        case .unavailable:
+            return
+        case .missing:
+            if let identity = ProcessTree.provenIdentity(
+                pid: survivor.persisted.pid, startedAt: survivor.persisted.startedAt)
+            {
+                await bounceOrphan(identity, project: survivor.project, name: survivor.name)
+                if let agentJobs, let job = adoptableChildJobs[identity.pid] {
+                    await agentJobs.bootOut(job)
+                }
+            }
+            guard !drainingDeferredSurvivors, deferredSurvivors[id] != nil else { return }
+            deferredSurvivors[id] = nil
+            try? await registry.removeState(serverID: id)
+            return
+        case .found(let spec):
+            let decision = await decideRecoveredRow(
+                adoptableChildJobs: adoptableChildJobs, bootOutOnDiscard: true, id: id,
+                name: survivor.name, persisted: survivor.persisted, project: survivor.project,
+                shouldContinue: canSettle, spec: spec)
+            if drainingDeferredSurvivors {
+                if decision == .adopted {
+                    _ = await supervisors[id]?.stop(
+                        deliberate: false, reason: "daemon shutting down: drain")
+                }
+                return
+            }
+            guard deferredSurvivors[id] != nil,
+                FileManager.default.fileExists(atPath: survivor.project)
+            else { return }
+            deferredSurvivors[id] = nil
+            DirectaLog.daemon.info(
+                "recover settle \(survivor.name)@\(survivor.project): \(decision)")
+            if decision == .restart {
+                await startRecovered([(project: survivor.project, spec: spec)])
+            }
         }
     }
 
@@ -1196,7 +1338,7 @@ public actor Router {
         let supervisor = await self.supervisor(project: project, spec: spec)
         await materializeSpawnSpec(
             overlaid.spec, claim: claim, declaredPort: declaredPort, effectivePort: effective,
-            on: supervisor)
+            project: project, on: supervisor)
         guard await supervisor.adopt(
             pid: pid, label: job.label, boundPort: boundPort, startedAt: startedAt)
         else {
@@ -1238,36 +1380,17 @@ public actor Router {
             return false
         }
         let pid = root.pid
-        /** The shape of the supervisor's stop. A server is spawned as a
-            session leader (createSession), so its session id is its own pid;
-            sweeping the session as well as the parent chain catches an orphan
-            descendant that setpgid'd or setsid'd out of the group, and the
-            root's unique id reaches one that also left the session and
-            reparented, the same union stop() and the crash path use. */
-        let candidates = ProcessTree.liveDescendants(rootPid: pid, rootIdentity: root, snapshot: [])
-        ProcessTree.signalTree(descendants: candidates, rootIdentity: root, signal: SIGTERM)
-        /** The grace ends early only once the root and every SIGTERM candidate
-            have exited, polled by identity so a recycled number reads as gone:
-            a descendant that ignores SIGTERM outlives a root that obeys it.
-            Shorter than an ordinary stop's grace: an orphan bounce runs during
+        /** Shorter than an ordinary stop's grace: an orphan bounce runs during
             boot restore, where a prior daemon's leftover child should yield
             quickly so the fresh supervisor can claim the port. */
         let orphanBounceGraceSeconds = 2.0
-        let graceDeadline = ContinuousClock.now.advanced(by: .seconds(orphanBounceGraceSeconds))
-        while ContinuousClock.now < graceDeadline,
-            ProcessTree.isRunning(root) || candidates.contains(where: ProcessTree.isRunning)
-        {
-            try? await Task.sleep(for: .milliseconds(50))
+        let pass = RunTeardown.begin(target: pid, rootIdentity: root, snapshot: [], signalGroup: true)
+        await RunTeardown.awaitGrace(
+            pass, graceSeconds: orphanBounceGraceSeconds, pollInterval: .milliseconds(50)
+        ) {
+            ProcessTree.isRunning(root)
         }
-        /** A fresh union, since a child may have appeared during the grace,
-            plus every SIGTERM candidate, since the root's exit may have hidden
-            one from every live source; each is signaled only while it still
-            names the identity recorded for it, and the group only while the
-            root does. */
-        ProcessTree.signalTree(
-            descendants: ProcessTree.liveDescendants(
-                rootPid: pid, rootIdentity: root, snapshot: [], priorCandidates: candidates),
-            rootIdentity: root, signal: SIGKILL)
+        RunTeardown.escalate(pass)
         return true
     }
 
@@ -1439,8 +1562,18 @@ public actor Router {
             }
             persistLocks()
         }
-        try? await registry.removeState(forProject: project)
-        try? await registry.removeProject(project)
+        do {
+            try await registry.removeState(forProject: project)
+        } catch {
+            DirectaLog.daemon.error(
+                "forgetting \(project): could not remove its state rows (\(error.localizedDescription))")
+        }
+        do {
+            try await registry.removeProject(project)
+        } catch {
+            DirectaLog.daemon.error(
+                "forgetting \(project): could not remove its registry entry (\(error.localizedDescription))")
+        }
         /** Only here, after every supervisor above is stopped and dropped and
             every live root bounced. Unlike unregister, a stop that gave up
             does not keep the directory: the checkout is gone, so no project
@@ -1527,7 +1660,7 @@ public actor Router {
         over the merged view, never a supervisor's spec: a running spec has been
         materialized, so its argv holds this machine's substituted port. */
     private func initConfig(_ params: InitConfigParams) async throws -> InitConfigResult {
-        let project = canonicalProjectPath(params.project)
+        let project = params.project
         let url = ProjectConfigLoader.configURL(project: project)
         let exists = FileManager.default.fileExists(atPath: url.path)
         if exists, params.mode == .create {
@@ -1560,8 +1693,8 @@ public actor Router {
         guard !specs.isEmpty else {
             throw WireError(
                 code: .notFound,
-                hint: "run: directa register --name <name> --cmd <word>",
-                message: "the daemon knows no servers for \(project), so there is nothing to write")
+                hint: "run: directa status --all",
+                message: "no servers in \(project): nothing to write to devservers.json; register a server there first or pass --project with a tracked project")
         }
         var config = ConfigProjection.file(
             host: params.host ?? host, project: project, specs: specs)
@@ -1666,45 +1799,78 @@ public actor Router {
         (`groupUp`), so a later member's refusal never leaves an earlier one
         already killed.
 
-        `userInitiated` is the security boundary: an explicit command (ensure,
-        start, up, restart) acting on a server declared in the committed
-        devservers.json IS the user's approval, so it records trust and proceeds.
-        An autonomous path (boot restore, the watch sweep) must not act on a
-        project's committed config until that approval was given, so it refuses.
-        A spec that came from `register` rather than the file carries its own
-        approval and is never gated.
+        `trigger` is the security boundary: `.userCommand` (ensure, start, up,
+        restart) acting on a server declared in the committed devservers.json
+        IS the user's approval, so it records trust and proceeds. `.autonomous`
+        (boot restore, the watch sweep, lock resume) must not act on a
+        project's committed config until that approval was given, so it refuses
+        and logs its reason. A spec that came from `register` rather than the
+        file carries its own approval and is never gated.
 
         A server with a deferred survivor is refused first, with
         `daemon-starting`, since spawning beside the survivor is the failure
         deferral exists to prevent. */
+    private enum PrepareOutcome: Sendable {
+        case ready(remainingTimeoutSeconds: Double?)
+        case stillStopping
+    }
+
+    @discardableResult
     private func prepareSpawn(
         target: ServerTargetParams, supervisor: ServerSupervisor, portOverride: Int? = nil,
-        force: Bool = false, stopsPortFailedRun: Bool = true, userInitiated: Bool = false
-    ) async throws {
+        force: Bool = false, merged: MergedSpecs? = nil, stopsPortFailedRun: Bool = true,
+        timeoutSeconds: Double? = nil, trigger: SpawnTrigger
+    ) async throws -> PrepareOutcome {
         try await refuseWhileDeferred(project: target.project, name: target.name)
+        var preloaded = merged
+        var remainingTimeout = timeoutSeconds.map(ServerSupervisor.boundedTimeoutSeconds)
         if !force {
             /** Phase, not `hasLiveRun`: a live port-failed run still resolves
                 afresh, since `start` replaces it. */
-            let current = await supervisor.status()
+            var current = await supervisor.status()
             if current.phase == .stopping {
                 /** An ensure of a stopping server waits out the stop and then
                     spawns, so a lock held meanwhile (a pause still stopping
-                    this very server) refuses it here. */
-                let declared = try await mergedSpecs(project: target.project).specs
+                    this very server) refuses it here, and the full port check
+                    below runs after the stop clears rather than being bypassed. */
+                let declared: [ServerSpec]
+                if let preloaded {
+                    declared = preloaded.specs
+                } else {
+                    declared = try await mergedSpecs(project: target.project).specs
+                }
                 if let spec = declared.first(where: { $0.name == target.name }) {
                     try await lockGate(project: target.project, spec: spec)
                 }
+                let waitStart = SuspendingClock.now
+                guard await supervisor.waitForStoppingToClear(maxWaitSeconds: remainingTimeout) else {
+                    return .stillStopping
+                }
+                if let budget = remainingTimeout {
+                    let waitedSeconds = waitStart.duration(to: .now) / .seconds(1)
+                    remainingTimeout = max(0, budget - waitedSeconds)
+                }
+                current = await supervisor.status()
+                preloaded = nil
             }
-            if current.phase.isActive { return }
+            if current.phase.isActive {
+                return .ready(remainingTimeoutSeconds: remainingTimeout)
+            }
         }
-        let merged = try await mergedSpecs(project: target.project)
-        guard let committed = merged.specs.first(where: { $0.name == target.name }) else {
+        let resolved: MergedSpecs
+        if let preloaded {
+            resolved = preloaded
+        } else {
+            resolved = try await mergedSpecs(project: target.project)
+        }
+        guard let committed = resolved.specs.first(where: { $0.name == target.name }) else {
             let failure = await serverNotFound(name: target.name, project: target.project)
             throw failure
         }
-        if merged.fileNames.contains(target.name) {
+        if resolved.fileNames.contains(target.name) {
             let trusted = await registry.isTrusted(project: target.project)
-            if userInitiated {
+            switch trigger {
+            case .userCommand:
                 if !trusted {
                     do {
                         try await registry.setTrusted(project: target.project)
@@ -1717,12 +1883,16 @@ public actor Router {
                             "failed to record trust for \(target.project): \(error)")
                     }
                 }
-            } else if !trusted {
-                throw WireError(
-                    code: .notTrusted,
-                    hint: "run: directa ensure \(ShellWord.argument(target.name)) --project \(ShellWord.argument(target.project))",
-                    message:
-                        "refusing to start '\(target.name)' from \(target.project)/devservers.json: this project's committed config has not been approved. Start a server there once by hand to approve it.")
+            case .autonomous(let reason):
+                if !trusted {
+                    DirectaLog.daemon.error(
+                        "\(reason) refused \(target.name)@\(target.project): committed config is not trusted")
+                    throw WireError(
+                        code: .notTrusted,
+                        hint: "run: directa ensure \(ShellWord.argument(target.name)) --project \(ShellWord.argument(target.project))",
+                        message:
+                            "refusing to start '\(target.name)' from \(target.project)/devservers.json: this project's committed config has not been approved. Start a server there once by hand to approve it.")
+                }
             }
         }
         let overlaid = Self.overlaid(committed, project: target.project)
@@ -1803,10 +1973,11 @@ public actor Router {
         }
         await materializeSpawnSpec(
             spec, claim: claim, declaredPort: declaredPort, effectivePort: effective,
-            forRestart: force, portConflict: conflict, on: supervisor)
+            forRestart: force, portConflict: conflict, project: target.project, on: supervisor)
         if !force && stopsPortFailedRun {
             try await stopPortFailedRun(name: target.name, project: target.project, supervisor: supervisor)
         }
+        return .ready(remainingTimeoutSeconds: remainingTimeout)
     }
 
     /** A port-failed run is still alive, and `start` would stop it before
@@ -1861,13 +2032,22 @@ public actor Router {
         The one tail of `prepareSpawn` and `adoptSurvivor`. */
     private func materializeSpawnSpec(
         _ spec: ServerSpec, claim: PortClaim, declaredPort: Int?, effectivePort: Int?,
-        forRestart: Bool = false, portConflict: PortConflict? = nil, on supervisor: ServerSupervisor
+        forRestart: Bool = false, portConflict: PortConflict? = nil, project: String,
+        on supervisor: ServerSupervisor
     ) async {
+        /** Ad-hoc registered specs carry no `host`, so synthesize the project's
+            default `<slug>.localhost` host; passing it as `matchHost` too keeps
+            any explicit URL host (such as `127.0.0.1`) untouched while letting
+            relative paths and `{host}` tokens resolve cleanly. */
+        let defaultHost = "\(ProjectConfigLoader.defaultSlug(project: project)).localhost"
+        let effectiveHost = spec.host ?? defaultHost
         await supervisor.stageSpawn(
             ServerSupervisor.PendingSpawn(
                 claim: claim, declaredPort: declaredPort, effectivePort: effectivePort,
                 forRestart: forRestart, portConflict: portConflict,
-                spec: PortMaterializer.materialize(spec: spec, effectivePort: effectivePort)))
+                spec: PortMaterializer.materialize(
+                    spec: spec, effectivePort: effectivePort, effectiveHost: effectiveHost,
+                    matchHost: effectiveHost)))
     }
 
     /** The `directa why` hint a `port-held` refusal carries: `--project`
@@ -1965,36 +2145,44 @@ public actor Router {
         that was already there from one the stop left behind or that arrived
         since. */
     private func listeningNextRunPorts(_ supervisor: ServerSupervisor) async -> Set<Int> {
-        guard let claim = await supervisor.nextRunClaim() else { return [] }
+        let ports = await supervisor.nextRunCheckPorts()
+        guard !ports.isEmpty else { return [] }
         var listening: Set<Int> = []
-        for port in claim.allPorts {
+        for port in ports {
             let isListening = await portProbe.isListening(port)
             if isListening { listening.insert(port) }
         }
         return listening
     }
 
-    /** Waits until no claimed port holds a listener that blocks the new run,
-        or returns the first port that still does when the budget runs out. A
-        port with no listener never blocks. A listener on a port that had one
-        before the stop blocks only when it is a process of the run just
-        stopped (or cannot be named); one outside that run was there first and
-        is shared or foreign, so it is let through, and so is every later
-        sight of that port. A listener on a port that had none before the stop
-        appeared during or after it and blocks. */
+    /** Waits until no claimed or healthcheck port holds a listener that blocks
+        the new run, or returns the first port that still does when the budget
+        runs out. A port with no listener never blocks. A listener on a port
+        that had one before the stop blocks only when it is positively
+        attributed to a still-running process of the run just stopped; one
+        outside that run (or unnamed by `listenerInfo`) is treated as shared or
+        foreign and let through, and so is every later sight of that port. A
+        listener on a port that had none before the stop appeared during or
+        after it and blocks. */
     private func waitForNewRunClear(
-        claim: PortClaim, listeningBefore: Set<Int>, stoppedRun: Set<Int>, budgetSeconds: Double
+        ports: [Int], listeningBefore: Set<Int>, stoppedRun: [ProcessIdentity], budgetSeconds: Double
     ) async -> Int? {
         let deadline = ContinuousClock.now.advanced(by: .seconds(budgetSeconds))
         var shared: Set<Int> = []
         while true {
             var blocking: Int?
-            for port in claim.allPorts where !shared.contains(port) {
+            for port in ports where !shared.contains(port) {
                 let isListening = await portProbe.isListening(port)
                 guard isListening else { continue }
                 if listeningBefore.contains(port) {
                     let listener = await portProbe.listenerInfo(port)
-                    if let listener, !stoppedRun.contains(listener.pid) {
+                    let isStoppedRun =
+                        listener.map {
+                            ServerSupervisor.matchesStoppedRun(
+                                pid: $0.pid, identities: stoppedRun,
+                                isProcessRunning: portProbe.isProcessRunning)
+                        } ?? false
+                    if !isStoppedRun {
                         shared.insert(port)
                         continue
                     }
@@ -2025,11 +2213,12 @@ public actor Router {
     private func requirePortsClear(
         before: Set<Int>, name: String, project: String, supervisor: ServerSupervisor
     ) async throws {
-        guard let claim = await supervisor.nextRunClaim() else { return }
-        let stoppedRun = await supervisor.lastStoppedRunPids()
+        let ports = await supervisor.nextRunCheckPorts()
+        guard !ports.isEmpty else { return }
+        let stoppedRun = await supervisor.lastStoppedRunIdentities()
         guard
             let busy = await waitForNewRunClear(
-                claim: claim, listeningBefore: before, stoppedRun: stoppedRun,
+                ports: ports, listeningBefore: before, stoppedRun: stoppedRun,
                 budgetSeconds: stopTiming.portClearSeconds)
         else { return }
         let listener = await portProbe.listenerInfo(busy)
@@ -2045,7 +2234,10 @@ public actor Router {
                     "port \(busy) still has a listener that directa does not manage, after stopping '\(name)'; the new run was not started"
             )
         }
-        let membership = stoppedRun.contains(listener.pid) ? "was" : "was not"
+        let membership =
+            ServerSupervisor.matchesStoppedRun(
+                pid: listener.pid, identities: stoppedRun,
+                isProcessRunning: portProbe.isProcessRunning) ? "was" : "was not"
         await supervisor.recordSys(
             "not starting: port \(busy) is still held by pid \(listener.pid) (\(listener.command)) after the stop; that process \(membership) part of the run just stopped (root and descendants recorded at stop)"
         )
@@ -2136,9 +2328,7 @@ public actor Router {
     /** The merged project view: committed devservers.json specs (source of
         truth for their names) plus ad-hoc registry entries. Throws
         config-invalid when the file exists but cannot be used. */
-    private func mergedSpecs(project: String) async throws -> (
-        host: String?, specs: [ServerSpec], fileNames: Set<String>
-    ) {
+    private func mergedSpecs(project: String) async throws -> MergedSpecs {
         /** A recorded key is already canonical, so only another spelling pays
             for canonicalizing (a disk read, once per status read otherwise). */
         let project = await registry.canonicalKey(project)
@@ -2161,9 +2351,8 @@ public actor Router {
                 fileNames.insert(spec.name)
             }
         }
-        return (
-            host: host, specs: specs.values.sorted { $0.name < $1.name }, fileNames: fileNames
-        )
+        return MergedSpecs(
+            fileNames: fileNames, host: host, specs: specs.values.sorted { $0.name < $1.name })
     }
 
     private func loadConfig(project: String) throws -> ProjectConfigView? {
@@ -2388,7 +2577,7 @@ public actor Router {
     private func releaseOrphanedLock(key: String) async {
         guard let holder = resourceLocks[key], !pendingLockAcquires.contains(key) else { return }
         guard !ProcessTree.isAlive(holder.pid) else { return }
-        guard let separator = key.range(of: "::") else {
+        guard let separator = key.range(of: "::", options: .backwards) else {
             resourceLocks[key] = nil
             persistLocks()
             return
@@ -2424,10 +2613,14 @@ public actor Router {
                         "lock \(resource) resume refused \(name)@\(project): port \(busy) still busy")
                     continue
                 }
-                try await prepareSpawn(
-                    target: ServerTargetParams(name: name, project: project), supervisor: supervisor)
-                _ = await supervisor.ensure(timeoutSeconds: timeoutSeconds)
-                DirectaLog.daemon.info("lock \(resource) resumed \(name)@\(project)")
+                let prepared = try await prepareSpawn(
+                    target: ServerTargetParams(name: name, project: project), supervisor: supervisor,
+                    merged: merged, timeoutSeconds: timeoutSeconds,
+                    trigger: .autonomous(reason: "lock \(resource) resume"))
+                if case .ready(let remaining) = prepared {
+                    _ = await supervisor.ensure(timeoutSeconds: remaining ?? timeoutSeconds)
+                    DirectaLog.daemon.info("lock \(resource) resumed \(name)@\(project)")
+                }
             } catch let error as WireError {
                 DirectaLog.daemon.error(
                     "lock \(resource) could not resume \(name)@\(project): \(error.message)")
@@ -2525,9 +2718,16 @@ public actor Router {
         }
     }
 
-    private func resolvedSupervisor(_ params: ServerTargetParams) async throws -> ServerSupervisor {
-        let merged = try await mergedSpecs(project: params.project)
-        guard let spec = merged.specs.first(where: { $0.name == params.name }) else {
+    private func resolvedSupervisor(
+        _ params: ServerTargetParams, merged: MergedSpecs? = nil
+    ) async throws -> ServerSupervisor {
+        let resolved: MergedSpecs
+        if let merged {
+            resolved = merged
+        } else {
+            resolved = try await mergedSpecs(project: params.project)
+        }
+        guard let spec = resolved.specs.first(where: { $0.name == params.name }) else {
             let failure = await serverNotFound(name: params.name, project: params.project)
             throw failure
         }
@@ -2559,11 +2759,14 @@ public actor Router {
             await pruneMissingProjects()
             var targets: [(project: String, spec: ServerSpec)] = []
             for project in await registry.allProjects() {
-                var specs = (try? await mergedSpecs(project: project))?.specs
-                if specs == nil {
+                let specs: [ServerSpec]
+                if let merged = try? await mergedSpecs(project: project) {
+                    specs = merged.specs
+                    await evictRemovedIdleSupervisors(
+                        project: project, currentNames: Set(merged.specs.map(\.name)))
+                } else {
                     specs = await registry.specs(project: project)
                 }
-                guard let specs else { continue }
                 for spec in specs {
                     if let name = params.name, name != spec.name { continue }
                     targets.append((project: project, spec: spec))
@@ -2572,6 +2775,8 @@ public actor Router {
             return ServerListResult(servers: await annotatedStatuses(targets))
         }
         let merged = try await mergedSpecs(project: params.project)
+        await evictRemovedIdleSupervisors(
+            project: params.project, currentNames: Set(merged.specs.map(\.name)))
         let targets = merged.specs
             .filter { params.name == nil || params.name == $0.name }
             .map { (project: params.project, spec: $0) }
@@ -2580,16 +2785,64 @@ public actor Router {
             trusted: await registry.isTrusted(project: params.project))
     }
 
+    /** Drops idle (`.stopped`, `pid == nil`) resident supervisors whose server
+        was removed from `mergedSpecs`, so renamed or deleted servers do not
+        linger in `supervisors`. */
+    private func evictRemovedIdleSupervisors(project: String, currentNames: Set<String>) async {
+        let canonical = await registry.canonicalKey(project)
+        let prefix = "\(canonical)::"
+        let candidates = supervisors.keys.filter { key in
+            guard key.hasPrefix(prefix), let parsed = parseServerID(key) else { return false }
+            return !currentNames.contains(parsed.name)
+        }
+        for id in candidates {
+            guard let supervisor = supervisors[id] else { continue }
+            let status = await supervisor.status()
+            if status.phase == .stopped, status.pid == nil, supervisors[id] === supervisor {
+                supervisors[id] = nil
+                unhealthyEnsureRestarts[id] = nil
+                finishedUnhealthyEnsureRestarts[id] = nil
+            }
+        }
+    }
+
     /** The supported way to read statuses for a response: every reader gets the
         latent-port-conflict annotation. A handler that calls `supervisor.status()`
         directly reports a stopped server without naming the holder keeping it
-        down, so route status reads through here. The ports are probed and the
-        managed holds read once for the whole list, in the order `portEvidence`
-        gives, rather than once per server. */
+        down, so route status reads through here. When no supervisor is resident,
+        the idle status is built directly from the spec and persisted state
+        without creating a supervisor, so read-only status queries never leak
+        untracked projects into `supervisors` or `claimedProjects`. The ports
+        are probed and the managed holds read once for the whole list, in the
+        order `portEvidence` gives, rather than once per server. */
     private func annotatedStatuses(_ targets: [(project: String, spec: ServerSpec)]) async -> [ServerStatus] {
         var statuses: [ServerStatus] = []
+        var worktrees: [String: WorktreeDisplay?] = [:]
         for target in targets {
-            let status = await supervisor(project: target.project, spec: target.spec).status()
+            let status: ServerStatus
+            var project = target.project
+            var id = serverID(project: project, name: target.spec.name)
+            var existing = supervisors[id]
+            if existing == nil {
+                project = canonicalProjectPath(project)
+                id = serverID(project: project, name: target.spec.name)
+                existing = supervisors[id]
+            }
+            if let existing {
+                await existing.refreshIdleSpec(target.spec)
+                status = await existing.status()
+            } else {
+                let worktree: WorktreeDisplay?
+                if let cached = worktrees[project] {
+                    worktree = cached
+                } else {
+                    let resolved = await CheckoutIdentity.worktreeDisplay(project: project)
+                    worktrees[project] = .some(resolved)
+                    worktree = resolved
+                }
+                status = await idleStatus(
+                    id: id, project: project, spec: target.spec, worktree: worktree)
+            }
             statuses.append(reported(status))
         }
         let latentPorts = Set(statuses.compactMap(Self.latentConflictPort))
@@ -2608,6 +2861,67 @@ public actor Router {
                     status, commonDirs: &commonDirs, holds: holds, listening: listening))
         }
         return annotated
+    }
+
+    /** Status for a server with no resident supervisor, built from its spec and
+        persisted state without allocating a `ServerSupervisor`. */
+    private func idleStatus(
+        id: String, project: String, spec: ServerSpec, worktree: WorktreeDisplay?
+    ) async -> ServerStatus {
+        let persisted = await registry.persistedState(serverID: id)
+        let phase: ServerPhase =
+            if let persistedPhase = persisted?.phase,
+                persistedPhase == .crashed || persistedPhase == .failed
+            {
+                persistedPhase
+            } else {
+                .stopped
+            }
+        let terminal = phase == .crashed || phase == .failed
+        let logFile = paths.structuredLogFile(project: project, server: spec.name)
+        let tail: [String]? =
+            if terminal {
+                await BlockingLane.system.run {
+                    let records = LogQuery.run(
+                        current: logFile,
+                        options: LogQueryOptions(streams: [.err, .out, .sys], tail: 40))
+                    return records.isEmpty ? nil : records.map(\.contextLine)
+                }
+            } else {
+                nil
+            }
+        let evidence = terminal ? (persisted?.terminalEvidence ?? tail) : nil
+        let stallStreak = persisted?.stallStreak ?? 0
+        let check = EffectiveHealthcheck.resolve(spec: spec)
+        return ServerStatus(
+            blockedOn: stallStreak >= 2 && phase == .crashed ? "interactive-auth" : nil,
+            declaredPort: spec.port,
+            effectivePort: spec.port,
+            errorSummary: persisted?.errorSummary,
+            heads: spec.heads,
+            healthcheck: check.kind,
+            icon: spec.icon,
+            lastExit: persisted?.lastExit,
+            lastHealthAt: nil,
+            lastHealthCheck: nil,
+            locks: spec.locks.map { $0.map(\.name) },
+            logPath: logFile.path,
+            mainProject: worktree?.mainProject,
+            observedPort: nil,
+            phase: phase,
+            pid: nil,
+            portConflict: nil,
+            ports: nil,
+            project: project,
+            recentLogTail: tail,
+            server: spec.name,
+            spawnError: persisted?.spawnError,
+            specStale: nil,
+            terminalEvidence: evidence,
+            uptimeSec: nil,
+            url: spec.url,
+            worktree: worktree?.label
+        )
     }
 
     /** `CheckoutIdentity.shareCommonDir` with each project's answer read
@@ -2677,7 +2991,8 @@ public actor Router {
         started the restart meanwhile) and the finished-restart count decides
         whether an `unhealthy` read is already stale. */
     private func ensureServer(
-        _ params: EnsureParams, target: ServerTargetParams, supervisor: ServerSupervisor
+        _ params: EnsureParams, merged: MergedSpecs, supervisor: ServerSupervisor,
+        target: ServerTargetParams
     ) async throws -> EnsureResult {
         let id = serverID(project: target.project, name: target.name)
         if let inFlight = unhealthyEnsureRestarts[id] { return try await inFlight.value }
@@ -2686,10 +3001,15 @@ public actor Router {
         if let inFlight = unhealthyEnsureRestarts[id] { return try await inFlight.value }
         guard phase == .unhealthy, finishedUnhealthyEnsureRestarts[id, default: 0] == finishedBefore
         else {
-            try await prepareSpawn(
+            let prepared = try await prepareSpawn(
                 target: target, supervisor: supervisor, portOverride: params.port,
-                userInitiated: true)
-            return await supervisor.ensure(timeoutSeconds: params.timeoutSeconds)
+                merged: merged, timeoutSeconds: params.timeoutSeconds, trigger: .userCommand)
+            switch prepared {
+            case .stillStopping:
+                return EnsureResult(reason: .timeout, server: reported(await supervisor.status()))
+            case .ready(let remaining):
+                return await supervisor.ensure(timeoutSeconds: remaining ?? params.timeoutSeconds)
+            }
         }
         /** Run in a task of its own so a caller that goes away (a dropped
             client connection) neither cancels the restart nor leaves the
@@ -2700,7 +3020,7 @@ public actor Router {
                 RestartParams(
                     names: [target.name], port: params.port, project: target.project,
                     timeoutSeconds: params.timeoutSeconds),
-                reason: Self.unhealthyEnsureRestartReason, userInitiated: true)
+                merged: merged, reason: Self.unhealthyEnsureRestartReason, trigger: .userCommand)
             guard let result = group.results.first else {
                 throw Self.restartGapError(name: target.name, project: target.project)
             }
@@ -2730,10 +3050,15 @@ public actor Router {
         non-retiring because the server is coming straight back, so resume-on-boot
         survives what `stop` would otherwise clear. */
     private func restartServers(
-        _ params: RestartParams, rearm: Bool = true, recordsRefusal: Bool = false, reason: String,
-        userInitiated: Bool = false
+        _ params: RestartParams, merged preloaded: MergedSpecs? = nil, rearm: Bool = true,
+        recordsRefusal: Bool = false, reason: String, trigger: SpawnTrigger
     ) async throws -> GroupResult {
-        let merged = try await mergedSpecs(project: params.project)
+        let merged: MergedSpecs
+        if let preloaded {
+            merged = preloaded
+        } else {
+            merged = try await mergedSpecs(project: params.project)
+        }
         var wanted = merged.specs
         if let names = params.names {
             for name in names where !merged.specs.contains(where: { $0.name == name }) {
@@ -2760,7 +3085,7 @@ public actor Router {
                     target: ServerTargetParams(
                         name: entry.spec.name, port: params.port, project: params.project),
                     supervisor: entry.supervisor, portOverride: params.port, force: true,
-                    userInitiated: userInitiated)
+                    merged: merged, trigger: trigger)
             } catch {
                 await abandonPreparedSpawns(prepared.map(\.supervisor))
                 throw error
@@ -2831,12 +3156,14 @@ public actor Router {
             let relative = changed.map {
                 $0.replacingOccurrences(of: projectRoot + "/", with: "")
             }
+            let triggerReason = "watch restart"
             do {
                 _ = try await restartServers(
                     RestartParams(
                         names: [split.name], project: split.project, timeoutSeconds: 60),
                     rearm: false, recordsRefusal: true,
-                    reason: "watch change in \(relative.joined(separator: ", "))")
+                    reason: "watch change in \(relative.joined(separator: ", "))",
+                    trigger: .autonomous(reason: triggerReason))
                 await supervisor.recordWatchRestart(now)
                 restarted.append(id)
                 DirectaLog.daemon.info(
@@ -2847,7 +3174,7 @@ public actor Router {
                     Logged rather than swallowed, because a watch that silently
                     never fires is indistinguishable from one that is not armed. */
                 DirectaLog.daemon.info(
-                    "watch restart refused for \(split.name)@\(split.project): \(String(describing: error))")
+                    "\(triggerReason) refused for \(split.name)@\(split.project): \(String(describing: error))")
                 await supervisor.deferWatchRestart(now: now)
             }
         }
@@ -2887,14 +3214,23 @@ public actor Router {
             lookup here spawned the child on the committed port while status
             reported the rebind. */
         var prepared: [String: ServerSupervisor] = [:]
+        var preparedTimeouts: [String: Double] = [:]
+        var stillStopping: Set<String> = []
         for spec in wanted {
             let target = ServerTargetParams(
                 name: spec.name, port: params.port, project: params.project)
             let supervisor = await supervisor(project: params.project, spec: spec)
             do {
-                try await prepareSpawn(
+                let outcome = try await prepareSpawn(
                     target: target, supervisor: supervisor, portOverride: params.port,
-                    stopsPortFailedRun: false, userInitiated: true)
+                    merged: merged, stopsPortFailedRun: false,
+                    timeoutSeconds: params.timeoutSeconds, trigger: .userCommand)
+                switch outcome {
+                case .ready(let remaining):
+                    preparedTimeouts[spec.name] = remaining ?? params.timeoutSeconds
+                case .stillStopping:
+                    stillStopping.insert(spec.name)
+                }
             } catch {
                 await abandonPreparedSpawns(Array(prepared.values))
                 throw error
@@ -2904,7 +3240,9 @@ public actor Router {
         /** Only now, with every member past its refusals, is a port-failed
             member's run stopped. */
         for spec in wanted {
-            guard let supervisor = prepared[spec.name] else { continue }
+            guard let supervisor = prepared[spec.name], !stillStopping.contains(spec.name) else {
+                continue
+            }
             do {
                 try await stopPortFailedRun(
                     name: spec.name, project: params.project, supervisor: supervisor)
@@ -2932,13 +3270,20 @@ public actor Router {
                     guard let spec = specsByName[name], let supervisor = prepared[name] else {
                         continue
                     }
+                    let timedOutStopping = stillStopping.contains(name)
+                    let budget = preparedTimeouts[name] ?? params.timeoutSeconds
                     group.addTask {
+                        if timedOutStopping {
+                            let status = await supervisor.status()
+                            return EnsureResult(
+                                reason: spec.waitFor == .started ? nil : .timeout, server: status)
+                        }
                         if spec.waitFor == .started {
                             let status = await supervisor.start()
                             return EnsureResult(
                                 reason: status.phase == .failed ? .failed : nil, server: status)
                         }
-                        return await supervisor.ensure(timeoutSeconds: params.timeoutSeconds)
+                        return await supervisor.ensure(timeoutSeconds: budget)
                     }
                 }
                 var collected: [EnsureResult] = []
@@ -3017,16 +3362,18 @@ public actor Router {
             return existing
         }
         let worktree = await CheckoutIdentity.worktreeDisplay(project: project)
-        /** The git read above suspends this actor, so a concurrent call for
-            the same server may have created its supervisor meanwhile; that
-            one wins and goes through the existing-supervisor path, so one
+        let persistedState = await registry.persistedState(serverID: id)
+        /** The git and registry reads above suspend this actor, so a concurrent
+            call for the same server may have created its supervisor meanwhile;
+            that one wins and goes through the existing-supervisor path, so one
             server never has two supervisors. */
         if supervisors[id] != nil {
             return await supervisor(project: project, spec: spec)
         }
         let created = ServerSupervisor(
-            events: events, launcher: launcher, paths: paths, projectPath: project,
-            registry: registry, spec: spec, stopTiming: stopTiming, worktree: worktree)
+            events: events, launcher: launcher, paths: paths, persistedState: persistedState,
+            portProbe: portProbe, powerState: powerState, projectPath: project, registry: registry,
+            spec: spec, stopTiming: stopTiming, worktree: worktree)
         supervisors[id] = created
         return created
     }
@@ -3178,8 +3525,15 @@ public final class ControlServer: Sendable {
         return code == .ENETDOWN || code == .ECONNRESET || code == .EPIPE || code == .ECANCELED
     }
 
+    /** Shared serial queue for NWConnection state and receive callbacks.
+        Each connection's receive loop only frames NDJSON and hops onto a
+        `Task` to call `Router`, so one shared queue avoids allocating a fresh
+        `DispatchQueue` (and potential worker thread under the 32-thread jetsam
+        cap) per client connection. */
+    private static let connectionQueue = DispatchQueue(
+        label: "directa.connection", qos: .userInitiated)
+
     private static func serve(connection: NWConnection, router: Router) {
-        let queue = DispatchQueue(label: "directa.connection")
         connection.stateUpdateHandler = { state in
             switch state {
             case .failed(let error):
@@ -3196,7 +3550,7 @@ public final class ControlServer: Sendable {
             }
         }
         DaemonActivity.shared.clientConnected()
-        connection.start(queue: queue)
+        connection.start(queue: connectionQueue)
         let hello = try? NDJSON.encodeLine(
             WireEvent(
                 event: "hello",

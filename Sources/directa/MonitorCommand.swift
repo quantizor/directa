@@ -22,43 +22,92 @@ struct Monitor: AsyncParsableCommand {
     static let debugEnvironmentKey = "DIRECTA_MONITOR_DEBUG"
 
     @Option(
+        parsing: .unconditional,
         help:
-            "Total stderr lines for this run (\(MonitorFlagOption.rangeText(MonitorLimits.errorsPerArmRange))); re-arm (run the command again) to reset.",
-        transform: MonitorFlagOption.lines(in: MonitorLimits.errorsPerArmRange))
-    var errorsPerArm = MonitorLimits.errorsPerArmDefault
+            "Total stderr lines for this run (\(MonitorFlagOption.rangeText(MonitorLimits.errorsPerArmRange))); re-arm (run the command again) to reset.")
+    var errorsPerArm = String(MonitorLimits.errorsPerArmDefault)
 
     @Option(
-        help: "Stderr lines allowed per minute (\(MonitorFlagOption.rangeText(MonitorLimits.errorsPerMinuteRange))).",
-        transform: MonitorFlagOption.lines(in: MonitorLimits.errorsPerMinuteRange))
-    var errorsPerMinute = MonitorLimits.errorsPerMinuteDefault
+        parsing: .unconditional,
+        help: "Stderr lines allowed per minute (\(MonitorFlagOption.rangeText(MonitorLimits.errorsPerMinuteRange))).")
+    var errorsPerMinute = String(MonitorLimits.errorsPerMinuteDefault)
 
     @OptionGroup var global: GlobalOptions
 
     @Option(
+        parsing: .unconditional,
         help:
-            "Total stdout lines for this run (\(MonitorFlagOption.rangeText(MonitorLimits.linesPerArmRange))); re-arm (run the command again) to reset.",
-        transform: MonitorFlagOption.lines(in: MonitorLimits.linesPerArmRange))
-    var linesPerArm = MonitorLimits.linesPerArmDefault
+            "Total stdout lines for this run (\(MonitorFlagOption.rangeText(MonitorLimits.linesPerArmRange))); re-arm (run the command again) to reset.")
+    var linesPerArm = String(MonitorLimits.linesPerArmDefault)
 
     @Option(
-        help: "Stdout lines allowed per minute (\(MonitorFlagOption.rangeText(MonitorLimits.linesPerMinuteRange))).",
-        transform: MonitorFlagOption.lines(in: MonitorLimits.linesPerMinuteRange))
-    var linesPerMinute = MonitorLimits.linesPerMinuteDefault
+        parsing: .unconditional,
+        help: "Stdout lines allowed per minute (\(MonitorFlagOption.rangeText(MonitorLimits.linesPerMinuteRange))).")
+    var linesPerMinute = String(MonitorLimits.linesPerMinuteDefault)
 
     @Argument(help: "Server name.")
     var name: String
 
     @Option(
-        help: "Seconds between polls (\(MonitorFlagOption.rangeText(MonitorLimits.tickRange))).",
-        transform: MonitorFlagOption.tick)
-    var tick = MonitorLimits.tickDefault
+        parsing: .unconditional,
+        help: "Seconds between polls (\(MonitorFlagOption.rangeText(MonitorLimits.tickRange))).")
+    var tick = MonitorFlagOption.formatSeconds(MonitorLimits.tickDefault)
+
+    /** Validates every budget and poll flag before connecting, returning the
+        usage error that `run()` emits through `CLIRunner.fail` (exit 2, JSON
+        error envelope under `--json`). */
+    func resolveOptions() -> Result<(budgets: MonitorBudgets, tick: Double), WireError> {
+        let resolvedErrorsPerArm: Int
+        switch MonitorFlagOption.lines(
+            errorsPerArm, flag: "--errors-per-arm", in: MonitorLimits.errorsPerArmRange)
+        {
+        case .success(let value): resolvedErrorsPerArm = value
+        case .failure(let error): return .failure(error)
+        }
+        let resolvedErrorsPerMinute: Int
+        switch MonitorFlagOption.lines(
+            errorsPerMinute, flag: "--errors-per-minute", in: MonitorLimits.errorsPerMinuteRange)
+        {
+        case .success(let value): resolvedErrorsPerMinute = value
+        case .failure(let error): return .failure(error)
+        }
+        let resolvedLinesPerArm: Int
+        switch MonitorFlagOption.lines(
+            linesPerArm, flag: "--lines-per-arm", in: MonitorLimits.linesPerArmRange)
+        {
+        case .success(let value): resolvedLinesPerArm = value
+        case .failure(let error): return .failure(error)
+        }
+        let resolvedLinesPerMinute: Int
+        switch MonitorFlagOption.lines(
+            linesPerMinute, flag: "--lines-per-minute", in: MonitorLimits.linesPerMinuteRange)
+        {
+        case .success(let value): resolvedLinesPerMinute = value
+        case .failure(let error): return .failure(error)
+        }
+        let resolvedTick: Double
+        switch MonitorFlagOption.tick(tick) {
+        case .success(let value): resolvedTick = value
+        case .failure(let error): return .failure(error)
+        }
+        return .success((
+            budgets: MonitorBudgets(
+                errorsPerArm: resolvedErrorsPerArm, errorsPerMinute: resolvedErrorsPerMinute,
+                linesPerArm: resolvedLinesPerArm, linesPerMinute: resolvedLinesPerMinute),
+            tick: resolvedTick))
+    }
 
     func run() async throws {
+        let resolved: (budgets: MonitorBudgets, tick: Double)
+        switch resolveOptions() {
+        case .success(let value):
+            resolved = value
+        case .failure(let error):
+            CLIRunner.fail(error, json: global.json)
+        }
         let project = global.resolvedProject()
-        let budgets = MonitorBudgets(
-            errorsPerArm: errorsPerArm, errorsPerMinute: errorsPerMinute, linesPerArm: linesPerArm,
-            linesPerMinute: linesPerMinute)
-        let config = MonitorRunConfig(budgets: budgets, name: name, project: project, tickSeconds: tick)
+        let config = MonitorRunConfig(
+            budgets: resolved.budgets, name: name, project: project, tickSeconds: resolved.tick)
         let json = global.json
 
         /** Ignored once, for the life of the process: a write into a pipe or
@@ -149,35 +198,39 @@ struct Monitor: AsyncParsableCommand {
     }
 }
 
-/** Screens every monitor budget flag at the parser boundary: a value outside
-    `MonitorLimits`' range is refused by the argument parser (exit 64) with a
-    message naming the range,
-    rather than reaching `MonitorStream` and silently behaving as an
-    unlimited or a zero budget. ArgumentParser prefixes each message with the
-    flag it came from. */
+/** Screens every monitor budget flag inside `Monitor.run()` so a bad value
+    fails through the CLI usage envelope (exit 2, JSON error on stdout under
+    `--json`) rather than ArgumentParser's exit 64, naming the flag, the
+    offending value, and the accepted range from `MonitorLimits`. */
 enum MonitorFlagOption {
-    static func lines(in range: ClosedRange<Int>) -> @Sendable (String) throws -> Int {
-        { raw in
-            guard let value = Int(raw) else {
-                throw ValidationError("'\(raw)' is not a whole number of lines")
-            }
-            guard range.contains(value) else {
-                throw ValidationError("must be between \(range.lowerBound) and \(range.upperBound), got \(raw)")
-            }
-            return value
+    static func lines(_ raw: String, flag: String, in range: ClosedRange<Int>) -> Result<Int, WireError> {
+        guard let value = Int(raw) else {
+            return .failure(
+                WireError(code: .usage, message: "\(flag) takes a whole number of lines, got '\(raw)'"))
         }
+        guard range.contains(value) else {
+            return .failure(
+                WireError(
+                    code: .usage,
+                    message: "\(flag) must be between \(range.lowerBound) and \(range.upperBound), got \(raw)"))
+        }
+        return .success(value)
     }
 
-    static func tick(_ raw: String) throws -> Double {
+    static func tick(_ raw: String, flag: String = "--tick") -> Result<Double, WireError> {
         guard let value = Double(raw), value.isFinite else {
-            throw ValidationError("'\(raw)' is not a number of seconds")
+            return .failure(
+                WireError(code: .usage, message: "\(flag) takes a finite number of seconds, got '\(raw)'"))
         }
         let range = MonitorLimits.tickRange
         guard range.contains(value) else {
-            throw ValidationError(
-                "must be between \(formatSeconds(range.lowerBound)) and \(formatSeconds(range.upperBound)) seconds, got \(raw)")
+            return .failure(
+                WireError(
+                    code: .usage,
+                    message:
+                        "\(flag) must be between \(formatSeconds(range.lowerBound)) and \(formatSeconds(range.upperBound)) seconds, got \(raw)"))
         }
-        return value
+        return .success(value)
     }
 
     /** "1-1200": the range as the help text shows it. */
@@ -191,7 +244,7 @@ enum MonitorFlagOption {
 
     /** A whole number of seconds (60) prints as "60" rather than "60.0", so
         the message and the help text read like something a person wrote. */
-    private static func formatSeconds(_ value: Double) -> String {
+    static func formatSeconds(_ value: Double) -> String {
         value == value.rounded() ? String(Int(value)) : String(value)
     }
 }
@@ -362,17 +415,6 @@ struct MonitorSession: Sendable {
         }
     }
 
-    /** The `not-found` for a name the project's status lacks, naming the other
-        registered projects that define it when one machine-wide read answers
-        (the hint only, so a failed read answers without them). */
-    private func notFound() async -> WireError {
-        let everywhere = try? await client.fetchStatus(
-            ProjectParams(name: config.name, project: ""),
-            responseTimeoutSeconds: ProjectConfigLoader.notFoundLookupSeconds)
-        return ProjectConfigLoader.serverNotFound(
-            name: config.name, project: config.project, everywhere: everywhere)
-    }
-
     /** One `tail: 0` query plus one status call, in that order. `tail: 0`
         takes the daemon's tail fast path: the family's end cursor, no
         lines, and no read of the log's history (a per-stream trim of 0
@@ -392,7 +434,9 @@ struct MonitorSession: Sendable {
             let statusResult = try await client.fetchStatus(
                 ProjectParams(name: config.name, project: config.project), responseTimeoutSeconds: nil)
             guard let server = statusResult.servers.first(where: { $0.server == config.name }) else {
-                let failure = await notFound()
+                let failure = await CLIRunner.serverNotFound(name: config.name, project: config.project) {
+                    try await client.fetchStatus($0, responseTimeoutSeconds: $1)
+                }
                 return .exit(failure)
             }
             let stream = MonitorStream(
@@ -402,41 +446,12 @@ struct MonitorSession: Sendable {
             let description = Self.statusDescription(for: server)
             let events = stream.attached(
                 MonitorAttachSummary(checkoutPath: config.project, statusDescription: description))
-            transientKind = nil
-            unreachableSince = nil
-            currentBackoff = config.tickSeconds
+            resetTransient()
             state = .streaming(
                 Streaming(cursor: cursor, lastHealth: description, lastStatusPollAt: now, startedAt: now, stream: stream))
             return .events(events, delaySeconds: config.tickSeconds)
-        } catch let error as WireError {
-            /** The daemon built this refusal with the other projects that
-                define the name already in it. */
-            if error.code == .notFound {
-                return .exit(error)
-            }
-            guard let kind = MonitorTransient(error.code) else { return .exit(error) }
-            return attachTransient(kind, detail: error.message, at: now)
         } catch {
-            return attachTransient(.unreadable, detail: String(describing: error), at: now)
-        }
-    }
-
-    private mutating func attachTransient(_ kind: MonitorTransient, detail: String, at now: Date) -> StepOutcome {
-        switch handleTransient(kind, detail: detail, at: now, label: attachingLabel) {
-        case .retry(let events, let delay):
-            return .events(events, delaySeconds: delay)
-        case .giveUp:
-            let seconds = Int(MonitorRunTuning.unreachableGiveUpSeconds)
-            if kind == .unreadable {
-                return .exit(
-                    WireError(
-                        code: .internalError, hint: "run: directa daemon restart",
-                        message: "the daemon's answers could not be read for \(seconds)s: \(detail)"))
-            }
-            return .exit(
-                WireError(
-                    code: .daemonUnreachable, hint: "run: directa daemon status",
-                    message: "the daemon has been unreachable for \(seconds)s"))
+            return handleFailure(error, stream: nil, at: now)
         }
     }
 
@@ -490,21 +505,11 @@ struct MonitorSession: Sendable {
         let logsResult: LogsQueryResult
         do {
             logsResult = try await client.queryLogs(tickParams(after: streaming.cursor))
-        } catch let error as WireError {
-            if error.code == .notFound {
-                return .ended(streaming.stream.ended(reason: "server unregistered"))
-            }
-            guard let kind = MonitorTransient(error.code) else {
-                return .endedWithError(streaming.stream.ended(reason: Self.reason(error)), error)
-            }
-            return tickTransient(kind, detail: error.message, stream: streaming.stream, at: now)
         } catch {
-            return tickTransient(.unreadable, detail: String(describing: error), stream: streaming.stream, at: now)
+            return handleFailure(error, stream: streaming.stream, at: now)
         }
 
-        transientKind = nil
-        unreachableSince = nil
-        currentBackoff = config.tickSeconds
+        resetTransient()
 
         guard let nextCursor = logsResult.cursor, let totals = logsResult.totals else {
             /** The first query shaped to carry `totals`, or a daemon swapped
@@ -554,18 +559,56 @@ struct MonitorSession: Sendable {
         return .events(tickEvents, delaySeconds: config.tickSeconds)
     }
 
-    private mutating func tickTransient(
-        _ kind: MonitorTransient, detail: String, stream: MonitorStream, at now: Date
+    private mutating func resetTransient() {
+        transientKind = nil
+        unreachableSince = nil
+        currentBackoff = config.tickSeconds
+    }
+
+    /** Unified failure handling for both `attachStep` (`stream == nil`) and
+        `tickStep` (`stream != nil`): handles not-found, non-transient refusals,
+        and transient backoff or give-up in one place. */
+    private mutating func handleFailure(_ error: any Error, stream: MonitorStream?, at now: Date) -> StepOutcome {
+        if let wireError = error as? WireError {
+            if wireError.code == .notFound {
+                guard var stream else { return .exit(wireError) }
+                return .ended(stream.ended(reason: "server unregistered"))
+            }
+            guard let kind = MonitorTransient(wireError.code) else {
+                guard var stream else { return .exit(wireError) }
+                return .endedWithError(stream.ended(reason: Self.reason(wireError)), wireError)
+            }
+            return transientOutcome(kind, detail: wireError.message, stream: stream, at: now)
+        }
+        return transientOutcome(.unreadable, detail: String(describing: error), stream: stream, at: now)
+    }
+
+    private mutating func transientOutcome(
+        _ kind: MonitorTransient, detail: String, stream: MonitorStream?, at now: Date
     ) -> StepOutcome {
-        switch handleTransient(kind, detail: detail, at: now, label: stream.label) {
+        let label = stream?.label ?? attachingLabel
+        switch handleTransient(kind, detail: detail, at: now, label: label) {
         case .retry(let events, let delay):
             return .events(events, delaySeconds: delay)
         case .giveUp:
-            var stream = stream
             let seconds = Int(MonitorRunTuning.unreachableGiveUpSeconds)
-            let reason =
-                kind == .unreadable ? "daemon answers unreadable for \(seconds)s" : "daemon unreachable for \(seconds)s"
-            return .ended(stream.ended(reason: reason))
+            if var stream {
+                let reason =
+                    kind == .unreadable
+                    ? "daemon answers unreadable for \(seconds)s"
+                    : "daemon unreachable for \(seconds)s"
+                return .ended(stream.ended(reason: reason))
+            }
+            if kind == .unreadable {
+                return .exit(
+                    WireError(
+                        code: .internalError, hint: "run: directa daemon restart",
+                        message: "the daemon's answers could not be read for \(seconds)s: \(detail)"))
+            }
+            return .exit(
+                WireError(
+                    code: .daemonUnreachable, hint: "run: directa daemon status",
+                    message: "the daemon has been unreachable for \(seconds)s"))
         }
     }
 

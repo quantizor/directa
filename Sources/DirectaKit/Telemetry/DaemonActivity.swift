@@ -16,11 +16,23 @@ public enum ActivityKind: String, CaseIterable, Codable, CodingKeyRepresentable,
     case stopWait = "stop-wait"
     case subprocess
 
-    /** Work that switches the sampler to its fast cadence. Requests are left
-        out because a `directa monitor` polls every second forever, and
-        `log show` because the daemon only runs it on itself at boot. Work of
-        any kind begun inside `DaemonActivity.selfDirected` is left out too. */
+    /** Work that switches the sampler to its fast cadence on begin. Routine
+        helper commands stay on the baseline cadence unless they run past
+        `TelemetryMark.slowOperationSeconds`. Requests are left out because a
+        `directa monitor` polls continuously, and `log show` because the daemon
+        only runs it on itself at boot. Work of any kind begun inside
+        `DaemonActivity.selfDirected` is left out too. */
     public var triggersBurst: Bool {
+        switch self {
+        case .git, .launchctl, .logShow, .lsof, .ps, .request, .subprocess: false
+        case .restart, .spawnWait, .stop, .stopWait: true
+        }
+    }
+
+    /** Work that triggers the fast cadence once it has run longer than
+        `TelemetryMark.slowOperationSeconds`, unless begun inside
+        `DaemonActivity.selfDirected`. */
+    public var triggersSlowBurst: Bool {
         switch self {
         case .logShow, .request: false
         case .git, .launchctl, .lsof, .ps, .restart, .spawnWait, .stop, .stopWait, .subprocess: true
@@ -120,6 +132,7 @@ public final class DaemonActivity: Sendable {
     /** Returned by `begin`, handed back to `end`. */
     public struct Token: Sendable {
         public let id: UInt64
+        public let isSelfDirected: Bool
         public let kind: ActivityKind
         public let label: String
         public let startedAt: ContinuousClock.Instant
@@ -128,14 +141,15 @@ public final class DaemonActivity: Sendable {
         public let triggersBurst: Bool
 
         init(
-            id: UInt64, kind: ActivityKind, label: String, startedAt: ContinuousClock.Instant,
-            triggersBurst: Bool? = nil
+            id: UInt64, isSelfDirected: Bool = false, kind: ActivityKind, label: String,
+            startedAt: ContinuousClock.Instant, triggersBurst: Bool? = nil
         ) {
             self.id = id
+            self.isSelfDirected = isSelfDirected
             self.kind = kind
             self.label = label
             self.startedAt = startedAt
-            self.triggersBurst = triggersBurst ?? kind.triggersBurst
+            self.triggersBurst = triggersBurst ?? (kind.triggersBurst && !isSelfDirected)
         }
     }
 
@@ -171,10 +185,13 @@ public final class DaemonActivity: Sendable {
     public func begin(_ kind: ActivityKind, label: String) -> Token {
         let now = ContinuousClock.now
         let trimmed = label.count > Self.labelCap ? String(label.prefix(Self.labelCap)) + "..." : label
-        let triggers = kind.triggersBurst && !Self.isSelfDirected
+        let selfDirected = Self.isSelfDirected
+        let triggers = kind.triggersBurst && !selfDirected
         let (token, observer) = state.withLock { state in
             state.nextID &+= 1
-            let token = Token(id: state.nextID, kind: kind, label: trimmed, startedAt: now, triggersBurst: triggers)
+            let token = Token(
+                id: state.nextID, isSelfDirected: selfDirected, kind: kind, label: trimmed, startedAt: now,
+                triggersBurst: triggers)
             state.inFlight[token.id] = token
             if triggers { state.lastTriggerAt = now }
             return (token, state.observer)
@@ -185,12 +202,16 @@ public final class DaemonActivity: Sendable {
 
     public func end(_ token: Token, outcome: String? = nil) {
         let now = ContinuousClock.now
+        let seconds = token.startedAt.duration(to: now).roundedSeconds
+        let triggersTail =
+            token.triggersBurst
+            || (!token.isSelfDirected && token.kind.triggersSlowBurst && seconds > TelemetryMark.slowOperationSeconds)
         let observer = state.withLock { state in
             state.inFlight[token.id] = nil
-            if token.triggersBurst { state.lastTriggerAt = now }
+            if triggersTail { state.lastTriggerAt = now }
             return state.observer
         }
-        observer?(.ended(token, outcome: outcome, seconds: token.startedAt.duration(to: now).roundedSeconds))
+        observer?(.ended(token, outcome: outcome, seconds: seconds))
     }
 
     /** Brackets a synchronous call. */
@@ -201,7 +222,11 @@ public final class DaemonActivity: Sendable {
     }
 
     public func recordLaneWait(lane: String, seconds: Double) {
-        let observer = state.withLock { $0.observer }
+        let now = ContinuousClock.now
+        let observer = state.withLock { state in
+            state.lastTriggerAt = now
+            return state.observer
+        }
         observer?(.laneWaited(lane: lane, seconds: seconds))
     }
 
@@ -240,11 +265,17 @@ public final class DaemonActivity: Sendable {
         state.withLock { $0.observer = observer }
     }
 
-    /** True while burst-triggering work is in flight, and the instant such
-        work last began or ended. */
-    public func triggerState() -> (inFlight: Bool, lastAt: ContinuousClock.Instant?) {
+    /** True while burst-triggering work (or a non-self-directed operation past
+        `TelemetryMark.slowOperationSeconds`) is in flight, and the instant
+        such work last began or ended. */
+    public func triggerState(now: ContinuousClock.Instant = .now) -> (inFlight: Bool, lastAt: ContinuousClock.Instant?) {
         state.withLock { state in
-            (state.inFlight.values.contains(where: \.triggersBurst), state.lastTriggerAt)
+            let inFlight = state.inFlight.values.contains { token in
+                token.triggersBurst
+                    || (!token.isSelfDirected && token.kind.triggersSlowBurst
+                        && token.startedAt.duration(to: now).roundedSeconds > TelemetryMark.slowOperationSeconds)
+            }
+            return (inFlight, state.lastTriggerAt)
         }
     }
 

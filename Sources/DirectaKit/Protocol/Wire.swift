@@ -287,7 +287,14 @@ public enum WireMethod: String, CaseIterable, Sendable {
 
 // MARK: - Method payloads
 
-public struct ServerTargetParams: Codable, Equatable, Sendable {
+/** A wire request payload scoped to one project directory. The daemon's decode
+    seam canonicalizes `project` once on entry so no project-scoped handler can
+    forget to normalize symlinks or trailing slashes. */
+public protocol ProjectScoped {
+    var project: String { get set }
+}
+
+public struct ServerTargetParams: Codable, Equatable, ProjectScoped, Sendable {
     public var name: String
     public var port: Int?
     public var project: String
@@ -299,7 +306,7 @@ public struct ServerTargetParams: Codable, Equatable, Sendable {
     }
 }
 
-public struct ProjectParams: Codable, Equatable, Sendable {
+public struct ProjectParams: Codable, Equatable, ProjectScoped, Sendable {
     public var name: String?
     public var project: String
 
@@ -309,7 +316,7 @@ public struct ProjectParams: Codable, Equatable, Sendable {
     }
 }
 
-public struct RegisterParams: Codable, Equatable, Sendable {
+public struct RegisterParams: Codable, Equatable, ProjectScoped, Sendable {
     public var project: String
     public var spec: ServerSpec
 
@@ -319,7 +326,7 @@ public struct RegisterParams: Codable, Equatable, Sendable {
     }
 }
 
-public struct EnsureParams: Codable, Equatable, Sendable {
+public struct EnsureParams: Codable, Equatable, ProjectScoped, Sendable {
     public var name: String
     /** One-shot port override for this ensure/start; flows through effectivePort. */
     public var port: Int?
@@ -334,7 +341,7 @@ public struct EnsureParams: Codable, Equatable, Sendable {
     }
 }
 
-public struct WaitParams: Codable, Equatable, Sendable {
+public struct WaitParams: Codable, Equatable, ProjectScoped, Sendable {
     public var condition: WaitCondition
     public var name: String
     public var project: String
@@ -372,7 +379,7 @@ public struct ServerListResult: Codable, Equatable, Sendable {
     leaves a window where another session's ensure lands between the two, and a
     refusal (a held resource, a broken config) arrives after the server is
     already down. `names` nil restarts every server in the project. */
-public struct RestartParams: Codable, Equatable, Sendable {
+public struct RestartParams: Codable, Equatable, ProjectScoped, Sendable {
     public var names: [String]?
     /** One-shot port override, same pipeline as ensure and start. */
     public var port: Int?
@@ -389,7 +396,7 @@ public struct RestartParams: Codable, Equatable, Sendable {
     }
 }
 
-public struct GroupParams: Codable, Equatable, Sendable {
+public struct GroupParams: Codable, Equatable, ProjectScoped, Sendable {
     public var only: [String]?
     /** One-shot port override applied to each server this up starts. */
     public var port: Int?
@@ -414,7 +421,7 @@ public struct GroupResult: Codable, Equatable, Sendable {
     }
 }
 
-public struct LockParams: Codable, Equatable, Sendable {
+public struct LockParams: Codable, Equatable, ProjectScoped, Sendable {
     /** The lock auto-releases when this pid dies (a crashed harness never
         wedges the resource). */
     public var holderPid: Int
@@ -470,7 +477,7 @@ public struct LockHolder: Codable, Equatable, Sendable {
     }
 }
 
-public struct LockStatusParams: Codable, Equatable, Sendable {
+public struct LockStatusParams: Codable, Equatable, ProjectScoped, Sendable {
     public var project: String
     public var resource: String
 
@@ -518,7 +525,7 @@ public struct LocksFile: Codable, Sendable {
     }
 }
 
-public struct ProjectOnlyParams: Codable, Equatable, Sendable {
+public struct ProjectOnlyParams: Codable, Equatable, ProjectScoped, Sendable {
     public var project: String
 
     public init(project: String) {
@@ -627,7 +634,7 @@ public struct LogsRemoveOrphanResult: Codable, Equatable, Sendable {
     }
 }
 
-public struct WriteConfigParams: Codable, Equatable, Sendable {
+public struct WriteConfigParams: Codable, Equatable, ProjectScoped, Sendable {
     /** hash8 of the bytes the editor loaded; the daemon rejects on mismatch so
         an IDE's concurrent save is never silently clobbered. Empty = file must
         not exist yet. */
@@ -690,7 +697,7 @@ public enum ConfigInitMode: String, Codable, Sendable {
     case replace
 }
 
-public struct InitConfigParams: Codable, Equatable, Sendable {
+public struct InitConfigParams: Codable, Equatable, ProjectScoped, Sendable {
     /** Compute the content and return it without touching disk. */
     public var dryRun: Bool?
     /** Overwrite an existing file (replace) or an existing entry (merge). */
@@ -850,7 +857,7 @@ public struct LogStreamTotals: Codable, Equatable, Sendable {
     }
 }
 
-public struct LogsQueryParams: Codable, Equatable, Sendable {
+public struct LogsQueryParams: Codable, Equatable, ProjectScoped, Sendable {
     /** Exclusive lower bound: only records past this cursor. */
     public var after: LogCursor?
     public var grep: String?
@@ -960,7 +967,7 @@ public struct LogsQueryResult: Codable, Equatable, Sendable {
     }
 }
 
-public struct MarkParams: Codable, Equatable, Sendable {
+public struct MarkParams: Codable, Equatable, ProjectScoped, Sendable {
     /** Mark every server in the project instead of one by name. */
     public var all: Bool?
     public var label: String?

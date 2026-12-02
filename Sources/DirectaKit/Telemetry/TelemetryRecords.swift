@@ -122,9 +122,8 @@ public struct LanePressure: Codable, Equatable, Sendable {
 }
 
 public struct ThreadSample: Codable, Equatable, Sendable {
-    /** Thread count per name: the pthread name when set, else the dispatch
-        queue the thread is serving (a cooperative-pool thread reads
-        `com.apple.root.<qos>.cooperative`), else `(unnamed)`. */
+    /** Thread count per name: the pthread name (`pth_name` from
+        `THREAD_EXTENDED_INFO`) when set, else `(unnamed)`. */
     public var byName: [String: Int]
     public var byState: [ThreadRunState: Int]
     /** The launchd `jetsam thread limit` for this job, when running as the agent. */

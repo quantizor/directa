@@ -179,8 +179,8 @@ pass "mark + since-mark + grep queries ($AFTER_COUNT lines since mark)"
 pass "events feed records lifecycle"
 
 WHY_OUT="$("$DIRECTA" why web)"
-echo "$WHY_OUT" | grep -q "running and healthy" || fail "why did not report healthy: $WHY_OUT"
-pass "why reports healthy chain"
+echo "$WHY_OUT" | grep -q "running (no healthcheck)" || fail "why did not report running (no healthcheck): $WHY_OUT"
+pass "why reports running (no healthcheck) for unchecked server"
 
 "$DIRECTA" stop web --json > /dev/null
 kill -0 "$CHILD_PID" 2>/dev/null && fail "child survived stop"
@@ -622,15 +622,12 @@ PY
 grep -qE "note: 'data' state at .* changed" "$WORK/note.err" || fail "paused-mode change was not noted: $(cat "$WORK/note.err")"
 pass "a change under a --pause lock is reported as a note"
 
-# Default hold with a live declarer: the server holds the old state open, so this
-# is a loud failure rather than a silent success.
-set +e
-"$DIRECTA" lock data --json -- sh -c 'rm -rf state && mkdir state && echo v3 > state/db.sqlite' > "$WORK/mutated.json" 2>/dev/null
-MUTATED_EXIT=$?
-set -e
-[[ "$MUTATED_EXIT" -ne 0 ]] || fail "default hold accepted a command that replaced the locked state"
-/usr/bin/python3 -c "import json;d=json.load(open('$WORK/mutated.json'));assert d['error']['code']=='resource-mutated', d; assert d['error']['hint']=='run: directa lock data --pause -- <command>', d" || fail "resource-mutated envelope wrong: $(cat "$WORK/mutated.json")"
-pass "a default-hold command over changed state fails loudly with resource-mutated"
+# Default hold with a live declarer: warn on stderr naming the live server and
+# --pause without overriding the command's own 0 exit code.
+"$DIRECTA" lock data -- sh -c 'rm -rf state && mkdir state && echo v3 > state/db.sqlite' 2>"$WORK/mutated.err" >/dev/null || fail "default hold over changed state overrode exit 0"
+grep -q "while db stayed running" "$WORK/mutated.err" || fail "default hold warning missing live server: $(cat "$WORK/mutated.err")"
+grep -q "directa lock data --pause -- <command>" "$WORK/mutated.err" || fail "default hold warning missing --pause hint: $(cat "$WORK/mutated.err")"
+pass "a default-hold command over changed state warns on stderr without overriding exit 0"
 
 # And an untouched resource stays quiet, so the check cannot fire on everything.
 "$DIRECTA" lock data -- true 2>"$WORK/quiet.err" >/dev/null || fail "default hold over untouched state failed"

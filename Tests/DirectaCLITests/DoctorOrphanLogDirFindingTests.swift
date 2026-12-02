@@ -185,6 +185,121 @@ import Testing
         #expect(findings.isEmpty)
     }
 
+    /** A daemon pointed at a non-default data dir or socket while still writing
+        into the default logs directory does not hold the real agent's claim
+        set, so `doctor --fix` refuses orphan removal outright without calling
+        `logs.removeOrphan`. */
+    @Test func fixRefusesOrphanRemovalWhenDefaultLogsPairWithNonDefaultDataOrSocket() async throws {
+        let fixture = try Fixture()
+        let defaultPaths = DirectaPaths(
+            dataDir: fixture.root.appending(path: "default-data"),
+            logsDir: fixture.logsDir)
+        let orphan = fixture.logsDir.appending(path: "live-other-1234abcd")
+        try FileManager.default.createDirectory(at: orphan, withIntermediateDirectories: true)
+
+        let customDataInfo = DaemonInfo(
+            claimedProjects: [], dataDir: fixture.root.appending(path: "custom-data").path,
+            daemonVersion: "0.0.0", logsDir: fixture.logsDir.path, pid: 1, proto: 1,
+            socketPath: defaultPaths.socketPath)
+        #expect(Doctor.sharesDefaultLogsWithNonDefaultDaemon(info: customDataInfo, defaultPaths: defaultPaths))
+
+        let findings = await Doctor.orphanLogDirFindings(
+            fix: true, info: customDataInfo, defaultPaths: defaultPaths
+        ) { name in
+            Issue.record("must not request logs.removeOrphan for \(name) on shared default logs dir")
+            return LogsRemoveOrphanResult(path: fixture.logsDir.appending(path: name), removal: .removed)
+        }
+        #expect(findings.count == 1)
+        #expect(findings[0].kind == .orphanLogDir)
+        #expect(findings[0].severity == .error)
+        #expect(findings[0].detail.contains("refused to remove leftover log directories"))
+        #expect(FileManager.default.fileExists(atPath: orphan.path))
+
+        let customSocketInfo = DaemonInfo(
+            claimedProjects: [], dataDir: defaultPaths.dataDir.path,
+            daemonVersion: "0.0.0", logsDir: fixture.logsDir.path, pid: 1, proto: 1,
+            socketPath: fixture.root.appending(path: "custom.sock").path)
+        #expect(Doctor.sharesDefaultLogsWithNonDefaultDaemon(info: customSocketInfo, defaultPaths: defaultPaths))
+
+        let matchingDefaultInfo = DaemonInfo(
+            claimedProjects: [], dataDir: defaultPaths.dataDir.path,
+            daemonVersion: "0.0.0", logsDir: defaultPaths.logsDir.path, pid: 1, proto: 1,
+            socketPath: defaultPaths.socketPath)
+        #expect(!Doctor.sharesDefaultLogsWithNonDefaultDaemon(info: matchingDefaultInfo, defaultPaths: defaultPaths))
+    }
+
+    @Test func answeringDaemonIsLaunchAgentDistinguishesAgentFromCustomAndForegroundDaemons() throws {
+        let fixture = try Fixture()
+        let defaultPaths = DirectaPaths(
+            dataDir: fixture.root.appending(path: "data"),
+            logsDir: fixture.logsDir)
+        let defaultInfo = DaemonInfo(
+            dataDir: defaultPaths.dataDir.path, daemonVersion: "1.0.0", logsDir: defaultPaths.logsDir.path,
+            pid: 500, proto: 1, socketPath: defaultPaths.socketPath)
+        let customDataInfo = DaemonInfo(
+            dataDir: fixture.root.appending(path: "other-data").path, daemonVersion: "1.0.0",
+            logsDir: fixture.logsDir.path, pid: 500, proto: 1, socketPath: defaultPaths.socketPath)
+
+        /** Matching default layout and matching launchd pid: this is the LaunchAgent. */
+        #expect(
+            Doctor.answeringDaemonIsLaunchAgent(
+                agentPid: 500, defaultPaths: defaultPaths, environment: [:], info: defaultInfo))
+        /** Unreachable daemon on the default layout still inspects launchd to explain why. */
+        #expect(
+            Doctor.answeringDaemonIsLaunchAgent(
+                agentPid: nil, defaultPaths: defaultPaths, environment: [:], info: nil))
+        /** Any layout environment override targets a non-agent daemon. */
+        #expect(
+            !Doctor.answeringDaemonIsLaunchAgent(
+                agentPid: 500, defaultPaths: defaultPaths,
+                environment: ["DIRECTA_SOCKET": "/tmp/custom.sock"], info: defaultInfo))
+        #expect(
+            !Doctor.answeringDaemonIsLaunchAgent(
+                agentPid: nil, defaultPaths: defaultPaths,
+                environment: ["DIRECTA_DATA_DIR": "/tmp/custom"], info: nil))
+        /** Non-default data dir in daemon.info is not the LaunchAgent. */
+        #expect(
+            !Doctor.answeringDaemonIsLaunchAgent(
+                agentPid: 500, defaultPaths: defaultPaths, environment: [:], info: customDataInfo))
+        /** Foreground daemon answering on default layout when no agent pid matches. */
+        #expect(
+            !Doctor.answeringDaemonIsLaunchAgent(
+                agentPid: nil, defaultPaths: defaultPaths, environment: [:], info: defaultInfo))
+        #expect(
+            !Doctor.answeringDaemonIsLaunchAgent(
+                agentPid: 999, defaultPaths: defaultPaths, environment: [:], info: defaultInfo))
+    }
+
+    @Test func doctorPerConcernBuildersEmitExpectedFindings() {
+        let info = DaemonInfo(
+            dataDir: "/d", daemonVersion: "3.1.1", logsDir: "/l", pid: 42, proto: 1,
+            searchPath: "/old/bin", socketPath: "/d/daemon.sock")
+        let daemonFindings = Doctor.daemonAndPathFindings(
+            info: info, livePath: "/new/bin", storedPath: "/stale/bin")
+        #expect(daemonFindings.map(\.kind) == [.daemon, .pathStaleness, .pathStaleness])
+        #expect(daemonFindings.map(\.severity) == [.ok, .warning, .warning])
+
+        let downFindings = Doctor.daemonAndPathFindings(info: nil, livePath: "/bin", storedPath: nil)
+        #expect(downFindings.map(\.kind) == [.daemon])
+        #expect(downFindings.map(\.severity) == [.error])
+
+        let launchd = Doctor.launchdFindings(
+            printed: (status: 0, output: "state = running\nruns = 3\nlast exit reason = OS_REASON_JETSAM\n"),
+            restartBurstCount: 2)
+        #expect(launchd.map(\.kind) == [.launchd, .jetsam])
+        #expect(launchd[1].detail.contains("2 daemon restarts in the last 24h"))
+
+        let leftover = Doctor.leftoverJobFindings(
+            jobs: [
+                LaunchdJobs.ChildJob(label: "dev.quantizor.directa.child.a", pid: 100),
+                LaunchdJobs.ChildJob(label: "dev.quantizor.directa.child.b", pid: 200),
+            ],
+            servers: [ServerStatus(logPath: "", phase: .running, pid: 100, project: "/p", server: "web")])
+        #expect(leftover.map(\.kind) == [.leftoverJob])
+        #expect(leftover[0].detail.contains("1 leftover directa child job"))
+        #expect(leftover[0].detail.contains("dev.quantizor.directa.child.b"))
+    }
+
     private struct Fixture {
         let logsDir: URL
         let root: URL

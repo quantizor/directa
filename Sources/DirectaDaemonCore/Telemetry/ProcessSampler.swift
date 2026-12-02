@@ -8,17 +8,10 @@ import Foundation
     nil rather than zero. */
 final class ProcessSampler {
     private var descriptorBuffer: [proc_fdinfo] = []
-    private let pageSize = Int(getpagesize())
-    /** Offset of the label pointer inside a dispatch queue object, found once
-        at init by locating a known label in a queue this sampler creates. Nil
-        when the search fails, and then threads are named by pthread name only. */
-    private let queueLabelOffset: Int?
 
     private static let timebase = readTimebase()
 
-    init() {
-        queueLabelOffset = Self.discoverQueueLabelOffset()
-    }
+    init() {}
 
     struct Threads {
         /** One entry per thread, from the same sweep as `sample`; the caller
@@ -49,7 +42,7 @@ final class ProcessSampler {
             let thread = list[index]
             let info = Self.extendedInfo(thread)
             let state = info.map { ThreadRunState(machState: $0.pth_run_state) } ?? .unknown
-            let name = threadName(thread, info: info)
+            let name = Self.threadName(info: info)
             byName[name, default: 0] += 1
             byState[state, default: 0] += 1
             detail.append(
@@ -172,80 +165,14 @@ final class ProcessSampler {
         return result == KERN_SUCCESS ? info : nil
     }
 
-    /** The pthread name, else the label of the dispatch queue the thread is
-        serving, else `(unnamed)`. */
-    private func threadName(_ thread: thread_act_t, info: thread_extended_info?) -> String {
+    /** The pthread name from `THREAD_EXTENDED_INFO`, else `(unnamed)`. */
+    private static func threadName(info: thread_extended_info?) -> String {
         if let info {
             let name = withUnsafeBytes(of: info.pth_name) { raw in
                 String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
             }
             if !name.isEmpty { return name }
         }
-        return queueLabel(thread) ?? "(unnamed)"
-    }
-
-    /** The queue label via the thread's dispatch slot. Every pointer is read
-        with `vm_read_overwrite`, which fails instead of faulting, because the
-        queue can be released between reading the slot and reading its label:
-        a stale read yields a wrong or unreadable label, never a crash. */
-    private func queueLabel(_ thread: thread_act_t) -> String? {
-        guard let offset = queueLabelOffset else { return nil }
-        var identifier = thread_identifier_info()
-        var count = mach_msg_type_number_t(
-            MemoryLayout<thread_identifier_info>.size / MemoryLayout<natural_t>.size)
-        let result = withUnsafeMutablePointer(to: &identifier) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                thread_info(thread, thread_flavor_t(THREAD_IDENTIFIER_INFO), $0, &count)
-            }
-        }
-        guard result == KERN_SUCCESS, identifier.dispatch_qaddr != 0,
-            let queue = Self.readWord(UInt(identifier.dispatch_qaddr)), queue != 0,
-            let label = Self.readWord(queue + UInt(offset)), label != 0
-        else { return nil }
-        return readCString(label)
-    }
-
-    private static func readWord(_ address: UInt) -> UInt? {
-        var value: UInt = 0
-        var copied: vm_size_t = 0
-        let result = withUnsafeMutablePointer(to: &value) {
-            vm_read_overwrite(
-                mach_task_self_, vm_address_t(address), vm_size_t(MemoryLayout<UInt>.size),
-                vm_address_t(UInt(bitPattern: $0)), &copied)
-        }
-        return result == KERN_SUCCESS ? value : nil
-    }
-
-    /** Up to 96 printable ASCII bytes, never crossing into the next page (it
-        may be unmapped). Nil for anything else. */
-    private func readCString(_ address: UInt) -> String? {
-        Self.readCString(address, pageSize: pageSize)
-    }
-
-    private static func readCString(_ address: UInt, pageSize: Int) -> String? {
-        let length = min(96, pageSize - Int(address % UInt(pageSize)))
-        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: length) { buffer -> String? in
-            var copied: vm_size_t = 0
-            let result = vm_read_overwrite(
-                mach_task_self_, vm_address_t(address), vm_size_t(length),
-                vm_address_t(UInt(bitPattern: buffer.baseAddress)), &copied)
-            guard result == KERN_SUCCESS else { return nil }
-            let text = buffer.prefix(Int(copied)).prefix { $0 != 0 }
-            guard !text.isEmpty, text.allSatisfy({ $0 >= 0x20 && $0 < 0x7F }) else { return nil }
-            return String(decoding: text, as: UTF8.self)
-        }
-    }
-
-    private static func discoverQueueLabelOffset() -> Int? {
-        let label = "dev.quantizor.directa.telemetry.label-probe"
-        let queue = DispatchQueue(label: label)
-        let base = UInt(bitPattern: Unmanaged.passUnretained(queue).toOpaque())
-        let pageSize = Int(getpagesize())
-        return withExtendedLifetime(queue) {
-            stride(from: 0, to: 256, by: MemoryLayout<UInt>.size).first { offset in
-                guard let pointer = readWord(base + UInt(offset)), pointer != 0 else { return false }
-                return readCString(pointer, pageSize: pageSize) == label
-            }
-        }
+        return "(unnamed)"
     }
 }

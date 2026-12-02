@@ -78,7 +78,6 @@ enum AppDeepLinkDispatch {
                 DirectaLog.app.info("deeplink daemon/unregister ok")
             case .unregisterAll:
                 try await AgentService.unregisterLaunchItemsButAppAgent()
-                SpotlightIndexer.deleteAll()
                 DirectaLog.app.info("deeplink daemon/unregister-all ok")
                 if !AppAgentService.uninstallInProgress {
                     await BlockingLane.system.run { AppAgentService.unregister() }

@@ -28,9 +28,12 @@ cask "directa" do
   binary "#{appdir}/directa.app/Contents/Resources/directa"
 
   # This runs on every `brew upgrade`, not only on uninstall, so it is limited to
-  # unregistering the background agent, which the app re-registers when brew
-  # relaunches it. It must never touch agent hooks or user data: nothing restores
-  # those automatically, by design. Full removal is `directa uninstall`.
+  # handing off running servers and unregistering the background agent, which the
+  # app re-registers when brew relaunches it. `--upgrade` hands off running
+  # servers instead of draining them (Homebrew gives `early_script` no signal to
+  # tell an upgrade from a removal). It must never touch agent hooks or user
+  # data: nothing restores those automatically, by design. Full removal is
+  # `directa uninstall` before uninstalling this cask.
   #
   # early_script rather than script, because a plain `script` runs after `quit:`,
   # and the CLI needs a live app to drive SMAppService.unregister over the deep
@@ -45,7 +48,7 @@ cask "directa" do
   # cask whose uninstall script ships inside the bundle it removes.
   uninstall early_script: {
               executable: "#{appdir}/directa.app/Contents/Resources/directa",
-              args:       ["uninstall", "--agent-only", "--json"],
+              args:       ["uninstall", "--agent-only", "--upgrade", "--json"],
             },
             quit:         "dev.quantizor.directa.app"
 
