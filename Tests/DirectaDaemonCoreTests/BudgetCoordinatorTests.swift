@@ -1267,4 +1267,182 @@ import Testing
 
         try await holders.end(owner.pid)
     }
+
+    private func readBudgetLog(in directory: URL) throws -> [BudgetLogRecord] {
+        let lines = TelemetryLog.lastLines(
+            in: directory, fileName: BudgetLogRecord.fileName, count: 100, keepRotated: BudgetLogRecord.keepRotated)
+        let decoder = JSONCoding.decoder()
+        return try lines.map { try decoder.decode(BudgetLogRecord.self, from: Data($0.utf8)) }
+    }
+
+    @Test func activityLogRecordsAdmitWaitReleaseReclaimAndAbandoned() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-log")
+        let logDir = dir.appending(path: "logs/daemon")
+        let start = Date(timeIntervalSince1970: 1_760_000_000)
+        let probes = MutableProbes {
+            $0.devServerRssMb = 1_000
+            $0.freeDiskMb = 64_000
+            $0.levelPercent = 58
+            $0.now = start
+        }
+        let log = TelemetryLog(
+            directory: logDir,
+            fileName: BudgetLogRecord.fileName,
+            keepRotated: BudgetLogRecord.keepRotated,
+            maxBytes: BudgetLogRecord.maxBytes)
+        let coordinator = BudgetCoordinator(
+            configFile: dir.appending(path: "budget.json"),
+            leasesFile: dir.appending(path: "budget-leases.json"),
+            log: log,
+            overrideMb: 10_000,
+            probes: probes.makeProbes())
+
+        let firstConn = UUID()
+        let firstParams = acquireParams(
+            checkout: dir, holderPid: nil, label: "first", memoryMb: 8_000, pid: 101)
+        let first = try await admit(coordinator, firstParams, connectionId: firstConn)
+
+        probes.state.withLock { $0.now = start.addingTimeInterval(5) }
+        let secondConn = UUID()
+        let secondParams = acquireParams(
+            checkout: dir, holderPid: nil, label: "second", memoryMb: 6_000, pid: 102)
+        let secondTask = Task {
+            try await coordinator.acquire(
+                params: secondParams, connectionId: secondConn, isClosed: { false }, sendEvent: { _ in })
+        }
+
+        let thirdConn = UUID()
+        let thirdParams = acquireParams(
+            checkout: dir, holderPid: nil, label: "abandoned-run", memoryMb: 6_000, pid: 103)
+        let thirdTask = Task {
+            try await coordinator.acquire(
+                params: thirdParams, connectionId: thirdConn, isClosed: { false }, sendEvent: { _ in })
+        }
+
+        let queued = try await eventually(within: .seconds(2)) {
+            await coordinator.status().queue.count == 2
+        }
+        #expect(queued)
+
+        probes.state.withLock { $0.now = start.addingTimeInterval(12.5) }
+        await coordinator.connectionClosed(thirdConn)
+        #expect(try await thirdTask.value == .disconnected)
+
+        probes.state.withLock { $0.now = start.addingTimeInterval(20.25) }
+        try await coordinator.release(leaseId: first.leaseId, connectionId: firstConn)
+        let secondOutcome = try await secondTask.value
+        guard case .admitted(let second) = secondOutcome else {
+            Issue.record("expected second waiter to admit after first released")
+            await coordinator.stop()
+            return
+        }
+
+        probes.state.withLock { $0.now = start.addingTimeInterval(35.75) }
+        await coordinator.connectionClosed(secondConn)
+        await coordinator.stop()
+
+        let records = try readBudgetLog(in: logDir)
+        #expect(records.map(\.event) == [.admitted, .abandoned, .released, .admitted, .reclaimed])
+
+        #expect(records[0].leaseId == first.leaseId)
+        #expect(records[0].budgetMb == 10_000)
+        #expect(records[0].devServerRssMb == 1_000)
+        #expect(records[0].freeDiskMb == 64_000)
+        #expect(records[0].levelPercent == 58)
+        #expect(records[0].leasedMb == 8_000)
+        #expect(records[0].memoryMb == 8_000)
+        #expect(records[0].waitSeconds == 0)
+
+        #expect(records[1].label == "abandoned-run")
+        #expect(records[1].reason == "disconnect")
+        #expect(records[1].waitSeconds == 7.5)
+
+        #expect(records[2].leaseId == first.leaseId)
+        #expect(records[2].holdSeconds == 20.25)
+        #expect(records[2].leasedMb == 0)
+
+        #expect(records[3].leaseId == second.leaseId)
+        #expect(records[3].waitSeconds == 15.25)
+        #expect(records[3].leasedMb == 6_000)
+
+        #expect(records[4].leaseId == second.leaseId)
+        #expect(records[4].reason == "disconnect")
+        #expect(records[4].holdSeconds == 15.5)
+        #expect(records[4].leasedMb == 0)
+    }
+
+    @Test func activityLogRecordsJoinedAncestorAdoptedAndHolderExit() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-log-lifecycle")
+        let logDir = dir.appending(path: "logs/daemon")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let holder = try holders.spawn()
+        let start = Date(timeIntervalSince1970: 1_760_001_000)
+        let probes = MutableProbes {
+            $0.ancestorPids[9_999] = [holder.pid]
+            $0.now = start
+        }
+        let log = TelemetryLog(
+            directory: logDir,
+            fileName: BudgetLogRecord.fileName,
+            keepRotated: BudgetLogRecord.keepRotated,
+            maxBytes: BudgetLogRecord.maxBytes)
+
+        let first = BudgetCoordinator(
+            configFile: dir.appending(path: "budget.json"),
+            leasesFile: dir.appending(path: "budget-leases.json"),
+            log: log,
+            probes: probes.makeProbes())
+        let parentParams = acquireParams(
+            checkout: dir, holderPid: holder.pid, label: "parent", memoryMb: 2_000, pid: holder.pid)
+        let parent = try await admit(first, parentParams, connectionId: UUID())
+
+        let childParams = acquireParams(
+            checkout: dir, holderPid: nil, label: "child", memoryMb: 2_000, pid: 9_999)
+        let joined = try await admit(first, childParams, connectionId: UUID())
+        #expect(joined.joinedAncestorPid == Int(holder.pid))
+        await first.stop()
+
+        let secondLog = TelemetryLog(
+            directory: logDir,
+            fileName: BudgetLogRecord.fileName,
+            keepRotated: BudgetLogRecord.keepRotated,
+            maxBytes: BudgetLogRecord.maxBytes)
+        let second = BudgetCoordinator(
+            configFile: dir.appending(path: "budget.json"),
+            leasesFile: dir.appending(path: "budget-leases.json"),
+            log: secondLog,
+            probes: probes.makeProbes())
+        await second.restore()
+        let adopted = try await admit(second, parentParams, connectionId: UUID())
+        #expect(adopted.leaseId == parent.leaseId)
+        await second.stop()
+
+        let thirdLog = TelemetryLog(
+            directory: logDir,
+            fileName: BudgetLogRecord.fileName,
+            keepRotated: BudgetLogRecord.keepRotated,
+            maxBytes: BudgetLogRecord.maxBytes)
+        let third = BudgetCoordinator(
+            configFile: dir.appending(path: "budget.json"),
+            leasesFile: dir.appending(path: "budget-leases.json"),
+            log: thirdLog,
+            probes: probes.makeProbes())
+        await third.restore()
+        probes.state.withLock { $0.now = start.addingTimeInterval(42) }
+        try await holders.end(holder.pid)
+        let reclaimed = try await eventually(within: .seconds(5)) {
+            await third.status().leases.isEmpty
+        }
+        #expect(reclaimed)
+        await third.stop()
+
+        let records = try readBudgetLog(in: logDir)
+        #expect(records.map(\.event) == [.admitted, .joinedAncestor, .adopted, .reclaimed])
+        #expect(records[1].reason == "ancestor-\(holder.pid)")
+        #expect(records[1].memoryMb == 0)
+        #expect(records[2].leaseId == parent.leaseId)
+        #expect(records[3].reason == "holder-exit")
+        #expect(records[3].holdSeconds == 42)
+    }
 }

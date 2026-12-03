@@ -96,6 +96,7 @@ public actor BudgetCoordinator {
 
     private let configFile: URL
     private let leasesFile: URL
+    private let log: TelemetryLog?
     private let overrideMb: Int?
     private let probes: BudgetProbes
     private let watchQueue = DispatchQueue(label: "dev.quantizor.directa.budget.holder")
@@ -120,11 +121,13 @@ public actor BudgetCoordinator {
     public init(
         configFile: URL,
         leasesFile: URL,
+        log: TelemetryLog? = nil,
         overrideMb: Int? = BudgetCoordinator.environmentOverrideMb(),
         probes: BudgetProbes
     ) {
         self.configFile = configFile
         self.leasesFile = leasesFile
+        self.log = log
         self.overrideMb = overrideMb.flatMap { $0 > 0 ? $0 : nil }
         self.probes = probes
         let saved = AtomicFile.loadDefensively(BudgetConfigFile.self, from: configFile)
@@ -152,10 +155,13 @@ public actor BudgetCoordinator {
         tickerTask = nil
         let pending = queue
         queue.removeAll()
+        let now = probes.now()
         for waiter in pending {
+            logAbandoned(waiter, reason: "daemon-stop", at: now)
             waiter.continuation.resume(returning: .disconnected)
         }
         cancelAllHolderWatches()
+        log?.close()
     }
 
     /** Restores the lease table a previous daemon persisted, keeping each row
@@ -259,6 +265,24 @@ public actor BudgetCoordinator {
                 let snapshot = await readSnapshot()
                 guard !stopped, !isClosed() else { return .disconnected }
                 let budgetMb = effectiveBudgetMb(snapshot)
+                log?.append(
+                    BudgetLogRecord(
+                        budgetMb: budgetMb,
+                        checkout: canonicalCheckout,
+                        devServerRssMb: snapshot.devServerRssMb,
+                        event: .joinedAncestor,
+                        freeDiskMb: snapshot.freeDiskMb,
+                        kind: params.kind,
+                        label: params.label,
+                        leaseId: parentLease.info.leaseId,
+                        leasedMb: currentLeasedMb(),
+                        levelPercent: snapshot.levelPercent,
+                        memoryMb: 0,
+                        pid: params.pid,
+                        priority: params.priority,
+                        queueDepth: queue.count,
+                        reason: "ancestor-\(parentLease.info.pid)",
+                        time: probes.now()))
                 return .admitted(
                     BudgetAcquireResult(
                         backfill: false,
@@ -324,8 +348,9 @@ public actor BudgetCoordinator {
                 code: .usage,
                 message: "cannot release budget lease \(leaseId): owned by another connection")
         }
-        leases.remove(at: index)
+        let removed = leases.remove(at: index)
         persistLeases()
+        logLeaseEnded(removed.info, event: .released, reason: nil, at: probes.now())
         rescheduleAfterReclaim()
     }
 
@@ -333,17 +358,22 @@ public actor BudgetCoordinator {
         Once sealed, only that connection's waiters are released: its leases
         stay in the table the next daemon restores. */
     public func connectionClosed(_ connectionId: UUID) {
+        let now = probes.now()
         let removedWaiters = queue.filter { $0.connectionId == connectionId }
         queue.removeAll { $0.connectionId == connectionId }
         for waiter in removedWaiters {
+            logAbandoned(waiter, reason: "disconnect", at: now)
             waiter.continuation.resume(returning: .disconnected)
         }
         guard !stopped else { return }
 
-        let priorLeaseCount = leases.count
+        let removedLeases = leases.filter { $0.connectionId == connectionId }
         leases.removeAll { $0.connectionId == connectionId }
-        if leases.count != priorLeaseCount {
+        if !removedLeases.isEmpty {
             persistLeases()
+            for lease in removedLeases {
+                logLeaseEnded(lease.info, event: .reclaimed, reason: "disconnect", at: now)
+            }
         }
 
         if queue.isEmpty {
@@ -351,7 +381,7 @@ public actor BudgetCoordinator {
             return
         }
 
-        if let snapshot = lastSnapshot, (leases.count != priorLeaseCount || !removedWaiters.isEmpty) {
+        if let snapshot = lastSnapshot, (!removedLeases.isEmpty || !removedWaiters.isEmpty) {
             scheduleSynchronously(snapshot: snapshot)
         }
         if !queue.isEmpty {
@@ -415,10 +445,29 @@ public actor BudgetCoordinator {
         let info = leases[index].info
         holderWatches.removeValue(forKey: info.leaseId)?.cancel()
         persistLeases()
+        let budgetMb = effectiveBudgetMb(snapshot)
+        log?.append(
+            BudgetLogRecord(
+                backfill: info.backfill,
+                budgetMb: budgetMb,
+                checkout: info.checkout,
+                devServerRssMb: snapshot.devServerRssMb,
+                event: .adopted,
+                freeDiskMb: snapshot.freeDiskMb,
+                kind: info.kind,
+                label: info.label,
+                leaseId: info.leaseId,
+                leasedMb: currentLeasedMb(),
+                levelPercent: snapshot.levelPercent,
+                memoryMb: info.memoryMb,
+                pid: info.pid,
+                queueDepth: queue.count,
+                time: probes.now(),
+                workers: info.workers))
         return .admitted(
             BudgetAcquireResult(
                 backfill: info.backfill,
-                budgetMb: effectiveBudgetMb(snapshot),
+                budgetMb: budgetMb,
                 leaseId: info.leaseId,
                 memoryMb: info.memoryMb,
                 workers: info.workers))
@@ -451,8 +500,9 @@ public actor BudgetCoordinator {
         guard !stopped,
             let index = leases.firstIndex(where: { $0.info.leaseId == leaseId && $0.connectionId == nil })
         else { return }
-        leases.remove(at: index)
+        let removed = leases.remove(at: index)
         persistLeases()
+        logLeaseEnded(removed.info, event: .reclaimed, reason: "holder-exit", at: probes.now())
         rescheduleAfterReclaim()
     }
 
@@ -544,13 +594,19 @@ public actor BudgetCoordinator {
         }
 
         let now = probes.now()
-        var granted: [(continuation: CheckedContinuation<BudgetAcquireOutcome, Never>, result: BudgetAcquireResult)] = []
+        var granted:
+            [(
+                continuation: CheckedContinuation<BudgetAcquireOutcome, Never>,
+                record: BudgetLogRecord,
+                result: BudgetAcquireResult
+            )] = []
         for admission in scheduleResult.admissions {
             guard let index = queue.firstIndex(where: { $0.waiterId == admission.waiterId }) else {
                 continue
             }
             let waiter = queue.remove(at: index)
             if waiter.isClosed() {
+                logAbandoned(waiter, reason: "disconnect", at: now)
                 waiter.continuation.resume(returning: .disconnected)
                 continue
             }
@@ -570,9 +626,30 @@ public actor BudgetCoordinator {
                     connectionId: waiter.connectionId,
                     record: PersistedBudgetLease(
                         holder: recordableHolderIdentity(waiter.holderPid), lease: info)))
+            let logRecord = BudgetLogRecord(
+                backfill: admission.backfill,
+                budgetMb: budgetMb,
+                bypassCount: waiter.bypassCount > 0 ? waiter.bypassCount : nil,
+                checkout: waiter.checkout,
+                devServerRssMb: snapshot.devServerRssMb,
+                event: .admitted,
+                freeDiskMb: snapshot.freeDiskMb,
+                kind: waiter.kind,
+                label: waiter.label,
+                leaseId: leaseId,
+                leasedMb: currentLeasedMb(),
+                levelPercent: snapshot.levelPercent,
+                memoryMb: admission.memoryMb,
+                pid: waiter.pid,
+                priority: waiter.priority,
+                queueDepth: queue.count,
+                time: now,
+                waitSeconds: BudgetLogRecord.roundedSeconds(now.timeIntervalSince(waiter.queuedAt)),
+                workers: admission.workers)
             granted.append(
                 (
                     waiter.continuation,
+                    logRecord,
                     BudgetAcquireResult(
                         backfill: admission.backfill,
                         budgetMb: budgetMb,
@@ -584,6 +661,9 @@ public actor BudgetCoordinator {
 
         if !granted.isEmpty {
             persistLeases()
+            for grant in granted {
+                log?.append(grant.record)
+            }
         }
         for grant in granted {
             grant.continuation.resume(returning: .admitted(grant.result))
@@ -594,9 +674,11 @@ public actor BudgetCoordinator {
 
     private func pruneClosedWaiters() {
         var index = 0
+        let now = probes.now()
         while index < queue.count {
             if queue[index].isClosed() {
                 let dead = queue.remove(at: index)
+                logAbandoned(dead, reason: "disconnect", at: now)
                 dead.continuation.resume(returning: .disconnected)
             } else {
                 index += 1
@@ -670,6 +752,7 @@ public actor BudgetCoordinator {
         guard let index = queue.firstIndex(where: { $0.waiterId == waiterId }) else { return }
         if queue[index].isClosed() {
             let dead = queue.remove(at: index)
+            logAbandoned(dead, reason: "disconnect", at: probes.now())
             dead.continuation.resume(returning: .disconnected)
             stopTickerIfEmpty()
             return
@@ -776,6 +859,47 @@ public actor BudgetCoordinator {
         }
         lastSnapshot = snapshot
         return snapshot
+    }
+
+    private func currentLeasedMb() -> Int {
+        leases.reduce(0) { $0 + $1.info.memoryMb }
+    }
+
+    private func logAbandoned(_ waiter: QueuedWaiter, reason: String, at now: Date) {
+        log?.append(
+            BudgetLogRecord(
+                bypassCount: waiter.bypassCount > 0 ? waiter.bypassCount : nil,
+                checkout: waiter.checkout,
+                event: .abandoned,
+                kind: waiter.kind,
+                label: waiter.label,
+                leasedMb: currentLeasedMb(),
+                memoryMb: waiter.requestMb,
+                pid: waiter.pid,
+                priority: waiter.priority,
+                queueDepth: queue.count,
+                reason: reason,
+                time: now,
+                waitSeconds: BudgetLogRecord.roundedSeconds(now.timeIntervalSince(waiter.queuedAt))))
+    }
+
+    private func logLeaseEnded(_ info: BudgetLeaseInfo, event: BudgetLogEvent, reason: String?, at now: Date) {
+        log?.append(
+            BudgetLogRecord(
+                backfill: info.backfill,
+                checkout: info.checkout,
+                event: event,
+                holdSeconds: BudgetLogRecord.roundedSeconds(now.timeIntervalSince(info.startedAt)),
+                kind: info.kind,
+                label: info.label,
+                leaseId: info.leaseId,
+                leasedMb: currentLeasedMb(),
+                memoryMb: info.memoryMb,
+                pid: info.pid,
+                queueDepth: queue.count,
+                reason: reason,
+                time: now,
+                workers: info.workers))
     }
 
     private func baseBudgetMb(_ snapshot: BudgetSystemSnapshot) -> Int {

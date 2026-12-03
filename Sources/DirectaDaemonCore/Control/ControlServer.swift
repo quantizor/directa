@@ -791,6 +791,11 @@ public actor Router {
         let coordinator = BudgetCoordinator(
             configFile: paths.budgetConfigFile,
             leasesFile: paths.budgetLeasesFile,
+            log: TelemetryLog(
+                directory: paths.daemonTelemetryDir,
+                fileName: BudgetLogRecord.fileName,
+                keepRotated: BudgetLogRecord.keepRotated,
+                maxBytes: BudgetLogRecord.maxBytes),
             probes: BudgetProbes.live(
                 dataDir: paths.dataDir,
                 devServerRootPids: { [weak self] in
@@ -1192,9 +1197,7 @@ public actor Router {
                 ) { $0.phase = .stopped }
                 continue
             }
-            guard FileManager.default.fileExists(atPath: item.project),
-                await registry.isTrusted(project: item.project)
-            else { continue }
+            guard FileManager.default.fileExists(atPath: item.project) else { continue }
             let id = serverID(project: item.project, name: item.spec.name)
             let wasResident = supervisors[id] != nil
             let supervisor = await self.supervisor(project: item.project, spec: item.spec)

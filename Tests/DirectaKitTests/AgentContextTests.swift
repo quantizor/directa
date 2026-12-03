@@ -63,6 +63,13 @@ import Testing
         #expect(AgentContext.render(list: ServerListResult(servers: []), harness: .neutral) == expected)
     }
 
+    @Test func budgetDirectiveCarriesSizingRubric() {
+        #expect(
+            AgentContext.budgetDirective
+                == "Machine budget: wrap heavy local runs (tests, typecheck, builds, browser suites) with `directa budget run --mb <N> -- <cmd>` (or `directa budget hold --mb <N> --json` for multi-command scripts; `directa budget status --json` to inspect) so parallel sessions share this Mac's RAM and CPU. Size `--mb` to actual peak RAM (typical: 512-1024 lint or single-file test, 2048 typecheck or small build, 4000-8000 full test or browser suite); over-claiming fills the budget and loses fast-lane priority."
+        )
+    }
+
     /** The worktree label comes from the status field, not a git call, so the
         block stays pure over the fetched list. A main checkout (nil label)
         adds no line, which the healthyProjectHasNoRunLines golden pins. */

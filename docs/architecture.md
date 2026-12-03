@@ -77,3 +77,5 @@ The codebase map in depth, the reasoning behind each command, and the mechanism 
   - when the holder exited, the machine rebooted, the pid was reused, the pid is unrecordable, or holder identity failed to read at admit time: drops the row
 
   `BudgetCoordinator` rewrites `budget-leases.json` only when a row is dropped. When a restored lease's holder exits, `BudgetCoordinator` removes the lease, rewrites `budget-leases.json`, and reschedules waiters.
+
+  `BudgetCoordinator` appends one NDJSON `BudgetLogRecord` per lifecycle transition (`admitted`, `released`, `reclaimed`, `abandoned`, `joined-ancestor`, `adopted`) to `<logsDir>/daemon/budget.log` via `TelemetryLog` (5 MB per file, 2 rotations, 15 MB disk bound, plain `write(2)` with monotonic timestamps). Each line carries the wait or hold duration, granted/requested memory, backfill/fast-lane flag, machine budget and health readings (`budgetMb`, `devServerRssMb`, `leasedMb`, `levelPercent`, `freeDiskMb`), and queue depth so stalls and sizing can be audited directly.

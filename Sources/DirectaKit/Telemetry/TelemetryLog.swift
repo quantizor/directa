@@ -11,7 +11,8 @@ public final class TelemetryLog: Sendable {
     public static let defaultKeepRotated = 4
 
     public let directory: URL
-    /** Rotated files kept beside the current one, named `telemetry.log.1`
+    public let fileName: String
+    /** Rotated files kept beside the current one, named `<fileName>.1`
         (newest) through `.<keepRotated>`. */
     public let keepRotated: Int
     public let maxBytes: Int
@@ -25,20 +26,28 @@ public final class TelemetryLog: Sendable {
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    public init(directory: URL, keepRotated: Int = defaultKeepRotated, maxBytes: Int = 10 * 1024 * 1024) {
+    public init(
+        directory: URL,
+        fileName: String = TelemetryLog.fileName,
+        keepRotated: Int = defaultKeepRotated,
+        maxBytes: Int = 10 * 1024 * 1024
+    ) {
         self.directory = directory
+        self.fileName = fileName
         self.keepRotated = keepRotated
         self.maxBytes = maxBytes
     }
 
-    public var currentURL: URL { directory.appending(path: Self.fileName) }
+    public var currentURL: URL { directory.appending(path: fileName) }
 
-    public static func rotatedURL(in directory: URL, index: Int) -> URL {
+    public static func rotatedURL(
+        in directory: URL, fileName: String = TelemetryLog.fileName, index: Int
+    ) -> URL {
         directory.appending(path: "\(fileName).\(index)")
     }
 
     public func rotatedURL(_ index: Int) -> URL {
-        Self.rotatedURL(in: directory, index: index)
+        Self.rotatedURL(in: directory, fileName: fileName, index: index)
     }
 
     /** Writes that failed (disk full, a vanished directory). A telemetry
@@ -171,11 +180,16 @@ public final class TelemetryLog: Sendable {
     /** The newest `count` lines across the current file and its rotations,
         oldest first. Each file is read backward in chunks, so the cost tracks
         the lines asked for rather than the file sizes. */
-    public static func lastLines(in directory: URL, count: Int, keepRotated: Int = defaultKeepRotated) -> [String] {
+    public static func lastLines(
+        in directory: URL,
+        fileName: String = TelemetryLog.fileName,
+        count: Int,
+        keepRotated: Int = defaultKeepRotated
+    ) -> [String] {
         var collected: [String] = []
         let files =
             [directory.appending(path: fileName)]
-            + (0..<max(0, keepRotated)).map { rotatedURL(in: directory, index: $0 + 1) }
+            + (0..<max(0, keepRotated)).map { rotatedURL(in: directory, fileName: fileName, index: $0 + 1) }
         for url in files where collected.count < count {
             let lines = tailLines(of: url, count: count - collected.count)
             collected = lines + collected

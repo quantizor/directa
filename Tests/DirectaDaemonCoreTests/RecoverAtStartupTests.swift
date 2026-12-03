@@ -1709,6 +1709,34 @@ private func logTexts(router: Router, project: String, name: String) async throw
         liveEnded = true
     }
 
+    /** Ad-hoc `directa register` specs have no committed `devservers.json`, so
+        the project is never marked `trusted`; boot restore still restarts them
+        while `prepareSpawn` keeps refusing untrusted committed specs. */
+    @Test func anAdHocRegisteredServerRecoversWithoutProjectTrust() async throws {
+        let env = try makeRecoverEnv()
+        let registry = Registry(paths: env.paths)
+        let spec = ServerSpec(
+            command: ["/bin/sh", "-c", "sleep 30"],
+            name: "adhoc")
+        try await registry.register(project: env.projectPath, spec: spec)
+        #expect(await registry.isTrusted(project: env.projectPath) == false)
+
+        let id = serverID(project: canonicalProjectPath(env.projectPath), name: "adhoc")
+        try await seedRow(registry, id: id, phase: .starting)
+
+        let gate = AdoptGate()
+        let launcher = SpawnCountingLauncher(gate: gate)
+        let router = Router(launcher: launcher, paths: env.paths, registry: registry)
+        defer { gate.signal(.exitedStatusUnknown) }
+
+        await router.recoverAtStartup()
+
+        #expect(launcher.runCount == 1)
+        let server = try await statusList(router: router, project: env.projectPath).first { $0.server == "adhoc" }
+        #expect(server?.phase == .starting || server?.phase == .running)
+        await stopServer(router: router, project: env.projectPath, name: "adhoc")
+    }
+
     private static func lockedDatabase(locks: [String]) -> String {
         let declared = locks.map { "\"\($0)\"" }.joined(separator: ", ")
         return """
