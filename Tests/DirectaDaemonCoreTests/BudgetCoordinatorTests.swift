@@ -61,12 +61,8 @@ extension Trait where Self == BudgetTeardown {
 }
 
 @Suite(.serialized, .budgetTeardown) struct BudgetCoordinatorTests {
-    /** A wall-clock instant with whole milliseconds, so a lease's `startedAt`
-        survives the file's millisecond timestamps unchanged. */
     private static let fixedNow = Date(timeIntervalSince1970: 1_752_868_000)
 
-    /** Timers that never fire inside a test: every sample comes from a
-        `status()` call, each of which takes a new one. */
     private static let manualCadence = BudgetCadence(
         statusReuse: .zero, steady: .seconds(3_600), warming: .seconds(3_600))
 
@@ -337,10 +333,10 @@ extension Trait where Self == BudgetTeardown {
         }
     }
 
-    private func answer(
-        of acquisition: Task<BudgetAcquireOutcome, Error>, within limit: Duration = .seconds(10)
-    ) async throws -> BudgetAcquireOutcome {
-        let settled = OSAllocatedUnfairLock<Result<BudgetAcquireOutcome, Error>?>(initialState: nil)
+    private func answer<Success: Sendable>(
+        of acquisition: Task<Success, Error>, within limit: Duration = .seconds(10)
+    ) async throws -> Success {
+        let settled = OSAllocatedUnfairLock<Result<Success, Error>?>(initialState: nil)
         Task {
             let result = await acquisition.result
             settled.withLock { $0 = result }
@@ -389,10 +385,6 @@ extension Trait where Self == BudgetTeardown {
         await coordinator.status().leases.map(\.label)
     }
 
-    /** Holder processes a test spawns. Each ends through `end`, which waits
-        for its exit; the deferred `killRemaining` kills only those a failed
-        test never reached, so no pid is signaled after its process is gone
-        and the number may name another. */
     private final class Holders: Sendable {
         private let live = OSAllocatedUnfairLock(initialState: Set<pid_t>())
 
@@ -969,7 +961,7 @@ extension Trait where Self == BudgetTeardown {
         #expect(fast)
 
         await coordinator.stop()
-        #expect(try await waiter.value == .disconnected)
+        #expect(try await answer(of: waiter) == .disconnected)
         try await holders.end(holder.pid)
     }
 
@@ -1162,7 +1154,7 @@ extension Trait where Self == BudgetTeardown {
             $0.pressureLevel = 1
         }
         var granted: [BudgetAcquireResult] = []
-        for task in tasks { granted.append(try await task.value) }
+        for task in tasks { granted.append(try await answer(of: task)) }
         #expect(granted.map(\.lane) == [.idle, .default, .fast])
 
         let admitted = try readBudgetLog(in: logDir).filter { $0.event == .admitted }
@@ -1182,7 +1174,7 @@ extension Trait where Self == BudgetTeardown {
         let client = socketClient(env.socketPath)
         let lease = acquireOverSocket(
             client, BudgetAcquireParams(checkout: "/tmp/p", kind: "test", label: "held", pid: Int(getpid())))
-        _ = try await lease.value
+        _ = try await answer(of: lease)
         #expect(await leaseLabels(env.coordinator) == ["held"])
     }
 
@@ -1230,7 +1222,7 @@ extension Trait where Self == BudgetTeardown {
 
         let readsBeforeKill = probes.machineReads
         kill(victimPid, SIGKILL)
-        let waiterResult = try await waiterTask.value
+        let waiterResult = try await answer(of: waiterTask)
         #expect(waiterResult.lane == .default)
         #expect(probes.machineReads - readsBeforeKill <= 1)
 
@@ -1294,7 +1286,7 @@ extension Trait where Self == BudgetTeardown {
             .budgetRelease, params: BudgetReleaseParams(leaseId: held.leaseId), expecting: WireEmpty.self)
         _ = try await holder.request(
             .budgetRelease, params: BudgetReleaseParams(leaseId: held.leaseId), expecting: WireEmpty.self)
-        let admitted = try await waiter2Task.value
+        let admitted = try await answer(of: waiter2Task)
         #expect(admitted.lane == .default)
 
         await waiter2.close()
@@ -1331,7 +1323,7 @@ extension Trait where Self == BudgetTeardown {
             .budgetConfigure, params: BudgetConfigureParams(sharePercent: 75),
             expecting: BudgetStatusResult.self)
         #expect(cfg75.sharePercent == 75)
-        _ = try await bigTask.value
+        _ = try await answer(of: bigTask)
 
         let configBeforeRefusal = try Data(contentsOf: env.configFile)
         await #expect(throws: WireError.self) {
@@ -1421,7 +1413,7 @@ extension Trait where Self == BudgetTeardown {
 
         _ = try await holder.request(
             .budgetRelease, params: BudgetReleaseParams(leaseId: lease.leaseId), expecting: WireEmpty.self)
-        _ = try await waitTask.value
+        _ = try await answer(of: waitTask)
         await stoppedWaiter.close()
         await child.close()
         await intruder.close()
@@ -1458,7 +1450,7 @@ extension Trait where Self == BudgetTeardown {
 
         _ = try await holder.request(
             .budgetRelease, params: BudgetReleaseParams(leaseId: first.leaseId), expecting: WireEmpty.self)
-        _ = try await waitTask.value
+        _ = try await answer(of: waitTask)
         await waiter.close()
         await holder.close()
     }
@@ -1963,16 +1955,19 @@ extension Trait where Self == BudgetTeardown {
         }
         #expect(queued)
 
-        probes.advance(to: start.addingTimeInterval(12.5))
+        probes.state.withLock {
+            $0.now = start.addingTimeInterval(12.5)
+            $0.pressureLevel = 1
+        }
         await coordinator.connectionClosed(thirdConnection)
-        #expect(try await thirdTask.value == .disconnected)
+        #expect(try await answer(of: thirdTask) == .disconnected)
 
         probes.state.withLock {
             $0.now = start.addingTimeInterval(20.25)
             $0.pressureLevel = 1
         }
         try await coordinator.release(leaseId: first.leaseId, connectionId: firstConnection)
-        guard case .admitted(let second) = try await secondTask.value else {
+        guard case .admitted(let second) = try await answer(of: secondTask) else {
             Issue.record("expected second waiter to admit after first released")
             return
         }
@@ -2095,7 +2090,7 @@ extension Trait where Self == BudgetTeardown {
 
         probes.advance(to: start.addingTimeInterval(8))
         await coordinator.stop()
-        #expect(try await waiterTask.value == .disconnected)
+        #expect(try await answer(of: waiterTask) == .disconnected)
 
         let next = directCoordinator(
             in: dir, probes: probes.makeProbes(processIdentity: { _ in nil }), log: makeLog(in: logDir))
