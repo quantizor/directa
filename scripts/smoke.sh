@@ -1094,7 +1094,7 @@ BUDGET_HOLD_IN="$WORK/budget-hold.in"
 BUDGET_HOLD_OUT="$WORK/budget-hold.out"
 BUDGET_HOLD_ERR="$WORK/budget-hold.err"
 mkfifo "$BUDGET_HOLD_IN"
-budget_cli hold --fast --json --label smoke-hold <"$BUDGET_HOLD_IN" >"$BUDGET_HOLD_OUT" 2>"$BUDGET_HOLD_ERR" &
+env -u CI -u DIRECTA_BUDGET_LEASE "$DIRECTA" budget hold --fast --json --label smoke-hold <"$BUDGET_HOLD_IN" >"$BUDGET_HOLD_OUT" 2>"$BUDGET_HOLD_ERR" &
 BUDGET_HOLD_PID=$!
 CLIENT_PIDS+=("$BUDGET_HOLD_PID")
 exec 9>"$BUDGET_HOLD_IN"
