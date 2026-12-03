@@ -38,6 +38,10 @@ public final class TelemetryLog: Sendable {
         self.maxBytes = maxBytes
     }
 
+    deinit {
+        close()
+    }
+
     public var currentURL: URL { directory.appending(path: fileName) }
 
     public static func rotatedURL(
@@ -182,8 +186,8 @@ public final class TelemetryLog: Sendable {
         the lines asked for rather than the file sizes. */
     public static func lastLines(
         in directory: URL,
-        fileName: String = TelemetryLog.fileName,
         count: Int,
+        fileName: String = TelemetryLog.fileName,
         keepRotated: Int = defaultKeepRotated
     ) -> [String] {
         var collected: [String] = []

@@ -285,6 +285,25 @@ import Testing
         #expect(!text.contains("BACKLOG.md") || text.contains("never this project's name"))
     }
 
+    /** Whole-line truncation ensures that for every server count (including
+        2-6 servers where the block first crosses `maxLength`), the BACKLOG.md
+        invitation and its privacy clause either appear together or drop together. */
+    @Test func truncationNeverSplitsBacklogPrivacyClauseAcrossServerCounts() {
+        for count in 1...12 {
+            let servers = (0..<count).map { index in
+                status(
+                    phase: .running, port: 3000 + index,
+                    server: "srv-\(index)",
+                    url: "http://srv-\(index).localhost:\(3000 + index)/",
+                    worktree: "feature-branch")
+            }
+            let text = AgentContext.render(list: ServerListResult(servers: servers, trusted: true), harness: .claude) ?? ""
+            #expect(text.count <= AgentContext.maxLength)
+            #expect(text.hasSuffix("</directa-servers>"))
+            #expect(!text.contains("BACKLOG.md") || text.contains("never this project's name"))
+        }
+    }
+
     /** The invitation to file directa friction reaches every session in every
         registered project, and that file lives outside the project. One report
         already named a private project, so the constraint travels with it. */

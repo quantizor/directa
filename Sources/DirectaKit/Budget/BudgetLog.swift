@@ -10,6 +10,14 @@ public enum BudgetLogEvent: String, Codable, Equatable, Sendable {
     case released
 }
 
+/** Structured reason for a reclaim or abandoned wait in `budget.log`. */
+public enum BudgetLogReason: String, Codable, Equatable, Sendable {
+    case daemonStop = "daemon-stop"
+    case disconnect
+    case holderExit = "holder-exit"
+    case restorePrune = "restore-prune"
+}
+
 /** One NDJSON line in `<logsDir>/daemon/budget.log`. Carries wait/hold
     durations, memory and health readings, and queue depth so stalls and
     `--mb` sizing can be audited directly. */
@@ -26,6 +34,7 @@ public struct BudgetLogRecord: TelemetryLine, Codable, Equatable, Sendable {
     public var event: BudgetLogEvent
     public var freeDiskMb: Int?
     public var holdSeconds: Double?
+    public var joinedAncestorPid: Int?
     public var kind: String
     public var label: String
     public var leaseId: String?
@@ -35,7 +44,8 @@ public struct BudgetLogRecord: TelemetryLine, Codable, Equatable, Sendable {
     public var pid: Int
     public var priority: BudgetPriority?
     public var queueDepth: Int?
-    public var reason: String?
+    public var reason: BudgetLogReason?
+    public var requestMb: Int?
     public var time: Date
     public var waitSeconds: Double?
     public var workers: Int?
@@ -49,6 +59,7 @@ public struct BudgetLogRecord: TelemetryLine, Codable, Equatable, Sendable {
         event: BudgetLogEvent,
         freeDiskMb: Int? = nil,
         holdSeconds: Double? = nil,
+        joinedAncestorPid: Int? = nil,
         kind: String,
         label: String,
         leaseId: String? = nil,
@@ -58,7 +69,8 @@ public struct BudgetLogRecord: TelemetryLine, Codable, Equatable, Sendable {
         pid: Int,
         priority: BudgetPriority? = nil,
         queueDepth: Int? = nil,
-        reason: String? = nil,
+        reason: BudgetLogReason? = nil,
+        requestMb: Int? = nil,
         time: Date,
         waitSeconds: Double? = nil,
         workers: Int? = nil
@@ -71,6 +83,7 @@ public struct BudgetLogRecord: TelemetryLine, Codable, Equatable, Sendable {
         self.event = event
         self.freeDiskMb = freeDiskMb
         self.holdSeconds = holdSeconds
+        self.joinedAncestorPid = joinedAncestorPid
         self.kind = kind
         self.label = label
         self.leaseId = leaseId
@@ -81,6 +94,7 @@ public struct BudgetLogRecord: TelemetryLine, Codable, Equatable, Sendable {
         self.priority = priority
         self.queueDepth = queueDepth
         self.reason = reason
+        self.requestMb = requestMb
         self.time = time
         self.waitSeconds = waitSeconds
         self.workers = workers

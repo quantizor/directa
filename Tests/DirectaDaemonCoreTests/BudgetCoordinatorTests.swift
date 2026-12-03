@@ -1270,7 +1270,7 @@ import Testing
 
     private func readBudgetLog(in directory: URL) throws -> [BudgetLogRecord] {
         let lines = TelemetryLog.lastLines(
-            in: directory, fileName: BudgetLogRecord.fileName, count: 100, keepRotated: BudgetLogRecord.keepRotated)
+            in: directory, count: 100, fileName: BudgetLogRecord.fileName, keepRotated: BudgetLogRecord.keepRotated)
         let decoder = JSONCoding.decoder()
         return try lines.map { try decoder.decode(BudgetLogRecord.self, from: Data($0.utf8)) }
     }
@@ -1278,6 +1278,7 @@ import Testing
     @Test func activityLogRecordsAdmitWaitReleaseReclaimAndAbandoned() async throws {
         let dir = try TemporaryTree.directory(named: "budget-log")
         let logDir = dir.appending(path: "logs/daemon")
+        let canonicalDir = canonicalProjectPath(dir.path)
         let start = Date(timeIntervalSince1970: 1_760_000_000)
         let probes = MutableProbes {
             $0.devServerRssMb = 1_000
@@ -1337,38 +1338,181 @@ import Testing
             return
         }
 
+        let fourthConn = UUID()
+        let fourthParams = acquireParams(
+            checkout: dir, holderPid: nil, label: "stopped-waiter", memoryMb: 6_000, pid: 104)
+        let fourthTask = Task {
+            try await coordinator.acquire(
+                params: fourthParams, connectionId: fourthConn, isClosed: { false }, sendEvent: { _ in })
+        }
+        let queuedFourth = try await eventually(within: .seconds(2)) {
+            await coordinator.status().queue.count == 1
+        }
+        #expect(queuedFourth)
+
         probes.state.withLock { $0.now = start.addingTimeInterval(35.75) }
         await coordinator.connectionClosed(secondConn)
         await coordinator.stop()
+        _ = try? await fourthTask.value
 
         let records = try readBudgetLog(in: logDir)
-        #expect(records.map(\.event) == [.admitted, .abandoned, .released, .admitted, .reclaimed])
+        #expect(
+            records
+                == [
+                    BudgetLogRecord(
+                        backfill: false,
+                        budgetMb: 10_000,
+                        checkout: canonicalDir,
+                        devServerRssMb: 1_000,
+                        event: .admitted,
+                        freeDiskMb: 64_000,
+                        kind: "test",
+                        label: "first",
+                        leaseId: first.leaseId,
+                        leasedMb: 8_000,
+                        levelPercent: 58,
+                        memoryMb: 8_000,
+                        pid: 101,
+                        queueDepth: 0,
+                        time: start,
+                        waitSeconds: 0),
+                    BudgetLogRecord(
+                        budgetMb: 10_000,
+                        checkout: canonicalDir,
+                        devServerRssMb: 1_000,
+                        event: .abandoned,
+                        freeDiskMb: 64_000,
+                        kind: "test",
+                        label: "abandoned-run",
+                        leasedMb: 8_000,
+                        levelPercent: 58,
+                        memoryMb: 6_000,
+                        pid: 103,
+                        queueDepth: 1,
+                        reason: .disconnect,
+                        time: start.addingTimeInterval(12.5),
+                        waitSeconds: 7.5),
+                    BudgetLogRecord(
+                        backfill: false,
+                        checkout: canonicalDir,
+                        event: .released,
+                        holdSeconds: 20.25,
+                        kind: "test",
+                        label: "first",
+                        leaseId: first.leaseId,
+                        leasedMb: 0,
+                        memoryMb: 8_000,
+                        pid: 101,
+                        queueDepth: 1,
+                        time: start.addingTimeInterval(20.25)),
+                    BudgetLogRecord(
+                        backfill: false,
+                        budgetMb: 10_000,
+                        checkout: canonicalDir,
+                        devServerRssMb: 1_000,
+                        event: .admitted,
+                        freeDiskMb: 64_000,
+                        kind: "test",
+                        label: "second",
+                        leaseId: second.leaseId,
+                        leasedMb: 6_000,
+                        levelPercent: 58,
+                        memoryMb: 6_000,
+                        pid: 102,
+                        queueDepth: 0,
+                        time: start.addingTimeInterval(20.25),
+                        waitSeconds: 15.25),
+                    BudgetLogRecord(
+                        backfill: false,
+                        checkout: canonicalDir,
+                        event: .reclaimed,
+                        holdSeconds: 15.5,
+                        kind: "test",
+                        label: "second",
+                        leaseId: second.leaseId,
+                        leasedMb: 0,
+                        memoryMb: 6_000,
+                        pid: 102,
+                        queueDepth: 1,
+                        reason: .disconnect,
+                        time: start.addingTimeInterval(35.75)),
+                    BudgetLogRecord(
+                        backfill: false,
+                        budgetMb: 10_000,
+                        checkout: canonicalDir,
+                        devServerRssMb: 1_000,
+                        event: .admitted,
+                        freeDiskMb: 64_000,
+                        kind: "test",
+                        label: "stopped-waiter",
+                        leaseId: records[5].leaseId,
+                        leasedMb: 6_000,
+                        levelPercent: 58,
+                        memoryMb: 6_000,
+                        pid: 104,
+                        queueDepth: 0,
+                        time: start.addingTimeInterval(35.75),
+                        waitSeconds: 15.5),
+                ])
+    }
 
-        #expect(records[0].leaseId == first.leaseId)
-        #expect(records[0].budgetMb == 10_000)
-        #expect(records[0].devServerRssMb == 1_000)
-        #expect(records[0].freeDiskMb == 64_000)
-        #expect(records[0].levelPercent == 58)
-        #expect(records[0].leasedMb == 8_000)
-        #expect(records[0].memoryMb == 8_000)
-        #expect(records[0].waitSeconds == 0)
+    @Test func activityLogRecordsDaemonStopAbandonAndRestorePrune() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-log-stop-prune")
+        let logDir = dir.appending(path: "logs/daemon")
+        let start = Date(timeIntervalSince1970: 1_760_002_000)
+        let probes = MutableProbes { $0.now = start }
+        let log = TelemetryLog(
+            directory: logDir,
+            fileName: BudgetLogRecord.fileName,
+            keepRotated: BudgetLogRecord.keepRotated,
+            maxBytes: BudgetLogRecord.maxBytes)
+        let coordinator = BudgetCoordinator(
+            configFile: dir.appending(path: "budget.json"),
+            leasesFile: dir.appending(path: "budget-leases.json"),
+            log: log,
+            overrideMb: 10_000,
+            probes: probes.makeProbes())
 
-        #expect(records[1].label == "abandoned-run")
-        #expect(records[1].reason == "disconnect")
-        #expect(records[1].waitSeconds == 7.5)
+        let firstConn = UUID()
+        _ = try await admit(
+            coordinator,
+            acquireParams(checkout: dir, holderPid: nil, label: "holder", memoryMb: 8_000, pid: 201),
+            connectionId: firstConn)
 
-        #expect(records[2].leaseId == first.leaseId)
-        #expect(records[2].holdSeconds == 20.25)
-        #expect(records[2].leasedMb == 0)
+        let waiterTask = Task {
+            try await coordinator.acquire(
+                params: acquireParams(checkout: dir, holderPid: nil, label: "queued", memoryMb: 6_000, pid: 202),
+                connectionId: UUID(), isClosed: { false }, sendEvent: { _ in })
+        }
+        let queued = try await eventually(within: .seconds(2)) {
+            await coordinator.status().queue.count == 1
+        }
+        #expect(queued)
 
-        #expect(records[3].leaseId == second.leaseId)
-        #expect(records[3].waitSeconds == 15.25)
-        #expect(records[3].leasedMb == 6_000)
+        probes.state.withLock { $0.now = start.addingTimeInterval(8) }
+        await coordinator.stop()
+        #expect(try await waiterTask.value == .disconnected)
 
-        #expect(records[4].leaseId == second.leaseId)
-        #expect(records[4].reason == "disconnect")
-        #expect(records[4].holdSeconds == 15.5)
-        #expect(records[4].leasedMb == 0)
+        let nextLog = TelemetryLog(
+            directory: logDir,
+            fileName: BudgetLogRecord.fileName,
+            keepRotated: BudgetLogRecord.keepRotated,
+            maxBytes: BudgetLogRecord.maxBytes)
+        let next = BudgetCoordinator(
+            configFile: dir.appending(path: "budget.json"),
+            leasesFile: dir.appending(path: "budget-leases.json"),
+            log: nextLog,
+            overrideMb: 10_000,
+            probes: probes.makeProbes())
+        await next.restore()
+        await next.stop()
+
+        let records = try readBudgetLog(in: logDir)
+        #expect(records.map(\.event) == [.admitted, .abandoned, .reclaimed])
+        #expect(records[1].reason == .daemonStop)
+        #expect(records[1].waitSeconds == 8)
+        #expect(records[2].reason == .restorePrune)
+        #expect(records[2].holdSeconds == nil)
     }
 
     @Test func activityLogRecordsJoinedAncestorAdoptedAndHolderExit() async throws {
@@ -1439,10 +1583,11 @@ import Testing
 
         let records = try readBudgetLog(in: logDir)
         #expect(records.map(\.event) == [.admitted, .joinedAncestor, .adopted, .reclaimed])
-        #expect(records[1].reason == "ancestor-\(holder.pid)")
+        #expect(records[1].joinedAncestorPid == Int(holder.pid))
+        #expect(records[1].requestMb == 2_000)
         #expect(records[1].memoryMb == 0)
         #expect(records[2].leaseId == parent.leaseId)
-        #expect(records[3].reason == "holder-exit")
+        #expect(records[3].reason == .holderExit)
         #expect(records[3].holdSeconds == 42)
     }
 }

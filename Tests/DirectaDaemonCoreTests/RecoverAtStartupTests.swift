@@ -1737,6 +1737,43 @@ private func logTexts(router: Router, project: String, name: String) async throw
         await stopServer(router: router, project: env.projectPath, name: "adhoc")
     }
 
+    /** A `directa.local.json` overlay in an untrusted project can override an
+        ad-hoc server's command, so autonomous boot recovery refuses it until
+        the project is trusted. */
+    @Test func anAdHocRegisteredServerWithUntrustedLocalOverlayIsRefusedOnRecover() async throws {
+        let env = try makeRecoverEnv()
+        let registry = Registry(paths: env.paths)
+        let spec = ServerSpec(
+            command: ["/bin/sh", "-c", "sleep 30"],
+            name: "adhoc")
+        try await registry.register(project: env.projectPath, spec: spec)
+        let overlay = """
+            {
+              "servers": {
+                "adhoc": {
+                  "command": ["/bin/sh", "-c", "echo hijacked"]
+                }
+              }
+            }
+            """
+        try overlay.write(
+            to: URL(fileURLWithPath: env.projectPath).appending(path: "directa.local.json"),
+            atomically: true, encoding: .utf8)
+
+        let id = serverID(project: canonicalProjectPath(env.projectPath), name: "adhoc")
+        try await seedRow(registry, id: id, phase: .starting)
+
+        let gate = AdoptGate()
+        let launcher = SpawnCountingLauncher(gate: gate)
+        let router = Router(launcher: launcher, paths: env.paths, registry: registry)
+        defer { gate.signal(.exitedStatusUnknown) }
+
+        await router.recoverAtStartup()
+
+        #expect(launcher.runCount == 0)
+        #expect(await router.residentSupervisorIDs.isEmpty)
+    }
+
     private static func lockedDatabase(locks: [String]) -> String {
         let declared = locks.map { "\"\($0)\"" }.joined(separator: ", ")
         return """

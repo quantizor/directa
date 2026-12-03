@@ -183,9 +183,9 @@ public struct DirectaPaths: Sendable {
 
     public var eventsFile: URL { dataDir.appending(path: "events.log") }
 
-    /** The daemon's own diagnostics: telemetry.log and its rotations. The
-        name has no hash suffix, so `isProjectLogDirName` never mistakes it
-        for a project's log directory. */
+    /** The daemon's own diagnostics: `telemetry.log`, `budget.log`, their
+        rotations, and `incidents/`. The name has no hash suffix, so
+        `isProjectLogDirName` never mistakes it for a project's log directory. */
     public var daemonTelemetryDir: URL { logsDir.appending(path: "daemon") }
 
     /** One file per daemon boot describing how the previous run ended. */
