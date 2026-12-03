@@ -696,7 +696,7 @@ enum BudgetCommandErrors {
 
 /** Spawns a child command with `posix_spawn` (`POSIX_SPAWN_SETSIGDEF` so
     `SIG_IGN` in the wrapper is never inherited by the child) and awaits exit
-    off the Swift cooperative pool via `DispatchSource.makeProcessSource`. */
+    off the Swift cooperative pool on a dedicated thread blocked in `waitpid`. */
 enum BudgetChildRunner {
     static func run(_ command: [String], cwd: String, environment: [String: String]) async -> Int32 {
         var actions: posix_spawn_file_actions_t?
@@ -740,14 +740,17 @@ enum BudgetChildRunner {
             return 1
         }
 
+        let liveChild = OSAllocatedUnfairLock<pid_t?>(initialState: childPid)
         let signalQueue = DispatchQueue(label: "dev.quantizor.directa.budget.child")
         let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: signalQueue)
         termSource.setEventHandler {
-            _ = kill(childPid, SIGTERM)
+            liveChild.withLock { pid in
+                if let pid { _ = kill(pid, SIGTERM) }
+            }
         }
         termSource.resume()
 
-        let exitStatus = await waitForChildExit(pid: childPid, queue: signalQueue)
+        let exitStatus = await waitForChildExit(pid: childPid, liveChild: liveChild)
 
         termSource.cancel()
         signal(SIGINT, previousSigInt)
@@ -755,45 +758,24 @@ enum BudgetChildRunner {
         return exitStatus
     }
 
-    /** Suspends until `pid` exits without blocking any cooperative-pool thread. */
-    private static func waitForChildExit(pid: pid_t, queue: DispatchQueue) async -> Int32 {
+    /** Suspends until `pid` exits without blocking any cooperative-pool
+        thread: a dedicated thread blocks in `waitpid`, which reaps the child
+        however late the kernel makes it waitable (a kqueue exit event can
+        fire before it is), then clears `liveChild` under the lock the
+        SIGTERM forward holds, so no forward reaches a reused pid. */
+    private static func waitForChildExit(
+        pid: pid_t, liveChild: OSAllocatedUnfairLock<pid_t?>
+    ) async -> Int32 {
         await withCheckedContinuation { continuation in
-            let settled = OSAllocatedUnfairLock(initialState: false)
-            let finish: @Sendable (Int32) -> Void = { rawStatus in
-                let first = settled.withLock { done -> Bool in
-                    if done { return false }
-                    done = true
-                    return true
-                }
-                guard first else { return }
-                continuation.resume(returning: decodeWaitStatus(rawStatus))
-            }
-
-            let source = DispatchSource.makeProcessSource(
-                identifier: pid, eventMask: .exit, queue: queue)
-            source.setEventHandler {
+            let thread = Thread {
                 var status: Int32 = 0
-                let waited = waitpid(pid, &status, WNOHANG)
-                if waited == pid {
-                    source.cancel()
-                    finish(status)
-                }
+                var waited = waitpid(pid, &status, 0)
+                while waited < 0, errno == EINTR { waited = waitpid(pid, &status, 0) }
+                liveChild.withLock { $0 = nil }
+                continuation.resume(returning: waited == pid ? decodeWaitStatus(status) : 0)
             }
-            source.resume()
-
-            /** Reap immediately if the child exited before `source.resume()`
-                installed the kqueue filter. */
-            queue.async {
-                var status: Int32 = 0
-                let waited = waitpid(pid, &status, WNOHANG)
-                if waited == pid {
-                    source.cancel()
-                    finish(status)
-                } else if waited < 0, errno == ECHILD {
-                    source.cancel()
-                    finish(0)
-                }
-            }
+            thread.name = "dev.quantizor.directa.budget.child.wait"
+            thread.start()
         }
     }
 
