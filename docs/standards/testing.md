@@ -54,6 +54,15 @@ Measure with `SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH=<the Makefile's TES
 - Tests/DirectaTestSupport/OffPool.swift is the one home for a test's work that blocks its thread (offPool) and for running a setup process (TestProcess): a test body runs on the same cooperative pool as every parallel suite and the daemon code under test, so a process wait, semaphore, pipe read, or sleep-poll there goes through offPool, and a gate a test holds a job on opens however the test's wait ends.
 - The same holds for TestSupport.swift's gates (Latch, SpawnGate, AdoptGate), which open synchronously so a test opens each in a `defer` declared after the `async let` or Task that waits on it: a scope unwinds in reverse order, so a defer declared earlier runs after the implicit await and a failed `#require` hangs the whole run.
 
+## Writing a process or daemon test
+
+- A test that asserts a refusal or an empty answer sits beside a positive control on the same input shape, because a function that refuses everything passes the refusal alone (ProcessTreeTests pairs `narrowed`'s refusals with the runner's own pid, and each lineage and stranger-root refusal with a seed or identity that does answer).
+- A test that asserts a trapping conversion is refused passes by returning; a regression crashes the whole bundle (helper exit 139) rather than failing one case.
+- A session-sweep test spawns its root with `spawnBare(..., flags: POSIX_SPAWN_SETSID)`, which matches the launcher's `createSession`, and first requires that the root leads its session. Foundation's `Process` starts a new process group but no session, so the sweep's own-session guard refuses its child, and the test passes without reaching the sweep.
+- A test that reads a fixture server's `out` lines from the structured log leaves out the fixture's own lines (its `listening on` line and its heartbeats, which reach the log in blocks or not at all because its stdout is a spool file).
+- A test that writes to an adopted spool with no usable recorded position (a spool replaced during the handoff) keeps writing until a line shows in the log: the adopting daemon's tailer starts at the spool's end on its first drain, which can land after a single write.
+- A test that leaves a server for a Router to supervise ends the process and waits until every Router involved reports the server `crashed` or `stopped`, so no state write lands in the test's tree after the test returns.
+
 ## fixture-server modes
 
 Sources/fixture-server is the test double for a real dev server. Modes compose:
