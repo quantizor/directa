@@ -4,7 +4,7 @@ Version and changelog for GitHub releases. This repo is a Swift product: the roo
 
 ## Workflow
 
-With a user-facing change, run `npm run changeset` (or `npx changeset`) and pick patch / minor / major. The body is changelog text for someone using directa: what changed for them, no internals, and a term of art gets a short plain-English gloss on first use. Keep it lean: one short paragraph per change a user would notice, leading with the measured improvement (before and after figures, with the conditions they were measured under) wherever one exists. Cut mechanism, internal-only fixes, and any claim not measured or observed; a figure comes from a recorded measurement, never an estimate.
+With a user-facing change, run `npm run changeset` (or `npx changeset`) and pick patch / minor / major. The body is changelog text for someone using directa: what changed for them, no internals, and a term of art gets a short plain-English gloss on first use. Keep it lean: one short paragraph per change a user would notice, leading with the measured improvement (the average percent change and the conditions it was measured under, never absolute timings) wherever one exists. Cut mechanism, internal-only fixes, and any claim not measured or observed; a figure comes from a measurement recorded against the merge base, never an estimate.
 
 `npm run version` also syncs `Sources/DirectaKit/Model/Models.swift` (`DirectaVersion.version`) from `package.json` so `directa --version` and the app bundle stay aligned.
 
