@@ -58,8 +58,8 @@ After uploading, it dispatches `Bump Homebrew cask`, which injects the release's
 ## Homebrew cask gate (scripts/smoke-cask.sh)
 
 - Default tier is non-destructive: a throwaway local tap via `brew tap-new --no-git`, the cask rewritten to a local `file://` DMG with its real checksum, then style/audit/info/dry-run/fetch, then untap.
-- `DIRECTA_CASK_DESTRUCTIVE=1 scripts/smoke-cask.sh --install` runs a real `brew install --cask` into a temp `--appdir` and asserts the Caskroom backlink resolves to the app and the CLI symlink lands in brew's bin. Its uninstall runs the real `directa uninstall --agent-only`, so it quits and unregisters a running app's agent (recoverable).
-- The gate skips the strict `--new-cask` audit, which needs a notarized image.
+- `DIRECTA_CASK_DESTRUCTIVE=1 scripts/smoke-cask.sh --install` runs a real `brew install --cask` into a temp `--appdir` and asserts the Caskroom backlink resolves to the app and the CLI symlink lands in brew's bin. Its uninstall runs the real `directa uninstall --agent-only`, so it quits and unregisters a running app's agent (recoverable at the app's next launch). It refuses to run when a directa cask is already installed, never installs to the real /Applications (smoke.sh and smoke-launchd.sh cover behavior at the real path), and leaves nothing behind.
+- The gate skips the strict `--new-cask` audit (a `gktool` signing scan and minimum-OS enforcement), which passes only on a Developer ID signed, notarized DMG; nothing runs it automatically, so run it by hand against one.
 
 ## make install
 

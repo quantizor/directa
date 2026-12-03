@@ -4,7 +4,7 @@ directa is a personal tool first; issues and patches are welcome all the same. R
 
 ## Swift temp folder cleanup
 
-The Swift compiler driver leaves a small temporary folder in your user temp directory on every build and never removes it ([swiftlang/swift-driver#1720](https://github.com/swiftlang/swift-driver/issues/1720)), so thousands pile up on a busy machine. `scripts/sweep-swift-temp.sh` removes only those leftovers (its header lists exactly which folders qualify), and `make build` and `make test` run it first. To also run it on every commit, enable the versioned hooks once per clone:
+The Swift compiler driver leaves a small temporary folder in your user temp directory on every build and never removes it ([swiftlang/swift-driver#1720](https://github.com/swiftlang/swift-driver/issues/1720)), so thousands pile up on a busy machine. `scripts/sweep-swift-temp.sh` removes only those leftovers (which folders qualify: docs/architecture.md, Commands), and `make build` and `make test` run it first. To also run it on every commit, enable the versioned hooks once per clone:
 
 ```sh
 git config core.hooksPath .githooks
