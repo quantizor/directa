@@ -5,12 +5,12 @@ import Dispatch
 import Foundation
 import os
 
-/** Machine-wide memory and CPU budget commands (`directa budget run|status|set`). */
+/** Machine-wide memory and CPU budget commands (`directa budget run|hold|status|set`). */
 struct BudgetCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "budget",
         abstract: "Coordinate heavy commands under a machine-wide memory and CPU budget.",
-        subcommands: [BudgetRun.self, BudgetStatus.self, BudgetSet.self],
+        subcommands: [BudgetRun.self, BudgetHold.self, BudgetStatus.self, BudgetSet.self],
         defaultSubcommand: BudgetStatus.self
     )
 }
@@ -288,6 +288,211 @@ struct BudgetRun: AsyncParsableCommand {
                     "\(BudgetPolicy.waitLinePrefix) \(error.localizedDescription); running without a budget lease"
                 )
             }
+        }
+    }
+}
+
+/** Acquires a machine budget lease, prints its grant to stdout, and holds the
+    socket open until stdin reaches EOF or SIGINT/SIGTERM arrives. Designed for
+    multi-command shell scripts and programmatic runners (Node, Python, Vitest)
+    that want a socket-bound lease without wrapping a single command. */
+struct BudgetHold: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "hold",
+        abstract: "Acquire a machine budget lease and hold it until stdin closes or SIGTERM."
+    )
+
+    @OptionGroup var global: GlobalOptions
+
+    @Option(name: .customLong("mb"), help: "Estimated peak memory in MB (1..1048576).")
+    var memoryMb: Int
+
+    @Option(name: .customLong("kind"), help: "Workload kind (e.g. test, typecheck, build).")
+    var kind = "run"
+
+    @Option(name: .customLong("label"), help: "Human label for status and wait lines.")
+    var label = "hold"
+
+    @Option(name: .customLong("checkout"), help: "Checkout directory for status and wait lines.")
+    var checkout: String?
+
+    @Option(name: .customLong("pid"), help: "Owner PID to record on the lease (defaults to this process).")
+    var ownerPid: Int?
+
+    @Option(name: .customLong("workers-min"), help: "Minimum workers when scaling.")
+    var workersMin: Int?
+
+    @Option(name: .customLong("workers-max"), help: "Maximum workers when scaling.")
+    var workersMax: Int?
+
+    @Option(name: .customLong("extra-mb"), help: "Extra MB per worker above --workers-min.")
+    var extraMb: Int?
+
+    static func usageError(
+        memoryMb: Int,
+        kind: String,
+        label: String,
+        ownerPid: Int?,
+        workersMin: Int?,
+        workersMax: Int?,
+        extraMb: Int?
+    ) -> WireError? {
+        let scaleResult = BudgetRun.parseScale(
+            workersMin: workersMin, workersMax: workersMax, extraMb: extraMb)
+        let scale: BudgetWorkerScale?
+        switch scaleResult {
+        case .success(let value):
+            scale = value
+        case .failure(let error):
+            return error
+        }
+        let params = BudgetAcquireParams(
+            checkout: "/",
+            kind: kind,
+            label: label,
+            memoryMb: memoryMb,
+            pid: ownerPid ?? 1,
+            scale: scale)
+        return params.refusal()
+    }
+
+    static func formatHumanGrant(_ result: BudgetAcquireResult) -> String {
+        var lines = ["\(BudgetPolicy.leaseEnvironmentKey)=\(result.leaseId)"]
+        if let workers = result.workers {
+            lines.append("\(BudgetPolicy.workersEnvironmentKey)=\(workers)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    func run() async throws {
+        if let error = Self.usageError(
+            memoryMb: memoryMb,
+            kind: kind,
+            label: label,
+            ownerPid: ownerPid,
+            workersMin: workersMin,
+            workersMax: workersMax,
+            extraMb: extraMb)
+        {
+            CLIRunner.fail(error, json: global.json)
+        }
+        let scale = try BudgetRun.parseScale(
+            workersMin: workersMin, workersMax: workersMax, extraMb: extraMb
+        ).get()
+        let callerCwd = FileManager.default.currentDirectoryPath
+        guard callerCwd.hasPrefix("/") else {
+            CLIRunner.fail(GlobalOptions.goneWorkingDirectory, json: global.json)
+        }
+        let inherited = ProcessInfo.processInfo.environment
+
+        if BudgetPolicy.shouldBypass(environment: inherited) {
+            let inheritedLease = inherited[BudgetPolicy.leaseEnvironmentKey]
+            let synthetic = BudgetAcquireResult(
+                backfill: false,
+                budgetMb: 0,
+                leaseId: (inheritedLease?.isEmpty == false ? inheritedLease! : "bypass"),
+                memoryMb: 0,
+                workers: scale?.minWorkers)
+            Self.emitGrant(synthetic, json: global.json)
+            await BudgetHoldWaiter.waitUntilReleased()
+            return
+        }
+
+        let resolvedCheckout = canonicalProjectPath(checkout ?? callerCwd)
+        let params = BudgetAcquireParams(
+            checkout: resolvedCheckout,
+            kind: kind,
+            label: label,
+            memoryMb: memoryMb,
+            pid: ownerPid ?? Int(getpid()),
+            scale: scale)
+
+        let outcome = await BudgetRun.acquireWithFallback(
+            params: params,
+            bootstrap: !global.noBootstrap && !DirectaPaths.hasEnvironmentOverride(inherited),
+            socketPath: DirectaPaths.fromEnvironment(inherited).socketPath,
+            note: { CLIRunner.note($0) })
+
+        switch outcome {
+        case .leased(let client, let result):
+            if let ancestorPid = result.joinedAncestorPid {
+                CLIRunner.note(
+                    "\(BudgetPolicy.waitLinePrefix) warning: joined ancestor lease (pid \(ancestorPid)) because \(BudgetPolicy.leaseEnvironmentKey) did not reach this process."
+                )
+            }
+            Self.emitGrant(result, json: global.json)
+            await BudgetHoldWaiter.waitUntilReleased()
+            if result.joinedAncestorPid == nil {
+                _ = try? await client.request(
+                    .budgetRelease,
+                    params: BudgetReleaseParams(leaseId: result.leaseId),
+                    expecting: WireEmpty.self,
+                    responseTimeoutSeconds: 2)
+            }
+            await client.close()
+
+        case .fallback(let reason):
+            CLIRunner.note(reason)
+            let synthetic = BudgetAcquireResult(
+                backfill: false,
+                budgetMb: 0,
+                leaseId: "fallback",
+                memoryMb: 0,
+                workers: scale?.minWorkers)
+            Self.emitGrant(synthetic, json: global.json)
+            await BudgetHoldWaiter.waitUntilReleased()
+        }
+    }
+
+    private static func emitGrant(_ result: BudgetAcquireResult, json: Bool) {
+        CLIRunner.emit(result, json: json) { Self.formatHumanGrant($0) }
+        fflush(stdout)
+    }
+}
+
+/** Suspends off the cooperative pool until `stdin` reaches EOF or `SIGINT`/
+    `SIGTERM` arrives, so a parent process that crashes or closes the pipe
+    releases its `directa budget hold` lease immediately. */
+enum BudgetHoldWaiter {
+    static func waitUntilReleased(inputFd: Int32 = STDIN_FILENO) async {
+        await withCheckedContinuation { continuation in
+            let queue = DispatchQueue(label: "dev.quantizor.directa.budget.hold")
+            let settled = OSAllocatedUnfairLock(initialState: false)
+            let previousSigInt = signal(SIGINT, SIG_IGN)
+            let previousSigTerm = signal(SIGTERM, SIG_IGN)
+
+            let intSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: queue)
+            let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: queue)
+            let readSource = DispatchSource.makeReadSource(fileDescriptor: inputFd, queue: queue)
+
+            let finish: @Sendable () -> Void = {
+                let first = settled.withLock { done -> Bool in
+                    if done { return false }
+                    done = true
+                    return true
+                }
+                guard first else { return }
+                readSource.cancel()
+                intSource.cancel()
+                termSource.cancel()
+                signal(SIGINT, previousSigInt)
+                signal(SIGTERM, previousSigTerm)
+                continuation.resume()
+            }
+
+            intSource.setEventHandler { finish() }
+            termSource.setEventHandler { finish() }
+            readSource.setEventHandler {
+                var scratch = [UInt8](repeating: 0, count: 256)
+                let n = Darwin.read(inputFd, &scratch, scratch.count)
+                if n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN) {
+                    finish()
+                }
+            }
+
+            intSource.resume()
+            termSource.resume()
+            readSource.resume()
         }
     }
 }

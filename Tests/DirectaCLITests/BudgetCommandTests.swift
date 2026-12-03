@@ -109,4 +109,51 @@ import Testing
         // Terminated by SIGKILL (9) -> 128 + 9 = 137
         #expect(BudgetChildRunner.decodeWaitStatus(SIGKILL) == 137)
     }
+
+    @Test func budgetHoldParsesOptionsFormatsGrantAndReleasesOnInputEOF() async throws {
+        let cmd = try BudgetHold.parse([
+            "--mb", "4096",
+            "--kind", "vitest",
+            "--label", "unit suite",
+            "--pid", "12345",
+            "--workers-min", "2",
+            "--workers-max", "6",
+            "--extra-mb", "800",
+            "--json",
+        ])
+        #expect(cmd.memoryMb == 4_096)
+        #expect(cmd.kind == "vitest")
+        #expect(cmd.label == "unit suite")
+        #expect(cmd.ownerPid == 12_345)
+        #expect(cmd.global.json)
+        #expect(
+            BudgetHold.usageError(
+                memoryMb: cmd.memoryMb,
+                kind: cmd.kind,
+                label: cmd.label,
+                ownerPid: cmd.ownerPid,
+                workersMin: cmd.workersMin,
+                workersMax: cmd.workersMax,
+                extraMb: cmd.extraMb) == nil)
+        #expect(
+            BudgetHold.usageError(
+                memoryMb: 1_000, kind: "run", label: "x", ownerPid: 0,
+                workersMin: nil, workersMax: nil, extraMb: nil)?.code == .usage)
+
+        let grant = BudgetAcquireResult(
+            backfill: false, budgetMb: 24_576, leaseId: "lease-9", memoryMb: 4_096, workers: 4)
+        #expect(
+            BudgetHold.formatHumanGrant(grant)
+                == "DIRECTA_BUDGET_LEASE=lease-9\nDIRECTA_BUDGET_WORKERS=4")
+
+        // Prove BudgetHoldWaiter suspends until the input pipe reaches EOF without blocking the pool.
+        let pipe = Pipe()
+        let readFd = pipe.fileHandleForReading.fileDescriptor
+        let writeHandle = pipe.fileHandleForWriting
+        let holdTask = Task {
+            await BudgetHoldWaiter.waitUntilReleased(inputFd: readFd)
+        }
+        try writeHandle.close()
+        await holdTask.value
+    }
 }
