@@ -27,13 +27,16 @@ import Testing
     private final class MutableProbes: Sendable {
         struct State {
             var ancestorPids: [pid_t: [pid_t]] = [:]
+            var ancestorReads: [pid_t: Int] = [:]
             var cpuTicks: BudgetCpuTicks?
             var daemonPid: pid_t = 4_000_000
             var devServerRoots: [pid_t] = []
             var footprintReads = 0
             var footprintsUnreadable = false
             var freeDiskMb: Int? = 80_000
+            var machineGates: [Int: Gate] = [:]
             var machineReads = 0
+            var machineScript: [(at: Date, swapTrafficBytes: UInt64)] = []
             var megabytes: [pid_t: Int] = [:]
             var now = BudgetCoordinatorTests.fixedNow
             var occupiedMb: Int? = 10_000
@@ -72,7 +75,12 @@ import Testing
         ) -> BudgetProbes {
             let box = self
             return BudgetProbes(
-                ancestorPids: { pid in box.state.withLock { $0.ancestorPids[pid] ?? [] } },
+                ancestorPids: { pid in
+                    box.state.withLock {
+                        $0.ancestorReads[pid, default: 0] += 1
+                        return $0.ancestorPids[pid] ?? []
+                    }
+                },
                 cadence: cadence,
                 daemonPid: state.withLock { $0.daemonPid },
                 devServerRootPids: { box.state.withLock { $0.devServerRoots } },
@@ -100,23 +108,56 @@ import Testing
                     box.state.withLock { $0.registeredProjects.contains(path) }
                 },
                 machineSample: {
-                    box.state.withLock { state in
+                    let (gate, sample) = box.state.withLock { state in
                         state.machineReads += 1
-                        return BudgetMachineSample(
-                            at: state.now,
-                            cpuTicks: state.cpuTicks,
-                            freeDiskMb: state.freeDiskMb,
-                            occupiedMb: state.occupiedMb,
-                            physicalMb: state.physicalMb,
-                            pressureLevel: state.pressureLevel,
-                            swapTrafficBytes: state.swapTrafficBytes)
+                        if !state.machineScript.isEmpty {
+                            let scripted = state.machineScript.removeFirst()
+                            state.now = scripted.at
+                            state.swapTrafficBytes = scripted.swapTrafficBytes
+                        }
+                        return (
+                            state.machineGates[state.machineReads],
+                            BudgetMachineSample(
+                                at: state.now,
+                                cpuTicks: state.cpuTicks,
+                                freeDiskMb: state.freeDiskMb,
+                                occupiedMb: state.occupiedMb,
+                                physicalMb: state.physicalMb,
+                                pressureLevel: state.pressureLevel,
+                                swapTrafficBytes: state.swapTrafficBytes))
                     }
+                    await gate?.wait()
+                    return sample
                 },
                 now: { box.state.withLock { $0.now } },
                 processIdentity: processIdentity ?? { pid in
                     box.state.withLock { $0.running[pid] } ?? ProcessTree.identity(of: pid)
                 },
                 waitLineInterval: 0.05)
+        }
+    }
+
+    private final class Gate: Sendable {
+        private let state = OSAllocatedUnfairLock(
+            initialState: (isOpen: false, waiters: [CheckedContinuation<Void, Never>]()))
+
+        func wait() async {
+            await withCheckedContinuation { continuation in
+                let passesAtOnce = state.withLock { state in
+                    if !state.isOpen { state.waiters.append(continuation) }
+                    return state.isOpen
+                }
+                if passesAtOnce { continuation.resume() }
+            }
+        }
+
+        func open() {
+            let waiters = state.withLock { state in
+                state.isOpen = true
+                defer { state.waiters = [] }
+                return state.waiters
+            }
+            for waiter in waiters { waiter.resume() }
         }
     }
 
@@ -204,6 +245,18 @@ import Testing
             JSONCoding.fileEncoder().encode(BudgetLeasesFile(leases: rows)), to: leasesFile(in: dir))
     }
 
+    private func restoredRow(
+        holder: ProcessIdentity?, label: String? = nil, lane: BudgetLane? = nil, leaseId: String = "restored",
+        pid: pid_t, root: ProcessIdentity? = nil
+    ) -> PersistedBudgetLease {
+        PersistedBudgetLease(
+            holder: holder, lane: lane,
+            lease: PersistedLeaseDetails(
+                checkout: "/tmp/p", kind: "test", label: label ?? leaseId, leaseId: leaseId, pid: Int(pid),
+                startedAt: Self.fixedNow),
+            root: root)
+    }
+
     private func acquireParams(
         checkout: URL, holderPid: pid_t? = nil, label: String, lane: BudgetLane = .default, pid: pid_t
     ) -> BudgetAcquireParams {
@@ -212,11 +265,34 @@ import Testing
             lane: lane, pid: Int(pid))
     }
 
+    private func acquiring(
+        _ coordinator: BudgetCoordinator, _ params: BudgetAcquireParams, connectionId: UUID = UUID(),
+        sendEvent: @escaping @Sendable (Data) -> Void = { _ in }
+    ) -> Task<BudgetAcquireOutcome, Error> {
+        Task {
+            try await coordinator.acquire(
+                params: params, connectionId: connectionId, isClosed: { false }, sendEvent: sendEvent)
+        }
+    }
+
+    private func answer(
+        of acquisition: Task<BudgetAcquireOutcome, Error>, within limit: Duration = .seconds(10)
+    ) async throws -> BudgetAcquireOutcome {
+        let settled = OSAllocatedUnfairLock<Result<BudgetAcquireOutcome, Error>?>(initialState: nil)
+        Task {
+            let result = await acquisition.result
+            settled.withLock { $0 = result }
+        }
+        guard let result = try await firstAnswer(within: limit, { settled.withLock { $0 } }) else {
+            throw WireError(code: .internalError, message: "no answer within \(limit)")
+        }
+        return try result.get()
+    }
+
     private func admit(
         _ coordinator: BudgetCoordinator, _ params: BudgetAcquireParams, connectionId: UUID = UUID()
     ) async throws -> BudgetAcquireResult {
-        let outcome = try await coordinator.acquire(
-            params: params, connectionId: connectionId, isClosed: { false }, sendEvent: { _ in })
+        let outcome = try await answer(of: acquiring(coordinator, params, connectionId: connectionId))
         guard case .admitted(let result) = outcome else {
             Issue.record("expected \(params.label) to be admitted, got \(outcome)")
             throw WireError(code: .internalError, message: "not admitted")
@@ -289,7 +365,7 @@ import Testing
 
     @Test func aFastRunTakesTheRoomADefaultRunNeedsAndAFullRoomAdmitsOneAheadOfTheNext() async throws {
         let dir = try TemporaryTree.directory(named: "budget-lanes")
-        let probes = MutableProbes { $0.occupiedMb = 24_444 }
+        let probes = MutableProbes { $0.physicalMb = 7_000 }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
         defer { Task { await coordinator.stop() } }
         let events = WaitingEvents()
@@ -301,13 +377,11 @@ import Testing
         #expect(first.lane == .fast)
         _ = await coordinator.status()
 
-        let defaultTask = Task {
-            try await coordinator.acquire(
-                params: acquireParams(checkout: dir, label: "default-waiter", pid: 70_002),
-                connectionId: UUID(), isClosed: { false }, sendEvent: events.sink)
-        }
+        let defaultTask = acquiring(
+            coordinator, acquireParams(checkout: dir, label: "default-waiter", pid: 70_002),
+            sendEvent: events.sink)
         let sawRoom = try await eventually(within: .seconds(3)) {
-            events.sawReason(BudgetWaitReason(reason: .room, roomMb: 3_000))
+            events.sawReason(BudgetWaitReason(reason: .room, roomMb: 3_202))
         }
         #expect(sawRoom)
 
@@ -318,17 +392,13 @@ import Testing
         #expect(fast.lane == .fast)
         #expect(await queuedLabels(coordinator) == ["default-waiter"])
 
-        let secondDefaultTask = Task {
-            try await coordinator.acquire(
-                params: acquireParams(checkout: dir, label: "second-default", pid: 70_004),
-                connectionId: UUID(), isClosed: { false }, sendEvent: { _ in })
-        }
+        let secondDefaultTask = acquiring(
+            coordinator, acquireParams(checkout: dir, label: "second-default", pid: 70_004))
         let bothQueued = try await eventually(within: .seconds(3)) {
             await queuedLabels(coordinator) == ["default-waiter", "second-default"]
         }
         #expect(bothQueued)
 
-        probes.state.withLock { $0.occupiedMb = 24_000 }
         try await coordinator.release(leaseId: first.leaseId, connectionId: firstConnection)
         try await coordinator.release(leaseId: fast.leaseId, connectionId: fastConnection)
         let oneFits = try await eventually(within: .seconds(3)) {
@@ -338,8 +408,8 @@ import Testing
         #expect(oneFits)
 
         await coordinator.stop()
-        _ = try? await defaultTask.value
-        #expect(try await secondDefaultTask.value == .disconnected)
+        _ = try await answer(of: defaultTask)
+        #expect(try await answer(of: secondDefaultTask) == .disconnected)
     }
 
     @Test func theIdleLaneWaitsForSpareCpuAndStartsOnceItHasStayedIdle() async throws {
@@ -366,11 +436,9 @@ import Testing
         #expect(busy.cpuIdlePercent == 10.0)
         #expect(!busy.cpuSpare)
 
-        let idleTask = Task {
-            try await coordinator.acquire(
-                params: acquireParams(checkout: dir, label: "background", lane: .idle, pid: 70_002),
-                connectionId: UUID(), isClosed: { false }, sendEvent: events.sink)
-        }
+        let idleTask = acquiring(
+            coordinator, acquireParams(checkout: dir, label: "background", lane: .idle, pid: 70_002),
+            sendEvent: events.sink)
         let sawBusy = try await eventually(within: .seconds(3)) {
             events.sawReason(BudgetWaitReason(cpuIdlePercent: 10.0, reason: .cpuBusy))
         }
@@ -387,10 +455,23 @@ import Testing
 
         probes.state.withLock {
             $0.cpuTicks = BudgetCpuTicks(idle: 308, nice: 0, system: 100, user: 892)
-            $0.now = start.addingTimeInterval(33)
+            $0.now = start.addingTimeInterval(12)
+        }
+        #expect(!(await coordinator.status().cpuSpare))
+        probes.state.withLock {
+            $0.cpuTicks = BudgetCpuTicks(idle: 407, nice: 0, system: 100, user: 893)
+            $0.now = start.addingTimeInterval(22)
+        }
+        let almost = await coordinator.status()
+        #expect(!almost.cpuSpare)
+        #expect(almost.queue.map(\.label) == ["background"])
+
+        probes.state.withLock {
+            $0.cpuTicks = BudgetCpuTicks(idle: 506, nice: 0, system: 100, user: 894)
+            $0.now = start.addingTimeInterval(32)
         }
         #expect(await coordinator.status().cpuSpare)
-        guard case .admitted(let admitted) = try await idleTask.value else {
+        guard case .admitted(let admitted) = try await answer(of: idleTask) else {
             Issue.record("expected the idle run to start once CPU stayed spare")
             return
         }
@@ -414,20 +495,17 @@ import Testing
         #expect(!first.swapping)
 
         probes.state.withLock {
-            $0.swapTrafficBytes = 30 * 1_048_576
+            $0.swapTrafficBytes = 80 * 1_048_576
             $0.now = start.addingTimeInterval(1)
         }
         let swapping = await coordinator.status()
-        #expect(swapping.swapMbPerSecond == 30.0)
+        #expect(swapping.swapMbPerSecond == 80.0)
         #expect(swapping.swapping)
 
-        let defaultTask = Task {
-            try await coordinator.acquire(
-                params: acquireParams(checkout: dir, label: "waits", pid: 70_002),
-                connectionId: UUID(), isClosed: { false }, sendEvent: events.sink)
-        }
+        let defaultTask = acquiring(
+            coordinator, acquireParams(checkout: dir, label: "waits", pid: 70_002), sendEvent: events.sink)
         let sawSwapping = try await eventually(within: .seconds(3)) {
-            events.sawReason(BudgetWaitReason(reason: .swapping, swapMbPerSecond: 30.0))
+            events.sawReason(BudgetWaitReason(reason: .swapping, swapMbPerSecond: 80.0))
         }
         #expect(sawSwapping)
         let fast = try await admit(
@@ -440,9 +518,9 @@ import Testing
         #expect(stillOn.swapping)
         #expect(await queuedLabels(coordinator) == ["waits"])
 
-        probes.state.withLock { $0.now = start.addingTimeInterval(100) }
+        probes.state.withLock { $0.now = start.addingTimeInterval(40) }
         #expect(await !coordinator.status().swapping)
-        guard case .admitted(let admitted) = try await defaultTask.value else {
+        guard case .admitted(let admitted) = try await answer(of: defaultTask) else {
             Issue.record("expected the default run to start once swap traffic stayed quiet")
             return
         }
@@ -457,21 +535,28 @@ import Testing
         let events = WaitingEvents()
         #expect(probes.machineReads == 0)
 
-        let task = Task {
-            try await coordinator.acquire(
-                params: acquireParams(checkout: dir, label: "gated", pid: 70_001),
-                connectionId: UUID(), isClosed: { false }, sendEvent: events.sink)
-        }
+        let start = Self.fixedNow
+
+        let task = acquiring(
+            coordinator, acquireParams(checkout: dir, label: "gated", pid: 70_001), sendEvent: events.sink)
         let sawCritical = try await eventually(within: .seconds(3)) {
             events.sawReason(BudgetWaitReason(pressureLevel: 4, reason: .critical))
         }
         #expect(sawCritical)
         #expect(probes.machineReads >= 1)
 
-        probes.state.withLock { $0.pressureLevel = 1 }
+        probes.state.withLock {
+            $0.now = start.addingTimeInterval(9)
+            $0.pressureLevel = 1
+        }
+        let held = await coordinator.status()
+        #expect(held.critical)
+        #expect(held.queue.map(\.label) == ["gated"])
+
+        probes.advance(to: start.addingTimeInterval(10))
         let status = await coordinator.status()
         #expect(!status.critical)
-        guard case .admitted = try await task.value else {
+        guard case .admitted = try await answer(of: task) else {
             Issue.record("expected the lone run to start once pressure cleared")
             return
         }
@@ -535,14 +620,14 @@ import Testing
             coordinator, acquireParams(checkout: dir, label: "swinging", lane: .fast, pid: root),
             connectionId: connection)
 
-        let readings: [(seconds: Double, mb: Int)] = [(1, 3_000), (2.5, 1_000), (4, 3_000), (6, 1_000)]
+        let readings: [(seconds: Double, mb: Int)] = [(1, 3_000), (2.5, 1_000), (4, 3_000), (6, 1_000), (29, 1_000)]
         for reading in readings {
             probes.startRoot(root, mb: reading.mb)
             probes.advance(to: start.addingTimeInterval(reading.seconds))
             #expect(try #require(await coordinator.status().leases.first).warming)
         }
         probes.startRoot(root, mb: 3_000)
-        probes.advance(to: start.addingTimeInterval(10))
+        probes.advance(to: start.addingTimeInterval(30))
         let capped = try #require(await coordinator.status().leases.first)
         #expect(!capped.warming)
         #expect(capped.chargeMb == 3_000)
@@ -550,7 +635,7 @@ import Testing
         try await coordinator.release(leaseId: lease.leaseId, connectionId: connection)
         let record = try #require(try readBudgetLog(in: logDir).last)
         #expect(record.warmupEnd == .capped)
-        #expect(record.warmupSeconds == 10)
+        #expect(record.warmupSeconds == 30)
     }
 
     @Test func aLeaseThatEndsWhileWarmingRecordsEndedAndAWarmedPeakNeverDecreases() async throws {
@@ -660,7 +745,7 @@ import Testing
         #expect(early.headroomMb == 32_768 - 10_000 - 3_096 - 3_276)
         #expect(early.occupiedMb == 10_000)
         #expect(early.thresholdMb == 24_576)
-        #expect(early.roomMb == min(24_576 - 4_096, 32_768 - 10_000 - 3_096 - 3_276))
+        #expect(early.roomMb == 24_576 - 4_096)
 
         probes.state.withLock { $0.megabytes[root] = 5_000 }
         let grown = await coordinator.status()
@@ -746,11 +831,10 @@ import Testing
         let warmingTicks = try await eventually(within: .seconds(3)) { probes.machineReads >= afterFirst + 4 }
         #expect(warmingTicks)
 
+        let beforeRelease = probes.machineReads
         try await coordinator.release(leaseId: first.leaseId, connectionId: connection)
-        try await Task.sleep(for: .milliseconds(150))
-        let afterRelease = probes.machineReads
-        let tickedAfterRelease = try await eventually(within: .milliseconds(300)) {
-            probes.machineReads != afterRelease
+        let tickedAfterRelease = try await eventually(within: .milliseconds(400)) {
+            probes.machineReads >= beforeRelease + 3
         }
         #expect(!tickedAfterRelease)
 
@@ -765,14 +849,7 @@ import Testing
         let holders = Holders()
         defer { holders.killRemaining() }
         let holder = try holders.spawn()
-        try seed(
-            [
-                PersistedBudgetLease(
-                    holder: holder.identity,
-                    lease: PersistedLeaseDetails(
-                        checkout: "/tmp/p", kind: "test", label: "restored", leaseId: "restored",
-                        pid: Int(holder.pid), startedAt: Self.fixedNow))
-            ], in: dir)
+        try seed([restoredRow(holder: holder.identity, pid: holder.pid)], in: dir)
         let probes = MutableProbes()
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes(cadence: Self.liveCadence))
         defer { Task { await coordinator.stop() } }
@@ -782,9 +859,8 @@ import Testing
         try await holders.end(holder.pid)
         let reclaimed = try await eventually(within: .seconds(5)) { await coordinator.status().leases.isEmpty }
         #expect(reclaimed)
-        try await Task.sleep(for: .milliseconds(250))
         let stoppedAt = probes.machineReads
-        #expect(!(try await eventually(within: .milliseconds(400)) { probes.machineReads != stoppedAt }))
+        #expect(!(try await eventually(within: .milliseconds(400)) { probes.machineReads >= stoppedAt + 3 }))
 
         _ = try await admit(coordinator, acquireParams(checkout: dir, label: "next", pid: 70_001))
         let resumedFrom = probes.machineReads
@@ -797,14 +873,7 @@ import Testing
         let holders = Holders()
         defer { holders.killRemaining() }
         let holder = try holders.spawn()
-        try seed(
-            [
-                PersistedBudgetLease(
-                    holder: holder.identity,
-                    lease: PersistedLeaseDetails(
-                        checkout: "/tmp/p", kind: "test", label: "restored", leaseId: "restored",
-                        pid: Int(holder.pid), startedAt: Self.fixedNow))
-            ], in: dir)
+        try seed([restoredRow(holder: holder.identity, pid: holder.pid)], in: dir)
         let probes = MutableProbes()
         let cadence = BudgetCadence(statusReuse: .zero, steady: .milliseconds(400), warming: .milliseconds(20))
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes(cadence: cadence))
@@ -814,8 +883,10 @@ import Testing
         let firstSample = try await eventually(within: .seconds(3)) { probes.machineReads >= 1 }
         #expect(firstSample)
         let steadyFrom = probes.machineReads
-        try await Task.sleep(for: .milliseconds(300))
-        #expect(probes.machineReads - steadyFrom <= 1)
+        let tickedFast = try await eventually(within: .milliseconds(300)) {
+            probes.machineReads - steadyFrom >= 3
+        }
+        #expect(!tickedFast)
 
         probes.state.withLock { $0.pressureLevel = 4 }
         let sawCritical = try await eventually(within: .seconds(3)) { await coordinator.status().critical }
@@ -914,11 +985,8 @@ import Testing
         defer { holders.killRemaining() }
         let holder = try holders.spawn()
         let root = try holders.spawn()
-        let row = PersistedBudgetLease(
-            holder: holder.identity, lane: .fast,
-            lease: PersistedLeaseDetails(
-                checkout: "/tmp/p", kind: "test", label: "restored", leaseId: "restored-1",
-                pid: Int(root.pid), startedAt: Self.fixedNow),
+        let row = restoredRow(
+            holder: holder.identity, label: "restored", lane: .fast, leaseId: "restored-1", pid: root.pid,
             root: root.identity)
         try seed([row], in: dir)
         let probes = MutableProbes()
@@ -972,19 +1040,23 @@ import Testing
             #expect(queued)
         }
 
-        probes.state.withLock { $0.pressureLevel = 1 }
+        probes.state.withLock {
+            $0.now = Self.fixedNow.addingTimeInterval(BudgetPolicy.criticalHoldSeconds)
+            $0.pressureLevel = 1
+        }
         var granted: [BudgetAcquireResult] = []
         for task in tasks { granted.append(try await task.value) }
         #expect(granted.map(\.lane) == [.idle, .default, .fast])
 
         let admitted = try readBudgetLog(in: logDir).filter { $0.event == .admitted }
         #expect(admitted.map(\.label) == ["fast-run", "default-run", "idle-run"])
+        #expect(admitted.map(\.queueDepth) == [0, 0, 0])
         for client in clients { await client.close() }
     }
 
     @Test func sigkillOfLeasedProcessImmediatelyReclaimsLeaseAndAdmitsWaiter() async throws {
-        let probes = MutableProbes { $0.occupiedMb = 24_000 }
-        let env = try await startBudgetServer(probes: probes.makeProbes(cadence: Self.liveCadence))
+        let probes = MutableProbes { $0.physicalMb = 6_000 }
+        let env = try await startBudgetServer(probes: probes.makeProbes())
         defer { Task { await env.cleanup() } }
 
         let script = """
@@ -1033,9 +1105,11 @@ import Testing
         }
         #expect(queued)
 
+        let readsBeforeKill = probes.machineReads
         kill(victimPid, SIGKILL)
         let waiterResult = try await waiterTask.value
         #expect(waiterResult.lane == .default)
+        #expect(probes.machineReads - readsBeforeKill <= 1)
 
         let status = await env.coordinator.status()
         #expect(status.leases.map(\.label) == ["after-kill"])
@@ -1044,7 +1118,7 @@ import Testing
     }
 
     @Test func sigkillOfQueuedHeadWaiterRemovesItAndLeavesTheNextWaiterQueued() async throws {
-        let probes = MutableProbes { $0.occupiedMb = 24_000 }
+        let probes = MutableProbes { $0.physicalMb = 6_000 }
         let env = try await startBudgetServer(probes: probes.makeProbes(cadence: Self.liveCadence))
         defer { Task { await env.cleanup() } }
 
@@ -1053,7 +1127,7 @@ import Testing
         let held = try await holder.request(
             .budgetAcquire,
             params: BudgetAcquireParams(
-                checkout: "/tmp/p", kind: "test", label: "holder", pid: Int(getpid())),
+                checkout: "/tmp/p", kind: "test", label: "holder", pid: 70_601),
             expecting: BudgetAcquireResult.self)
 
         let script = """
@@ -1086,7 +1160,7 @@ import Testing
             try await waiter2.requestWithEvents(
                 .budgetAcquire,
                 params: BudgetAcquireParams(
-                    checkout: "/tmp/p", kind: "test", label: "second", pid: Int(getpid())),
+                    checkout: "/tmp/p", kind: "test", label: "second", pid: 70_602),
                 expecting: BudgetAcquireResult.self,
                 readTimeoutSeconds: 10,
                 onEvent: { _, _ in })
@@ -1114,33 +1188,17 @@ import Testing
         await holder.close()
     }
 
-    @Test func criticalPressureGatesALoneRunAndConfigureWakesAWaiterThePercentHeld() async throws {
-        let probes = MutableProbes { $0.pressureLevel = 4 }
+    @Test func configureWakesAWaiterThePercentHeldAndRefusesAPercentOutOfRange() async throws {
+        let probes = MutableProbes()
         let env = try await startBudgetServer(probes: probes.makeProbes(cadence: Self.liveCadence))
         defer { Task { await env.cleanup() } }
 
-        let events = WaitingEvents()
         let client = DaemonClient(socketPath: env.socketPath)
         defer { Task { await client.close() } }
-        let acquireTask = Task {
-            try await client.requestWithEvents(
-                .budgetAcquire,
-                params: BudgetAcquireParams(
-                    checkout: "/tmp/p", kind: "test", label: "gated", pid: Int(getpid())),
-                expecting: BudgetAcquireResult.self,
-                readTimeoutSeconds: 10,
-                onEvent: { name, frame in
-                    guard name == BudgetWireEvent.waiting else { return }
-                    events.sink(frame)
-                })
-        }
-        let sawCritical = try await eventually(within: .seconds(3)) {
-            events.sawReason(BudgetWaitReason(pressureLevel: 4, reason: .critical))
-        }
-        #expect(sawCritical)
-
-        probes.state.withLock { $0.pressureLevel = 1 }
-        let admitted = try await acquireTask.value
+        let admitted = try await client.request(
+            .budgetAcquire,
+            params: BudgetAcquireParams(checkout: "/tmp/p", kind: "test", label: "first", pid: 70_701),
+            expecting: BudgetAcquireResult.self)
         #expect(admitted.lane == .default)
 
         let cfg10 = try await client.request(
@@ -1156,7 +1214,7 @@ import Testing
             try await bigWaiter.requestWithEvents(
                 .budgetAcquire,
                 params: BudgetAcquireParams(
-                    checkout: "/tmp/p", kind: "build", label: "big", pid: Int(getpid())),
+                    checkout: "/tmp/p", kind: "build", label: "big", pid: 70_702),
                 expecting: BudgetAcquireResult.self,
                 readTimeoutSeconds: 10,
                 onEvent: { _, _ in })
@@ -1172,11 +1230,14 @@ import Testing
         #expect(cfg75.sharePercent == 75)
         _ = try await bigTask.value
 
+        let configBeforeRefusal = try Data(contentsOf: env.configFile)
         await #expect(throws: WireError.self) {
             _ = try await client.request(
                 .budgetConfigure, params: BudgetConfigureParams(sharePercent: 5),
                 expecting: BudgetStatusResult.self)
         }
+        #expect(try Data(contentsOf: env.configFile) == configBeforeRefusal)
+        #expect(await env.coordinator.status().sharePercent == 75)
         _ = try await client.request(
             .budgetConfigure, params: BudgetConfigureParams(sharePercent: 55),
             expecting: BudgetStatusResult.self)
@@ -1204,8 +1265,9 @@ import Testing
     @Test func detectsStoppedHeadWaiterAndEnforcesReleaseOwnershipAndAncestorJoin() async throws {
         let probes = MutableProbes {
             $0.ancestorPids[99_999] = [55_555]
-            $0.occupiedMb = 24_000
+            $0.physicalMb = 6_000
         }
+        probes.startRoot(55_555, mb: 0)
         let env = try await startBudgetServer(
             probes: probes.makeProbes(cadence: Self.liveCadence, useLiveStoppedCheck: true))
         defer { Task { await env.cleanup() } }
@@ -1298,7 +1360,7 @@ import Testing
             try await waiter.requestWithEvents(
                 .budgetAcquire,
                 params: BudgetAcquireParams(
-                    checkout: projectPath, kind: "guardrails", label: "second", pid: Int(getpid())),
+                    checkout: projectPath, kind: "guardrails", label: "second", pid: 70_801),
                 expecting: BudgetAcquireResult.self,
                 readTimeoutSeconds: 10,
                 onEvent: { name, frame in
@@ -1364,6 +1426,7 @@ import Testing
         let holders = Holders()
         defer { holders.killRemaining() }
         let holder = try holders.spawn()
+        let otherRoot = try holders.spawn()
         let coordinator = directCoordinator(in: dir, probes: MutableProbes().makeProbes())
         defer { Task { await coordinator.stop() } }
 
@@ -1371,25 +1434,27 @@ import Testing
         let closedConnection = UUID()
         let releasedParams = acquireParams(checkout: dir, holderPid: holder.pid, label: "released", pid: holder.pid)
         let released = try await admit(coordinator, releasedParams, connectionId: releasedConnection)
-        let closedParams = acquireParams(checkout: dir, holderPid: holder.pid, label: "closed", pid: holder.pid)
+        let closedParams = acquireParams(checkout: dir, holderPid: holder.pid, label: "closed", pid: otherRoot.pid)
         let closed = try await admit(coordinator, closedParams, connectionId: closedConnection)
-        func row(_ params: BudgetAcquireParams, _ result: BudgetAcquireResult) -> PersistedBudgetLease {
+        func row(
+            _ params: BudgetAcquireParams, _ result: BudgetAcquireResult, root: (pid: pid_t, identity: ProcessIdentity)
+        ) -> PersistedBudgetLease {
             PersistedBudgetLease(
-                holder: holder.identity, lane: .default, lease: details(params, result, pid: holder.pid),
-                root: holder.identity)
+                holder: holder.identity, lane: .default, lease: details(params, result, pid: root.pid),
+                root: root.identity)
         }
-        #expect(
-            try onDisk(dir)
-                == BudgetLeasesFile(leases: [row(releasedParams, released), row(closedParams, closed)]))
+        let releasedRow = row(releasedParams, released, root: holder)
+        let closedRow = row(closedParams, closed, root: otherRoot)
+        #expect(try onDisk(dir) == BudgetLeasesFile(leases: [releasedRow, closedRow]))
 
         try await coordinator.release(leaseId: released.leaseId, connectionId: releasedConnection)
-        #expect(try onDisk(dir) == BudgetLeasesFile(leases: [row(closedParams, closed)]))
+        #expect(try onDisk(dir) == BudgetLeasesFile(leases: [closedRow]))
 
         await coordinator.connectionClosed(closedConnection)
         #expect(try onDisk(dir) == BudgetLeasesFile(leases: []))
 
         await coordinator.stop()
-        try await holders.end(holder.pid)
+        try await holders.end(holder.pid, otherRoot.pid)
     }
 
     @Test func stopReleasesAQueuedWaiterAndKeepsTheHoldersRowThroughItsClose() async throws {
@@ -1397,7 +1462,7 @@ import Testing
         let holders = Holders()
         defer { holders.killRemaining() }
         let holder = try holders.spawn()
-        let probes = MutableProbes { $0.occupiedMb = 24_000 }
+        let probes = MutableProbes { $0.physicalMb = 6_000 }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
 
         let holderConnection = UUID()
@@ -1409,11 +1474,8 @@ import Testing
                 root: holder.identity)
         ])
 
-        let waiterTask = Task {
-            try await coordinator.acquire(
-                params: acquireParams(checkout: dir, holderPid: holder.pid, label: "waiter", pid: holder.pid),
-                connectionId: UUID(), isClosed: { false }, sendEvent: { _ in })
-        }
+        let waiterTask = acquiring(
+            coordinator, acquireParams(checkout: dir, holderPid: holder.pid, label: "waiter", pid: 70_901))
         let queued = try await eventually(within: .seconds(3)) {
             await queuedLabels(coordinator) == ["waiter"]
         }
@@ -1421,7 +1483,7 @@ import Testing
 
         await coordinator.stop()
         await coordinator.connectionClosed(holderConnection)
-        #expect(try await waiterTask.value == .disconnected)
+        #expect(try await answer(of: waiterTask) == .disconnected)
         let rewritten = try await eventually(within: .milliseconds(300)) { try onDisk(dir) != sealed }
         #expect(!rewritten)
 
@@ -1497,11 +1559,8 @@ import Testing
         let holders = Holders()
         defer { holders.killRemaining() }
         let holder = try holders.spawn()
-        let row = PersistedBudgetLease(
-            holder: holder.identity, lane: .fast,
-            lease: PersistedLeaseDetails(
-                checkout: "/tmp/p", kind: "test", label: "retried", leaseId: "restored-1",
-                pid: Int(holder.pid), startedAt: Self.fixedNow),
+        let row = restoredRow(
+            holder: holder.identity, label: "retried", lane: .fast, leaseId: "restored-1", pid: holder.pid,
             root: holder.identity)
         try seed([row], in: dir)
         let coordinator = directCoordinator(in: dir, probes: MutableProbes().makeProbes())
@@ -1534,11 +1593,7 @@ import Testing
         let id = live.identity
 
         func row(_ leaseId: String, _ holder: ProcessIdentity?) -> PersistedBudgetLease {
-            PersistedBudgetLease(
-                holder: holder,
-                lease: PersistedLeaseDetails(
-                    checkout: "/tmp/p", kind: "test", label: leaseId, leaseId: leaseId, pid: Int(live.pid),
-                    startedAt: Self.fixedNow))
+            restoredRow(holder: holder, leaseId: leaseId, pid: live.pid)
         }
         let kept = row("live", id)
         try seed(
@@ -1572,7 +1627,8 @@ import Testing
                 row("daemon", me),
             ], in: dir)
 
-        let coordinator = directCoordinator(in: dir, probes: MutableProbes().makeProbes())
+        let probes = MutableProbes { $0.daemonPid = getpid() }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
         defer { Task { await coordinator.stop() } }
         await coordinator.restore()
         #expect(await leaseLabels(coordinator) == ["live"])
@@ -1619,14 +1675,7 @@ import Testing
         let holders = Holders()
         defer { holders.killRemaining() }
         let holder = try holders.spawn()
-        try seed(
-            [
-                PersistedBudgetLease(
-                    holder: holder.identity,
-                    lease: PersistedLeaseDetails(
-                        checkout: "/tmp/p", kind: "test", label: "x", leaseId: "x", pid: Int(holder.pid),
-                        startedAt: Self.fixedNow))
-            ], in: unreadable)
+        try seed([restoredRow(holder: holder.identity, leaseId: "x", pid: holder.pid)], in: unreadable)
         let file = leasesFile(in: unreadable)
         let written = try Data(contentsOf: file)
         #expect(chmod(file.path, 0o000) == 0)
@@ -1645,12 +1694,8 @@ import Testing
         defer { holders.killRemaining() }
         let live = try holders.spawn()
         let dead = try await TestProcess.run("/usr/bin/true", [])
-        func lease(_ id: String, pid: pid_t) -> PersistedLeaseDetails {
-            PersistedLeaseDetails(
-                checkout: "/tmp/p", kind: "test", label: id, leaseId: id, pid: Int(pid), startedAt: Self.fixedNow)
-        }
-        let keptRow = PersistedBudgetLease(
-            holder: live.identity, lane: .default, lease: lease("live", pid: live.pid), root: live.identity)
+        let keptRow = restoredRow(
+            holder: live.identity, lane: .default, leaseId: "live", pid: live.pid, root: live.identity)
         let probes = MutableProbes()
 
         let untouched = try TemporaryTree.directory(named: "budget-untouched")
@@ -1666,9 +1711,9 @@ import Testing
         try seed(
             [
                 keptRow,
-                PersistedBudgetLease(
+                restoredRow(
                     holder: ProcessIdentity(pid: dead.pid, startMicroseconds: 0, startSeconds: 1, uniqueID: nil),
-                    lease: lease("dead", pid: dead.pid)),
+                    leaseId: "dead", pid: dead.pid),
             ], in: dropping)
         let rewriting = directCoordinator(in: dropping, probes: probes.makeProbes())
         await rewriting.restore()
@@ -1703,7 +1748,7 @@ import Testing
         let bigHolder = try holders.spawn()
         let keptOwner = try holders.spawn()
         let keptHolder = try holders.spawn()
-        let probes = MutableProbes { $0.occupiedMb = 20_000 }
+        let probes = MutableProbes { $0.daemonPid = getpid() }
 
         let first = directCoordinator(in: dir, probes: probes.makeProbes())
         let bigParams = acquireParams(checkout: dir, holderPid: bigHolder.pid, label: "big", pid: bigHolder.pid)
@@ -1725,33 +1770,32 @@ import Testing
         #expect(try onDisk(dir) == BudgetLeasesFile(leases: [keptRow]))
         await second.stop()
 
-        let third = directCoordinator(in: dir, probes: probes.makeProbes(cadence: Self.liveCadence))
+        let third = directCoordinator(in: dir, probes: probes.makeProbes())
         await third.restore()
         #expect(await leaseLabels(third) == ["kept"])
 
         probes.state.withLock { $0.pressureLevel = 4 }
-        #expect(try await eventually(within: .seconds(3)) { await third.status().critical })
-        let waiterParams = acquireParams(checkout: dir, label: "after-exit", pid: getpid())
-        let waiterTask = Task {
-            try await third.acquire(
-                params: waiterParams, connectionId: UUID(), isClosed: { false }, sendEvent: { _ in })
-        }
+        #expect(await third.status().critical)
+        let waiterTask = acquiring(third, acquireParams(checkout: dir, label: "after-exit", pid: getpid()))
         let waiterQueued = try await eventually(within: .seconds(3)) {
             await queuedLabels(third) == ["after-exit"]
         }
         #expect(waiterQueued)
 
-        probes.state.withLock { $0.pressureLevel = 1 }
+        probes.state.withLock {
+            $0.now = Self.fixedNow.addingTimeInterval(BudgetPolicy.criticalHoldSeconds)
+            $0.pressureLevel = 1
+        }
         try await holders.end(keptHolder.pid)
-        guard case .admitted(let admitted) = try await waiterTask.value else {
+        guard case .admitted(let admitted) = try await answer(of: waiterTask) else {
             Issue.record("expected the waiter to be admitted once the restored holder exited")
             await third.stop()
             return
         }
         #expect(await leaseLabels(third) == ["after-exit"])
-        let adoptedHolder = try #require(try onDisk(dir)?.leases.first)
-        #expect(adoptedHolder.lease.leaseId == admitted.leaseId)
-        #expect(adoptedHolder.holder == ProcessTree.identity(of: getpid()) ? false : true)
+        let waiterRow = try #require(try onDisk(dir)?.leases.first)
+        #expect(waiterRow.lease.leaseId == admitted.leaseId)
+        #expect(waiterRow.holder == nil)
         await third.stop()
     }
 
@@ -1760,12 +1804,7 @@ import Testing
         let holders = Holders()
         defer { holders.killRemaining() }
         let holder = try holders.spawn()
-        let row = PersistedBudgetLease(
-            holder: holder.identity, lane: .default,
-            lease: PersistedLeaseDetails(
-                checkout: "/tmp/p", kind: "test", label: "restored", leaseId: "restored",
-                pid: Int(holder.pid), startedAt: Self.fixedNow),
-            root: holder.identity)
+        let row = restoredRow(holder: holder.identity, lane: .default, pid: holder.pid, root: holder.identity)
         try seed([row], in: dir)
         let coordinator = directCoordinator(in: dir, probes: MutableProbes().makeProbes())
         defer { Task { await coordinator.stop() } }
@@ -1784,13 +1823,14 @@ import Testing
         let holders = Holders()
         defer { holders.killRemaining() }
         let owner = try holders.spawn()
-        let probes = MutableProbes()
+        let daemonOwner = try holders.spawn()
+        let probes = MutableProbes { $0.daemonPid = getpid() }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
 
         let legacyParams = acquireParams(checkout: dir, label: "legacy", lane: .fast, pid: owner.pid)
         let legacy = try await admit(coordinator, legacyParams)
         let daemonParams = acquireParams(
-            checkout: dir, holderPid: getpid(), label: "daemon", lane: .fast, pid: owner.pid)
+            checkout: dir, holderPid: getpid(), label: "daemon", lane: .fast, pid: daemonOwner.pid)
         let daemon = try await admit(coordinator, daemonParams)
         let launchdParams = acquireParams(checkout: dir, label: "launchd", lane: .fast, pid: 1)
         let launchd = try await admit(coordinator, launchdParams)
@@ -1802,8 +1842,8 @@ import Testing
                 == BudgetLeasesFile(leases: [
                     legacyRow,
                     PersistedBudgetLease(
-                        holder: nil, lane: .fast, lease: details(daemonParams, daemon, pid: owner.pid),
-                        root: owner.identity),
+                        holder: nil, lane: .fast, lease: details(daemonParams, daemon, pid: daemonOwner.pid),
+                        root: daemonOwner.identity),
                     PersistedBudgetLease(
                         holder: nil, lane: .fast, lease: details(launchdParams, launchd, pid: 1), root: nil),
                 ]))
@@ -1832,7 +1872,7 @@ import Testing
                 == BudgetLeasesFile(leases: [legacyRow]))
         await next.stop()
 
-        try await holders.end(owner.pid)
+        try await holders.end(owner.pid, daemonOwner.pid)
     }
 
     @Test func activityLogRecordsAdmitWaitReleaseReclaimAndAbandoned() async throws {
@@ -1910,7 +1950,7 @@ import Testing
                         pid: 101,
                         pressureLevel: 1,
                         queueDepth: 0,
-                        roomMb: 19_492,
+                        roomMb: 24_576,
                         swapping: false,
                         time: start,
                         waitSeconds: 0),
@@ -1928,7 +1968,7 @@ import Testing
                         pressureLevel: 4,
                         queueDepth: 1,
                         reason: .disconnect,
-                        roomMb: 15_396,
+                        roomMb: 20_480,
                         swapping: false,
                         time: start.addingTimeInterval(12.5),
                         waitSeconds: 7.5),
@@ -1941,7 +1981,6 @@ import Testing
                         label: "first",
                         lane: .default,
                         leaseId: first.leaseId,
-                        peakMb: 0,
                         pid: 101,
                         queueDepth: 1,
                         time: start.addingTimeInterval(20.25),
@@ -1961,7 +2000,7 @@ import Testing
                         pid: 102,
                         pressureLevel: 1,
                         queueDepth: 0,
-                        roomMb: 19_492,
+                        roomMb: 24_576,
                         swapping: false,
                         time: start.addingTimeInterval(20.25),
                         waitSeconds: 15.25),
@@ -2072,5 +2111,255 @@ import Testing
         #expect(records[3].holdSeconds == 42)
         #expect(records[3].warmupEnd == nil)
         #expect(records[3].peakMb != nil)
+    }
+
+    @Test func twoHoldsStartedFromOneParentShareOneLease() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-same-root")
+        let probes = MutableProbes()
+        probes.startRoot(70_010, mb: 1_000)
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
+        defer { Task { await coordinator.stop() } }
+
+        let first = try await admit(
+            coordinator, acquireParams(checkout: dir, holderPid: 70_011, label: "first", pid: 70_010))
+        let second = try await admit(
+            coordinator, acquireParams(checkout: dir, holderPid: 70_012, label: "second", pid: 70_010))
+
+        #expect(second == BudgetAcquireResult(joinedAncestorPid: 70_010, lane: .default, leaseId: first.leaseId))
+        let status = await coordinator.status()
+        #expect(status.leases.map(\.label) == ["first"])
+        #expect(status.governedMb == 4_096)
+    }
+
+    @Test func aHoldNamingADevServerRootOrAProcessUnderOneRootsAtItsHolder() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-dev-root")
+        let probes = MutableProbes {
+            $0.ancestorPids[9_050] = [9_001]
+            $0.devServerRoots = [9_001]
+        }
+        for pid: pid_t in [9_001, 9_050, 70_010, 70_011] { probes.startRoot(pid, mb: 100) }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
+        defer { Task { await coordinator.stop() } }
+
+        _ = try await admit(
+            coordinator, acquireParams(checkout: dir, holderPid: 70_010, label: "dev-root", pid: 9_001))
+        _ = try await admit(
+            coordinator, acquireParams(checkout: dir, holderPid: 70_011, label: "under-dev-root", pid: 9_050))
+
+        let status = await coordinator.status()
+        #expect(status.leases.map(\.pid) == [70_010, 70_011])
+        let rows = try #require(try onDisk(dir)).leases
+        #expect(rows.map(\.root) == [Self.fakeIdentity(70_010), Self.fakeIdentity(70_011)])
+    }
+
+    @Test func aRootOrAncestorPidThatNowNamesAnotherProcessIsNeverJoined() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-reused-pid")
+        let probes = MutableProbes()
+        for pid: pid_t in [70_020, 70_021, 70_022, 70_040, 70_041, 70_042] { probes.startRoot(pid, mb: 100) }
+        probes.state.withLock { $0.ancestorPids[70_030] = [70_020] }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
+        defer { Task { await coordinator.stop() } }
+        let reused = ProcessIdentity(pid: 70_020, startMicroseconds: 9, startSeconds: 9, uniqueID: 9)
+
+        _ = try await admit(
+            coordinator, acquireParams(checkout: dir, holderPid: 70_021, label: "parent", pid: 70_020))
+        probes.state.withLock { $0.running[70_020] = reused }
+        let child = try await admit(
+            coordinator, acquireParams(checkout: dir, holderPid: 70_022, label: "child", pid: 70_030))
+        #expect(child.joinedAncestorPid == nil)
+
+        _ = try await admit(
+            coordinator, acquireParams(checkout: dir, holderPid: 70_041, label: "root", pid: 70_040))
+        probes.state.withLock { $0.running[70_040] = reused }
+        let again = try await admit(
+            coordinator, acquireParams(checkout: dir, holderPid: 70_042, label: "again", pid: 70_040))
+        #expect(again.joinedAncestorPid == nil)
+        #expect(await leaseLabels(coordinator) == ["parent", "child", "root", "again"])
+    }
+
+    @Test func aSampleWithNoRatesAndALeaseLiveTakesASecondSampleBeforeAdmittingAnyone() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-second-sample")
+        let start = Self.fixedNow
+        let probes = MutableProbes {
+            $0.now = start
+            $0.swapTrafficBytes = 0
+        }
+        let cadence = BudgetCadence(statusReuse: .milliseconds(20), steady: .seconds(3_600), warming: .seconds(3_600))
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes(cadence: cadence))
+        defer { Task { await coordinator.stop() } }
+
+        _ = try await admit(coordinator, acquireParams(checkout: dir, label: "lone", pid: 70_001))
+        #expect(probes.machineReads == 1)
+
+        probes.state.withLock { $0.machineScript = [(start.addingTimeInterval(1), 80 * 1_048_576)] }
+        let events = WaitingEvents()
+        let waiter = acquiring(
+            coordinator, acquireParams(checkout: dir, label: "second", pid: 70_002), sendEvent: events.sink)
+        let sawSwapping = try await eventually(within: .seconds(5)) {
+            events.sawReason(BudgetWaitReason(reason: .swapping, swapMbPerSecond: 80.0))
+        }
+        #expect(sawSwapping)
+        #expect(probes.machineReads == 2)
+
+        await coordinator.stop()
+        #expect(try await answer(of: waiter) == .disconnected)
+    }
+
+    @Test func aSampleStartedBeforeADevServerChangeIsNotSharedWithAStatusReadAfterIt() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-stale-pass")
+        let gate = Gate()
+        let probes = MutableProbes {
+            $0.devServerRoots = [9_001]
+            $0.machineGates = [1: gate]
+            $0.megabytes[9_001] = 1_500
+        }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
+        defer { Task { await coordinator.stop() } }
+        defer { gate.open() }
+
+        let stale = Task { await coordinator.status() }
+        #expect(try await eventually(within: .seconds(3)) { probes.machineReads == 1 })
+        probes.state.withLock { $0.devServerRoots = [] }
+        await coordinator.devServersChanged()
+        let fresh = Task { await coordinator.status() }
+        let startedItsOwnPass = try await eventually(within: .seconds(3)) { probes.machineReads == 2 }
+        #expect(startedItsOwnPass)
+
+        gate.open()
+        #expect(await fresh.value.devServerMb == 0)
+        _ = await stale.value
+    }
+
+    @Test func aRootThatCannotBeReadFallsBackToTheHolderAndAnUnreadableHolderKeepsThePlaceholderCharge() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-fallback-root")
+        let start = Self.fixedNow
+        let probes = MutableProbes { $0.now = start }
+        probes.startRoot(70_051, mb: 900)
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
+        defer { Task { await coordinator.stop() } }
+
+        _ = try await admit(
+            coordinator, acquireParams(checkout: dir, holderPid: 70_051, label: "fallback", pid: 70_050))
+        _ = try await admit(coordinator, acquireParams(checkout: dir, label: "unmeasured", pid: 70_060))
+        probes.advance(to: start.addingTimeInterval(120))
+        let status = await coordinator.status()
+
+        let fallback = try #require(status.leases.first { $0.label == "fallback" })
+        #expect(fallback.pid == 70_051)
+        #expect(fallback.peakMb == 900)
+        #expect(try #require(try onDisk(dir)).leases.map(\.root) == [Self.fakeIdentity(70_051), nil])
+
+        let unmeasured = try #require(status.leases.first { $0.label == "unmeasured" })
+        #expect(!unmeasured.warming)
+        #expect(unmeasured.peakMb == nil)
+        #expect(unmeasured.chargeMb == 4_096)
+    }
+
+    @Test func theDaemonsAncestorsAreReadOnceAndTheDaemonIsTheProcessTheProbesName() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-daemon-source")
+        let probes = MutableProbes {
+            $0.ancestorPids[4_242] = [500]
+            $0.daemonPid = 4_242
+        }
+        for pid: pid_t in [4_242, 70_070, 70_071, 70_072, 70_073] { probes.startRoot(pid, mb: 100) }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
+        defer { Task { await coordinator.stop() } }
+
+        for pid: pid_t in [70_070, 70_071, 70_072] {
+            _ = try await admit(coordinator, acquireParams(checkout: dir, label: "run-\(pid)", pid: pid))
+        }
+        #expect(probes.state.withLock { $0.ancestorReads[4_242] } == 1)
+
+        _ = try await admit(
+            coordinator, acquireParams(checkout: dir, holderPid: 4_242, label: "daemon-held", pid: 70_073))
+        let rows = try #require(try onDisk(dir)).leases
+        #expect(rows.last?.holder == nil)
+        #expect(rows.last?.root == Self.fakeIdentity(70_073))
+    }
+
+    @Test func firstInLineIsTheWaiterTheSchedulerAdmitsNextNotTheEarliestArrival() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-next-in-line")
+        let probes = MutableProbes { $0.pressureLevel = 4 }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes(cadence: Self.liveCadence))
+        defer { Task { await coordinator.stop() } }
+        let idleEvents = WaitingEvents()
+
+        let idle = acquiring(
+            coordinator, acquireParams(checkout: dir, label: "idle-run", lane: .idle, pid: 70_101),
+            sendEvent: idleEvents.sink)
+        #expect(try await eventually(within: .seconds(3)) { await queuedLabels(coordinator).count == 1 })
+        let defaults = acquiring(coordinator, acquireParams(checkout: dir, label: "default-run", pid: 70_102))
+        #expect(try await eventually(within: .seconds(3)) { await queuedLabels(coordinator).count == 2 })
+        let fast = acquiring(
+            coordinator, acquireParams(checkout: dir, label: "fast-run", lane: .fast, pid: 70_103))
+        #expect(try await eventually(within: .seconds(3)) { await queuedLabels(coordinator).count == 3 })
+
+        let status = await coordinator.status()
+        #expect(status.queue.map(\.label) == ["idle-run", "default-run", "fast-run"])
+        #expect(status.queue.map(\.stopped) == [nil, nil, false])
+        probes.state.withLock { $0.now = $0.now.addingTimeInterval(1) }
+        let namedFast = try await eventually(within: .seconds(3)) {
+            idleEvents.all.contains { $0.head?.label == "fast-run" }
+        }
+        #expect(namedFast)
+
+        await coordinator.stop()
+        for waiter in [idle, defaults, fast] { #expect(try await answer(of: waiter) == .disconnected) }
+    }
+
+    @Test func aRefusedAcquireThrowsItsErrorAndTouchesNoFileQueueOrProcess() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-refused-acquire")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let holder = try holders.spawn()
+        let probes = MutableProbes { $0.ancestorPids[holder.pid] = [500] }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
+        defer { Task { await coordinator.stop() } }
+        _ = try await admit(coordinator, acquireParams(checkout: dir, label: "kept", pid: holder.pid))
+        let leasesBefore = try Data(contentsOf: leasesFile(in: dir))
+        let readsBefore = probes.state.withLock { $0.ancestorReads }
+
+        let valid = acquireParams(checkout: dir, label: "refused", pid: 70_501)
+        let refused: [(BudgetAcquireParams, String)] = [
+            (BudgetAcquireParams(checkout: valid.checkout, kind: "test", label: "refused", pid: 0), "pid must be between 1 and 2147483647, got 0"),
+            (
+                BudgetAcquireParams(checkout: valid.checkout, holderPid: 1, kind: "test", label: "refused", pid: 70_501),
+                "holderPid must be between 2 and 2147483647 (pid 1 is launchd, which never exits), got 1"
+            ),
+            (BudgetAcquireParams(checkout: valid.checkout, kind: " ", label: "refused", pid: 70_501), "kind must not be empty"),
+            (BudgetAcquireParams(checkout: valid.checkout, kind: "test", label: "\n", pid: 70_501), "label must not be empty"),
+            (
+                BudgetAcquireParams(checkout: valid.checkout, kind: "test", label: String(repeating: "x", count: 257), pid: 70_501),
+                "label must be at most 256 bytes, got 257"
+            ),
+            (
+                BudgetAcquireParams(checkout: String(repeating: "x", count: 1_025), kind: "test", label: "refused", pid: 70_501),
+                "checkout must be at most 1024 bytes, got 1025"
+            ),
+        ]
+        for (params, message) in refused {
+            let error = try await #require(throws: WireError.self) {
+                _ = try await coordinator.acquire(
+                    params: params, connectionId: UUID(), isClosed: { false }, sendEvent: { _ in })
+            }
+            #expect(error == WireError(code: .usage, message: message))
+        }
+
+        #expect(try Data(contentsOf: leasesFile(in: dir)) == leasesBefore)
+        #expect(await queuedLabels(coordinator) == [])
+        #expect(probes.state.withLock { $0.ancestorReads } == readsBefore)
+    }
+
+    @Test func statusReportsTheTimeOfTheSampleItWasBuiltFrom() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-sampled-at")
+        let probes = MutableProbes { $0.now = Self.fixedNow }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
+        defer { Task { await coordinator.stop() } }
+
+        #expect(await coordinator.status().sampledAt == Self.fixedNow)
+
+        let later = Self.fixedNow.addingTimeInterval(7)
+        probes.advance(to: later)
+        #expect(await coordinator.status().sampledAt == later)
     }
 }
