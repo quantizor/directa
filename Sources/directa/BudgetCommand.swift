@@ -5,18 +5,12 @@ import Dispatch
 import Foundation
 import os
 
-/** Value of the hidden `--priority` flag from before lanes existed. Only
-    `fast` still means something (it acts as `--fast`); `auto` and `normal`
-    parse and change nothing. */
 enum LegacyBudgetPriority: String, ExpressibleByArgument, CaseIterable {
     case auto
     case fast
     case normal
 }
 
-/** The lane flags `budget run` and `budget hold` share, plus the flags of the
-    size-claim era, which stay parseable (so an agent's older instructions keep
-    working) but hidden from help and ignored. */
 struct BudgetLaneOptions: ParsableArguments {
     @Flag(
         name: .customLong("fast"),
@@ -41,8 +35,6 @@ struct BudgetLaneOptions: ParsableArguments {
     @Option(name: .customLong("workers-min"), help: ArgumentHelp(visibility: .private))
     var legacyWorkersMin: Int?
 
-    /** `hint` is the usage hint shown when both lanes are asked for; it names
-        both choices so neither reads as the suggested one. */
     func resolvedLane(hint: String) -> Result<BudgetLane, WireError> {
         let wantsFast = fast || legacyPriority == .fast
         if wantsFast && idle {
@@ -64,17 +56,15 @@ struct BudgetLaneOptions: ParsableArguments {
     }
 }
 
-/** Machine-wide memory and CPU budget commands (`directa budget run|hold|status|set`). */
 struct BudgetCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "budget",
-        abstract: "Coordinate heavy commands under a machine-wide memory and CPU budget.",
+        abstract: "Coordinate heavy commands under a machine-wide RAM share.",
         subcommands: [BudgetRun.self, BudgetHold.self, BudgetStatus.self, BudgetSet.self],
         defaultSubcommand: BudgetStatus.self
     )
 }
 
-/** Runs a command under a socket-bound machine budget lease. */
 struct BudgetRun: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "run",
@@ -132,9 +122,6 @@ struct BudgetRun: AsyncParsableCommand {
         return params.refusal()
     }
 
-    /** The holder is this process: `budget run` lives exactly as long as the
-        command it wraps, so a lease handed to the next daemon is reclaimed
-        when it exits. */
     static func acquireParams(
         checkout: String,
         command: [String],
@@ -211,13 +198,6 @@ struct BudgetRun: AsyncParsableCommand {
         case leased(DaemonClient, BudgetAcquireResult)
     }
 
-    /** Connects, waits out `.daemonStarting` or mid-wait daemon restarts,
-        streams `budget.waiting` lines to stderr, and falls back gracefully if
-        the daemon is unavailable or predates `budget.acquire`. The reconnect
-        and restore budgets cover one outage: a `budget.waiting` event on a
-        new connection proves the daemon came back and requeued this client,
-        so the next outage gets a fresh budget rather than what is left of the
-        first one's. */
     static func acquireWithFallback(
         params: BudgetAcquireParams,
         bootstrap: Bool,
@@ -255,8 +235,6 @@ struct BudgetRun: AsyncParsableCommand {
                     })
                 return .leased(client, result)
             } catch let error as WireError {
-                /** A completed hello handshake proves the daemon was reachable
-                    before this failure (e.g. daemon restarted mid-wait). */
                 if await client.didCompleteHello {
                     everConnected = true
                 }
@@ -327,10 +305,6 @@ struct BudgetRun: AsyncParsableCommand {
     }
 }
 
-/** Acquires a machine budget lease, prints its grant to stdout, and holds the
-    socket open until stdin reaches EOF or SIGINT/SIGTERM arrives. Designed for
-    multi-command shell scripts and programmatic runners (Node, Python, Vitest)
-    that want a socket-bound lease without wrapping a single command. */
 struct BudgetHold: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "hold",
@@ -362,10 +336,6 @@ struct BudgetHold: AsyncParsableCommand {
         return BudgetAcquireResult(lane: lane, leaseId: leaseId)
     }
 
-    static func fallbackGrant(lane: BudgetLane) -> BudgetAcquireResult {
-        BudgetAcquireResult(lane: lane, leaseId: "fallback")
-    }
-
     static func usageError(kind: String, label: String, ownerPid: Int?) -> WireError? {
         let params = BudgetAcquireParams(
             checkout: "/",
@@ -379,11 +349,6 @@ struct BudgetHold: AsyncParsableCommand {
         "\(BudgetPolicy.leaseEnvironmentKey)=\(result.leaseId)"
     }
 
-    /** The holder is this process, not the root: the hold ends when this
-        process does, so a lease handed to the next daemon is reclaimed then.
-        The root is `--pid`, else the parent (the shell or runner that
-        started the hold, whose tree the work runs in); the root also decides
-        ancestor joins and the pid status shows. */
     static func acquireParams(
         checkout: String,
         kind: String,
@@ -453,15 +418,11 @@ struct BudgetHold: AsyncParsableCommand {
 
         case .fallback(let reason):
             CLIRunner.note(reason)
-            Self.emitGrant(Self.fallbackGrant(lane: lane), json: global.json)
+            Self.emitGrant(BudgetAcquireResult(lane: lane, leaseId: "fallback"), json: global.json)
             await BudgetHoldWaiter.waitUntilReleased(input: input)
         }
     }
 
-    /** `abandon` runs when the input ends before the grant arrives, since
-        nobody is left to use the lease. The default exits, and the closed
-        socket drops this waiter from the daemon's queue. The acquire itself
-        cannot be cancelled: it blocks in a socket read. */
     static func acquire(
         params: BudgetAcquireParams,
         bootstrap: Bool,
@@ -471,8 +432,10 @@ struct BudgetHold: AsyncParsableCommand {
         note: @escaping @Sendable (String) -> Void
     ) async -> BudgetRun.AcquireOutcome {
         input.onClose(abandon)
-        return await BudgetRun.acquireWithFallback(
+        let outcome = await BudgetRun.acquireWithFallback(
             params: params, bootstrap: bootstrap, socketPath: socketPath, note: note)
+        input.clearCloseHandler()
+        return outcome
     }
 
     private static func emitGrant(_ result: BudgetAcquireResult, json: Bool) {
@@ -481,10 +444,6 @@ struct BudgetHold: AsyncParsableCommand {
     }
 }
 
-/** Finds end of file on a hold's input. The read blocks a thread of its own,
-    because a kqueue read source never fires when a named pipe's last writer
-    closes. The thread starts at init and stays parked in its read after a
-    signal, which is fine since the process exits next. */
 final class BudgetHoldInput: Sendable {
     private struct State {
         var closed = false
@@ -502,10 +461,10 @@ final class BudgetHoldInput: Sendable {
         reader.start()
     }
 
-    var isClosed: Bool { state.withLock { $0.closed } }
+    func clearCloseHandler() {
+        state.withLock { $0.handler = nil }
+    }
 
-    /** Replaces the handler that runs once at end of file, or runs `handler`
-        at once when the input already ended. */
     func onClose(_ handler: @escaping @Sendable () -> Void) {
         let alreadyClosed = state.withLock { state -> Bool in
             if state.closed { return true }
@@ -541,15 +500,9 @@ final class BudgetHoldInput: Sendable {
         }
     }
 
-    /** macOS `poll` does not wake when the last writer of a named pipe
-        closes, so a non-blocking input is read again after this long even
-        when `poll` reported nothing; the read then returns 0. */
     private static let nonBlockingRecheckMs: Int32 = 250
 }
 
-/** Suspends off the cooperative pool until the hold's input ends or `SIGINT`/
-    `SIGTERM` arrives, so a parent process that crashes or closes the pipe
-    releases its `directa budget hold` lease immediately. */
 enum BudgetHoldWaiter {
     static func waitUntilReleased(inputFd: Int32 = STDIN_FILENO) async {
         await waitUntilReleased(input: BudgetHoldInput(inputFd: inputFd))
@@ -588,7 +541,6 @@ enum BudgetHoldWaiter {
     }
 }
 
-/** Shows machine budget capacity, health floors, live leases, and wait queue. */
 struct BudgetStatus: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "status",
@@ -613,7 +565,6 @@ struct BudgetStatus: AsyncParsableCommand {
     }
 }
 
-/** Persists the machine run budget percentage (10-95%) or resets to default 75%. */
 struct BudgetSet: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "set",
@@ -673,9 +624,6 @@ enum BudgetCommandErrors {
         message: "the running daemon predates machine budget support")
 }
 
-/** Spawns a child command with `posix_spawn` (`POSIX_SPAWN_SETSIGDEF` so
-    `SIG_IGN` in the wrapper is never inherited by the child) and awaits exit
-    off the Swift cooperative pool on a dedicated thread blocked in `waitpid`. */
 enum BudgetChildRunner {
     static func run(_ command: [String], cwd: String, environment: [String: String]) async -> Int32 {
         var actions: posix_spawn_file_actions_t?
@@ -737,11 +685,6 @@ enum BudgetChildRunner {
         return exitStatus
     }
 
-    /** Suspends until `pid` exits without blocking any cooperative-pool
-        thread: a dedicated thread blocks in `waitpid`, which reaps the child
-        however late the kernel makes it waitable (a kqueue exit event can
-        fire before it is), then clears `liveChild` under the lock the
-        SIGTERM forward holds, so no forward reaches a reused pid. */
     private static func waitForChildExit(
         pid: pid_t, liveChild: OSAllocatedUnfairLock<pid_t?>
     ) async -> Int32 {
@@ -758,8 +701,6 @@ enum BudgetChildRunner {
         }
     }
 
-    /** Converts a raw `waitpid` status into standard POSIX exit code
-        (`128 + signal` when terminated by an uncaught signal). */
     static func decodeWaitStatus(_ status: Int32) -> Int32 {
         let low7 = status & 0x7F
         if low7 == 0 {
