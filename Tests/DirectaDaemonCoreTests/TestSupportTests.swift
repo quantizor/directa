@@ -1,4 +1,5 @@
 import Darwin
+import DirectaKit
 import DirectaTestSupport
 import Foundation
 import Testing
@@ -452,6 +453,26 @@ import os
 
         #expect(choice == TestPorts.BlockChoice(heldPorts: [], leased: 200..<210, leasedByOtherRuns: [100]))
         #expect(probed == Array(200..<210))
+    }
+
+    @Test func aBlockIsProbedOnlyUntilItsFirstHeldPort() {
+        var probed: [Int] = []
+        let choice = TestPorts.chooseBlock(
+            bases: [100, 200], span: 10, tryLock: { _ in true }, unlock: { _ in },
+            isHeld: { probed.append($0); return $0 == 103 })
+
+        #expect(choice == TestPorts.BlockChoice(heldPorts: [103], leased: 200..<210, leasedByOtherRuns: []))
+        #expect(probed == [100, 101, 102, 103] + Array(200..<210))
+    }
+
+    @Test(arguments: [
+        (LoopbackProbe.Outcome.listening, true),
+        (LoopbackProbe.Outcome.timedOut, true),
+        (LoopbackProbe.Outcome.refused, false),
+        (LoopbackProbe.Outcome.failed, false),
+    ])
+    func aPortCountsAsHeldOnlyWhenSomethingAnswersOrStalls(outcome: LoopbackProbe.Outcome, held: Bool) {
+        #expect(TestPorts.isHeld(outcome) == held)
     }
 
     @Test func whenEveryBlockIsTakenTheChoiceNamesWhoHoldsEach() {

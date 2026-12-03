@@ -593,16 +593,22 @@ enum TestPorts {
                 choice.leasedByOtherRuns.append(base)
                 continue
             }
-            let held = (base..<(base + span)).filter(isHeld)
-            guard held.isEmpty else {
+            if let firstHeld = (base..<(base + span)).first(where: isHeld) {
                 unlock(base)
-                choice.heldPorts.append(contentsOf: held)
+                choice.heldPorts.append(firstHeld)
                 continue
             }
             choice.leased = base..<(base + span)
             return choice
         }
         return choice
+    }
+
+    static func isHeld(_ outcome: LoopbackProbe.Outcome) -> Bool {
+        switch outcome {
+        case .listening, .timedOut: true
+        case .failed, .refused: false
+        }
     }
 
     static func exhaustedMessage(_ choice: BlockChoice, waited: Duration) -> String {
@@ -633,8 +639,7 @@ enum TestPorts {
                     if let descriptor = descriptors.removeValue(forKey: base) { close(descriptor) }
                 },
                 isHeld: { port in
-                    let outcome = LoopbackProbe.probe(port: port, timeoutMs: probeTimeoutMs)
-                    return outcome == .listening || outcome == .timedOut
+                    isHeld(LoopbackProbe.probe(port: port, timeoutMs: probeTimeoutMs))
                 })
             if let leased = choice.leased { return leased }
             let waited = clock.now - started
