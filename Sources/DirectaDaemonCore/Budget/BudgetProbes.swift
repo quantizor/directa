@@ -34,6 +34,7 @@ public struct BudgetProbes: Sendable {
     public var devServerFootprintMb: @Sendable () async -> Int
     public var freeDiskMb: @Sendable () async -> Int?
     public var isProcessStopped: @Sendable (pid_t) async -> Bool
+    public var isRegisteredProject: @Sendable (String) async -> Bool
     public var memoryStatusLevel: @Sendable () async -> Int?
     public var now: @Sendable () -> Date
     public var physicalMemoryBytes: @Sendable () -> UInt64
@@ -47,6 +48,7 @@ public struct BudgetProbes: Sendable {
         devServerFootprintMb: @escaping @Sendable () async -> Int,
         freeDiskMb: @escaping @Sendable () async -> Int?,
         isProcessStopped: @escaping @Sendable (pid_t) async -> Bool,
+        isRegisteredProject: @escaping @Sendable (String) async -> Bool = { _ in false },
         memoryStatusLevel: @escaping @Sendable () async -> Int?,
         now: @escaping @Sendable () -> Date = { Date() },
         physicalMemoryBytes: @escaping @Sendable () -> UInt64,
@@ -59,6 +61,7 @@ public struct BudgetProbes: Sendable {
         self.devServerFootprintMb = devServerFootprintMb
         self.freeDiskMb = freeDiskMb
         self.isProcessStopped = isProcessStopped
+        self.isRegisteredProject = isRegisteredProject
         self.memoryStatusLevel = memoryStatusLevel
         self.now = now
         self.physicalMemoryBytes = physicalMemoryBytes
@@ -72,7 +75,8 @@ public struct BudgetProbes: Sendable {
         `BlockingLane.system`. */
     public static func live(
         dataDir: URL,
-        devServerRootPids: @escaping @Sendable () async -> [pid_t]
+        devServerRootPids: @escaping @Sendable () async -> [pid_t],
+        isRegisteredProject: @escaping @Sendable (String) async -> Bool = { _ in false }
     ) -> BudgetProbes {
         let diskPath = dataDir.path
         return BudgetProbes(
@@ -99,6 +103,7 @@ public struct BudgetProbes: Sendable {
                     ProcessTree.isStopped(pid)
                 }
             },
+            isRegisteredProject: isRegisteredProject,
             memoryStatusLevel: {
                 await BlockingLane.system.run {
                     Self.readMemoryStatusLevel()

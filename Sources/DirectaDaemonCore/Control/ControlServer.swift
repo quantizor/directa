@@ -778,12 +778,16 @@ public actor Router {
         if let existing = budgetOverride ?? budgetStorage {
             return existing
         }
+        let registry = self.registry
         let coordinator = BudgetCoordinator(
             configFile: paths.budgetConfigFile,
             probes: BudgetProbes.live(
                 dataDir: paths.dataDir,
                 devServerRootPids: { [weak self] in
                     await self?.liveServerRootPids() ?? []
+                },
+                isRegisteredProject: { path in
+                    await registry.project(path) != nil
                 }))
         budgetStorage = coordinator
         return coordinator

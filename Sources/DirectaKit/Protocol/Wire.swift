@@ -1294,6 +1294,9 @@ public struct BudgetWaitingEvent: Codable, Equatable, Sendable {
     public var leases: [BudgetLeaseInfo]
     public var memoryMb: Int
     public var now: Date
+    /** True when `why.reason == .diskLow` and the waiting checkout is a
+        registered directa project, enabling a project-scoped cleanup hint. */
+    public var registeredCheckout: Bool?
     public var why: BudgetWaitReason
 
     public init(
@@ -1301,12 +1304,14 @@ public struct BudgetWaitingEvent: Codable, Equatable, Sendable {
         leases: [BudgetLeaseInfo],
         memoryMb: Int,
         now: Date,
+        registeredCheckout: Bool? = nil,
         why: BudgetWaitReason
     ) {
         self.head = head
         self.leases = leases
         self.memoryMb = memoryMb
         self.now = now
+        self.registeredCheckout = registeredCheckout
         self.why = why
     }
 }

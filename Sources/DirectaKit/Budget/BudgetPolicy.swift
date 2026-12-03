@@ -360,7 +360,14 @@ public enum BudgetWaitLine {
             }.joined(separator: "; ")
         }
         let headSuffix = formatHead(event.head)
-        return "\(BudgetPolicy.waitLinePrefix) waiting to run \(safeKind) \"\(safeLabel)\" (\(event.memoryMb) MB): \(formatReason(event.why)). Live leases: \(live).\(headSuffix) Nothing to do: this run starts by itself when it can."
+        let tail: String
+        if event.why.reason == .diskLow, event.registeredCheckout == true {
+            tail =
+                " Low disk: free space within this project (remove finished worktrees or rebuildable build/test caches, or run directa doctor --fix). This run starts by itself once free disk rises above \(BudgetPolicy.formatGb(mb: BudgetPolicy.diskWaitBelowMb)) GB."
+        } else {
+            tail = " Nothing to do: this run starts by itself when it can."
+        }
+        return "\(BudgetPolicy.waitLinePrefix) waiting to run \(safeKind) \"\(safeLabel)\" (\(event.memoryMb) MB): \(formatReason(event.why)). Live leases: \(live).\(headSuffix)\(tail)"
     }
 
     private static func formatReason(_ why: BudgetWaitReason) -> String {
@@ -413,7 +420,11 @@ public enum BudgetStatusFormatter {
             healthParts.append("memory level unreadable")
         }
         if let disk = status.freeDiskMb {
-            healthParts.append("free disk \(BudgetPolicy.formatGb(mb: disk)) GB")
+            let lowNote =
+                disk < BudgetPolicy.diskWaitBelowMb
+                ? " (low: prune finished worktrees/caches in this project or run directa doctor --fix)"
+                : ""
+            healthParts.append("free disk \(BudgetPolicy.formatGb(mb: disk)) GB\(lowNote)")
         } else {
             healthParts.append("free disk unreadable")
         }

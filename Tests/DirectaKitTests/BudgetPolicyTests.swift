@@ -223,4 +223,38 @@ import Testing
             inherited: ["DIRECTA_BUDGET_WORKERS": "4"], scale: scale)
         #expect(preserved["DIRECTA_BUDGET_WORKERS"] == "4")
     }
+
+    @Test func diskLowWaitLineIncludesCleanupHintOnlyForRegisteredProjects() {
+        let now = Date(timeIntervalSince1970: 1_752_868_125)
+        let leases = [
+            BudgetLeaseInfo(
+                backfill: false,
+                checkout: "/Users/me/code/pirl",
+                kind: "test",
+                label: "pnpm test",
+                leaseId: "l1",
+                memoryMb: 4_000,
+                pid: 1_001,
+                startedAt: now.addingTimeInterval(-30))
+        ]
+        let registeredEvent = BudgetWaitingEvent(
+            leases: leases,
+            memoryMb: 2_000,
+            now: now,
+            registeredCheckout: true,
+            why: BudgetWaitReason(freeDiskMb: 9_216, reason: .diskLow))
+        let registeredLine = BudgetWaitLine.format(kind: "guardrails", label: "pnpm guardrails", event: registeredEvent)
+        #expect(registeredLine.contains("Low disk: free space within this project"))
+        #expect(registeredLine.contains("directa doctor --fix"))
+
+        let unregisteredEvent = BudgetWaitingEvent(
+            leases: leases,
+            memoryMb: 2_000,
+            now: now,
+            registeredCheckout: nil,
+            why: BudgetWaitReason(freeDiskMb: 9_216, reason: .diskLow))
+        let unregisteredLine = BudgetWaitLine.format(kind: "guardrails", label: "pnpm guardrails", event: unregisteredEvent)
+        #expect(!unregisteredLine.contains("Low disk: free space within this project"))
+        #expect(unregisteredLine.contains("Nothing to do: this run starts by itself when it can."))
+    }
 }

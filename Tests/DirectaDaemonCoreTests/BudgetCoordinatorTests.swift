@@ -16,6 +16,7 @@ import Testing
             var freeDiskMb: Int? = 80_000
             var levelPercent: Int? = 65
             var physicalMemoryBytes: UInt64 = 32 * 1_024 * 1_024 * 1_024
+            var registeredProjects: Set<String> = []
         }
 
         let state: OSAllocatedUnfairLock<State>
@@ -35,6 +36,9 @@ import Testing
                 freeDiskMb: { box.state.withLock { $0.freeDiskMb } },
                 isProcessStopped: { pid in
                     useLiveStoppedCheck ? ProcessTree.isStopped(pid) : false
+                },
+                isRegisteredProject: { path in
+                    box.state.withLock { $0.registeredProjects.contains(path) }
                 },
                 memoryStatusLevel: { box.state.withLock { $0.levelPercent } },
                 physicalMemoryBytes: { box.state.withLock { $0.physicalMemoryBytes } },
@@ -376,6 +380,56 @@ import Testing
         await stoppedWaiter.close()
         await child.close()
         await intruder.close()
+        await holder.close()
+    }
+
+    @Test func diskLowWaitingEventFlagsRegisteredProjectForCleanupHint() async throws {
+        let projectPath = canonicalProjectPath("/tmp")
+        let probes = MutableProbes { state in
+            state.freeDiskMb = 9_000
+            state.registeredProjects = [projectPath]
+        }
+        let env = try await startBudgetServer(probes: probes.makeProbes(), overrideMb: 10_000)
+        defer { Task { await env.cleanup() } }
+
+        // First lease enters (disk floor only gates when another lease is live).
+        let holder = DaemonClient(socketPath: env.socketPath)
+        defer { Task { await holder.close() } }
+        let first = try await holder.request(
+            .budgetAcquire,
+            params: BudgetAcquireParams(
+                checkout: projectPath, kind: "test", label: "first", memoryMb: 2_000, pid: Int(getpid())),
+            expecting: BudgetAcquireResult.self)
+
+        // Second request for the registered project blocks on disk-low and receives registeredCheckout == true.
+        let events = OSAllocatedUnfairLock(initialState: [BudgetWaitingEvent]())
+        let waiter = DaemonClient(socketPath: env.socketPath)
+        defer { Task { await waiter.close() } }
+        let waitTask = Task {
+            try await waiter.requestWithEvents(
+                .budgetAcquire,
+                params: BudgetAcquireParams(
+                    checkout: projectPath, kind: "guardrails", label: "second", memoryMb: 1_000, pid: Int(getpid())),
+                expecting: BudgetAcquireResult.self,
+                readTimeoutSeconds: 10,
+                onEvent: { name, frame in
+                    guard name == BudgetWireEvent.waiting,
+                        let decoded = try? JSONCoding.decoder().decode(
+                            WireEvent<BudgetWaitingEvent>.self, from: frame)
+                    else { return }
+                    events.withLock { $0.append(decoded.params) }
+                })
+        }
+
+        let gotDiskHint = try await eventually(within: .seconds(3)) {
+            events.withLock { $0.contains { $0.why.reason == .diskLow && $0.registeredCheckout == true } }
+        }
+        #expect(gotDiskHint)
+
+        _ = try await holder.request(
+            .budgetRelease, params: BudgetReleaseParams(leaseId: first.leaseId), expecting: WireEmpty.self)
+        _ = try await waitTask.value
+        await waiter.close()
         await holder.close()
     }
 }

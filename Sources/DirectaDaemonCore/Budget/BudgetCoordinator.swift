@@ -390,15 +390,34 @@ public actor BudgetCoordinator {
         guard !dueIds.isEmpty else { return }
 
         let headStopped = await checkHeadStopped()
+        let diskLow = snapshot.freeDiskMb.map { $0 < BudgetPolicy.diskWaitBelowMb } ?? false
+        var registeredById: [String: Bool] = [:]
+        if diskLow {
+            for id in dueIds {
+                if let waiter = queue.first(where: { $0.waiterId == id }) {
+                    registeredById[id] = await probes.isRegisteredProject(waiter.checkout)
+                }
+            }
+        }
         for id in dueIds {
-            sendWaitingEvent(waiterId: id, snapshot: snapshot, headStopped: headStopped)
+            sendWaitingEvent(
+                waiterId: id,
+                snapshot: snapshot,
+                headStopped: headStopped,
+                registeredCheckout: registeredById[id] == true)
         }
     }
 
     private func notifyWaiter(waiterId: String, snapshot: BudgetSystemSnapshot) async {
-        guard queue.contains(where: { $0.waiterId == waiterId }) else { return }
+        guard let waiter = queue.first(where: { $0.waiterId == waiterId }) else { return }
         let headStopped = await checkHeadStopped()
-        sendWaitingEvent(waiterId: waiterId, snapshot: snapshot, headStopped: headStopped)
+        let diskLow = snapshot.freeDiskMb.map { $0 < BudgetPolicy.diskWaitBelowMb } ?? false
+        let registered = diskLow ? await probes.isRegisteredProject(waiter.checkout) : false
+        sendWaitingEvent(
+            waiterId: waiterId,
+            snapshot: snapshot,
+            headStopped: headStopped,
+            registeredCheckout: registered)
     }
 
     private func checkHeadStopped() async -> Bool {
@@ -407,7 +426,10 @@ public actor BudgetCoordinator {
     }
 
     private func sendWaitingEvent(
-        waiterId: String, snapshot: BudgetSystemSnapshot, headStopped: Bool
+        waiterId: String,
+        snapshot: BudgetSystemSnapshot,
+        headStopped: Bool,
+        registeredCheckout: Bool
     ) {
         guard let index = queue.firstIndex(where: { $0.waiterId == waiterId }) else { return }
         if queue[index].isClosed() {
@@ -438,6 +460,7 @@ public actor BudgetCoordinator {
             leases: leases.map(\.info),
             memoryMb: min(waiter.requestMb, baseMb),
             now: now,
+            registeredCheckout: (why.reason == .diskLow && registeredCheckout) ? true : nil,
             why: why)
 
         queue[index].lastNotifiedAt = now
