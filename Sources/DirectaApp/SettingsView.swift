@@ -38,6 +38,7 @@ struct SettingsView: View {
     @State private var budgetActualPercent: Int?
     @State private var budgetEditing = false
     @State private var budgetSaving = false
+    @State private var budgetSyncing = false
     @State private var budgetError: String?
 
     private var owner: CLIOwner { SetupPlanner.cliOwner() }
@@ -144,7 +145,7 @@ struct SettingsView: View {
 
             Slider(
                 value: $budgetPercent,
-                in: Double(BudgetPolicy.sliderMinPercent)...Double(BudgetPolicy.sliderMaxPercent),
+                in: Double(BudgetPolicy.minUsablePercent)...Double(BudgetPolicy.maxUsablePercent),
                 step: Double(BudgetPolicy.sliderStepPercent)
             ) {
                 Text("Machine run budget")
@@ -162,7 +163,7 @@ struct SettingsView: View {
             .accessibilityValue("\(displayedPercent) percent")
             .disabled(budgetActualPercent == nil || budgetSaving)
             .onChange(of: budgetPercent) { _, next in
-                guard !budgetEditing, let actual = budgetActualPercent else { return }
+                guard !budgetSyncing, !budgetEditing, let actual = budgetActualPercent else { return }
                 let chosen = Int(next.rounded())
                 if chosen != actual {
                     commitBudgetPercent(chosen)
@@ -293,10 +294,18 @@ struct SettingsView: View {
     }
 
     private func showBudgetStatus(_ status: BudgetStatusResult) {
+        budgetSyncing = true
         budgetStatus = status
         budgetActualPercent = status.usablePercent
-        budgetPercent = Double(
-            min(max(status.usablePercent, BudgetPolicy.sliderMinPercent), BudgetPolicy.sliderMaxPercent))
+        budgetPercent = Double(BudgetPolicy.clampedUsablePercent(status.usablePercent))
+        budgetSyncing = false
+    }
+
+    private func restoreBudgetPercent() {
+        guard let actual = budgetActualPercent else { return }
+        budgetSyncing = true
+        budgetPercent = Double(BudgetPolicy.clampedUsablePercent(actual))
+        budgetSyncing = false
     }
 
     private func refreshBudget() {
@@ -332,14 +341,10 @@ struct SettingsView: View {
                 showBudgetStatus(status)
             } catch let error as WireError where error.isUnknownMethod(.budgetConfigure) {
                 budgetError = "Restart the daemon to save machine budget changes."
-                if let actual = budgetActualPercent {
-                    budgetPercent = Double(actual)
-                }
+                restoreBudgetPercent()
             } catch {
                 budgetError = error.localizedDescription
-                if let actual = budgetActualPercent {
-                    budgetPercent = Double(actual)
-                }
+                restoreBudgetPercent()
             }
             await client.close()
             budgetSaving = false

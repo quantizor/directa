@@ -16,6 +16,7 @@ public actor DaemonClient {
     private var buffer = NDJSONBuffer()
     private var fd: Int32 = -1
     private var nextID = 0
+    public private(set) var didCompleteHello = false
     public private(set) var hello: HelloParams?
 
     private let socketPath: String
@@ -113,6 +114,7 @@ public actor DaemonClient {
                 )
             }
             hello = frame.params
+            didCompleteHello = true
         } catch {
             disconnect()
             throw error

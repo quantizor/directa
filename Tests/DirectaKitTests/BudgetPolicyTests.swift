@@ -53,19 +53,45 @@ import Testing
     }
 
     @Test func grantWorkersExpandsWithinHalfRoomAndCapsOnBackfillOrLowMemory() {
-        let scale = BudgetWorkerScale(extraMb: 1_000, maxWorkers: 8, minWorkers: 2)
-        let normal = BudgetPolicy.grantWorkers(
+        let scale = BudgetWorkerScale(extraMb: 1_000, maxWorkers: 16, minWorkers: 2)
+        // Half-room is strictly the smallest bound: room=12000 -> half=6000 -> +6 -> 8 (below max 16 and cores 12).
+        let memoryBound = BudgetPolicy.grantWorkers(
             budgetMb: 20_000,
-            cpuCount: 12,
+            cpuCount: 16,
             usablePercent: 75,
             levelPercent: 60,
             liveMb: 4_000,
             memoryMb: 4_000,
             scale: scale,
             allowGrowth: true)
-        // room = 12000 -> half = 6000 -> +6 workers -> min(8, 9, 2+6) = 8
-        #expect(normal.workers == 8)
-        #expect(normal.memoryMb == 10_000)
+        #expect(memoryBound.workers == 8)
+        #expect(memoryBound.memoryMb == 10_000)
+
+        // Usable cores is strictly the smallest bound: 8 * 75% = 6 cores (below max 16 and memory bound).
+        let coreBound = BudgetPolicy.grantWorkers(
+            budgetMb: 100_000,
+            cpuCount: 8,
+            usablePercent: 75,
+            levelPercent: 60,
+            liveMb: 0,
+            memoryMb: 4_000,
+            scale: scale,
+            allowGrowth: true)
+        #expect(coreBound.workers == 6)
+        #expect(coreBound.memoryMb == 8_000)
+
+        // Fixed workers (min == max, extraMb == 0).
+        let fixed = BudgetPolicy.grantWorkers(
+            budgetMb: 20_000,
+            cpuCount: 12,
+            usablePercent: 75,
+            levelPercent: 60,
+            liveMb: 0,
+            memoryMb: 4_000,
+            scale: BudgetWorkerScale(extraMb: 0, maxWorkers: 2, minWorkers: 2),
+            allowGrowth: true)
+        #expect(fixed.workers == 2)
+        #expect(fixed.memoryMb == 4_000)
 
         let backfilled = BudgetPolicy.grantWorkers(
             budgetMb: 20_000,
@@ -256,5 +282,109 @@ import Testing
         let unregisteredLine = BudgetWaitLine.format(kind: "guardrails", label: "pnpm guardrails", event: unregisteredEvent)
         #expect(!unregisteredLine.contains("Low disk: free space within this project"))
         #expect(unregisteredLine.contains("Nothing to do: this run starts by itself when it can."))
+    }
+
+    @Test func backfillFreezesWhenNoRegularLeasesRemainEvenIfDevServersDipBudgetBelowHead() {
+        // Dev servers dipped budgetMb (14576) below headMb (20000); regular work exited (regularLiveMb == 0),
+        // leaving only backfill B1. Backfill MUST freeze so B1 drains and H enters as a lone run.
+        let leases = [BudgetScheduledLease(backfill: true, leaseId: "bf1", memoryMb: 2_000)]
+        let queue = [
+            BudgetScheduledWaiter(requestMb: 20_000, waiterId: "head"),
+            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "small-2"),
+        ]
+        let admitted = BudgetPolicy.schedule(
+            leases: leases,
+            queue: queue,
+            baseBudgetMb: 24_576,
+            budgetMb: 14_576,
+            cpuCount: 12,
+            usablePercent: 75,
+            levelPercent: 60,
+            freeDiskMb: 50_000)
+        #expect(admitted.isEmpty)
+    }
+
+    @Test func oversizedRequestClampsToBaseBudgetAndHealthFloorsBlockBackfill() {
+        let clamped = BudgetPolicy.schedule(
+            leases: [],
+            queue: [BudgetScheduledWaiter(requestMb: 60_000, waiterId: "huge")],
+            baseBudgetMb: 24_000,
+            budgetMb: 24_000,
+            cpuCount: 12,
+            usablePercent: 75,
+            levelPercent: 60,
+            freeDiskMb: 50_000)
+        #expect(clamped.count == 1)
+        #expect(clamped[0].memoryMb == 24_000)
+
+        let regular = [BudgetScheduledLease(backfill: false, leaseId: "r1", memoryMb: 18_000)]
+        let queue = [
+            BudgetScheduledWaiter(requestMb: 10_000, waiterId: "head"),
+            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "small"),
+        ]
+        #expect(
+            BudgetPolicy.schedule(
+                leases: regular, queue: queue, baseBudgetMb: 24_000, budgetMb: 24_000,
+                cpuCount: 12, usablePercent: 75, levelPercent: 25, freeDiskMb: 50_000
+            ).isEmpty)
+        #expect(
+            BudgetPolicy.schedule(
+                leases: regular, queue: queue, baseBudgetMb: 24_000, budgetMb: 24_000,
+                cpuCount: 12, usablePercent: 75, levelPercent: 60, freeDiskMb: 8_192
+            ).isEmpty)
+    }
+
+    @Test func statusFormatterWaitReasonAndLeasedEnvironmentCoverAllBranches() {
+        let now = Date(timeIntervalSince1970: 1_752_868_125)
+        let leases = [BudgetScheduledLease(backfill: false, leaseId: "r1", memoryMb: 18_000)]
+        #expect(
+            BudgetPolicy.waitReason(
+                for: BudgetScheduledWaiter(requestMb: 2_000, waiterId: "w2"),
+                isHead: false, leases: leases, baseBudgetMb: 24_000, budgetMb: 24_000,
+                levelPercent: 60, freeDiskMb: 50_000
+            ).reason == .turn)
+        #expect(
+            BudgetPolicy.waitReason(
+                for: BudgetScheduledWaiter(requestMb: 8_000, waiterId: "w2"),
+                isHead: false, leases: leases, baseBudgetMb: 24_000, budgetMb: 24_000,
+                levelPercent: 60, freeDiskMb: 50_000
+            ).reason == .room)
+
+        let scale = BudgetWorkerScale(extraMb: 500, maxWorkers: 6, minWorkers: 2)
+        let withWorkers = BudgetPolicy.leasedEnvironment(
+            inherited: ["DIRECTA_BUDGET_WORKERS": "2"], leaseId: "l1", workers: 5, scale: scale)
+        #expect(withWorkers["DIRECTA_BUDGET_LEASE"] == "l1")
+        #expect(withWorkers["DIRECTA_BUDGET_WORKERS"] == "5")
+        let ancestorJoin = BudgetPolicy.leasedEnvironment(
+            inherited: [:], leaseId: "l1", workers: nil, scale: scale)
+        #expect(ancestorJoin["DIRECTA_BUDGET_WORKERS"] == "2")
+
+        let status = BudgetStatusResult(
+            budgetMb: 12_000,
+            budgetOverrideMb: 12_000,
+            devServerRssMb: 0,
+            freeDiskMb: 8_192,
+            freeMb: 6_000,
+            leasedMb: 6_000,
+            leases: [
+                BudgetLeaseInfo(
+                    backfill: true, checkout: "/tmp/app", kind: "test", label: "unit\n",
+                    leaseId: "l1", memoryMb: 6_000, pid: 100, startedAt: now.addingTimeInterval(-10), workers: 2)
+            ],
+            levelPercent: nil,
+            physicalMemoryMb: 32_768,
+            queue: [
+                BudgetWaiterInfo(
+                    checkout: "/tmp/app", kind: "browser", label: "e2e", memoryMb: 8_000,
+                    pid: 200, queuedAt: now.addingTimeInterval(-5), stopped: true, waiterId: "w1")
+            ],
+            usableCores: 9,
+            usablePercent: 75)
+        let rendered = BudgetStatusFormatter.format(status, now: now)
+        #expect(rendered.contains("override 12000 MB"))
+        #expect(rendered.contains("memory level unreadable"))
+        #expect(rendered.contains("free disk 8 GB (low: prune finished worktrees/caches"))
+        #expect(rendered.contains("2w [backfill]"))
+        #expect(rendered.contains("[stopped]"))
     }
 }

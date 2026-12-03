@@ -118,7 +118,7 @@ import Testing
         }
         #expect(headQueued)
 
-        // 3. Small job W1 (2000 MB <= backfillCap 2500 MB) backfills at minWorkers!
+        // 3. Small job W1 (2500 MB == backfillCap 2500 MB) backfills at minWorkers!
         let bf1 = DaemonClient(socketPath: env.socketPath)
         defer { Task { await bf1.close() } }
         let bfResult = try await bf1.request(
@@ -127,24 +127,45 @@ import Testing
                 checkout: "/tmp/p",
                 kind: "typecheck",
                 label: "small-1",
-                memoryMb: 2_000,
+                memoryMb: 2_500,
                 pid: Int(getpid()),
                 scale: BudgetWorkerScale(extraMb: 500, maxWorkers: 6, minWorkers: 2)),
             expecting: BudgetAcquireResult.self)
         #expect(bfResult.backfill)
         #expect(bfResult.workers == 2)
-        #expect(bfResult.memoryMb == 2_000)
+        #expect(bfResult.memoryMb == 2_500)
 
-        // 4. Release regular lease r1: regularLiveMb drops to 0, bf1 (2000 MB) still live.
-        //    Wait: 2000 + 8000 <= 10000 -> H admits immediately!
-        //    First test backfill freeze by holding a 2500 MB backfill instead:
-        //    Actually let's verify freeze with a 9000 MB head in the next step, or check H admits here:
+        // 4. Release regular lease r1: regularLiveMb drops to 0 while bf1 (2500 MB) is still live.
+        //    2500 + 8000 = 10500 > 10000 so H must still wait, AND regularLiveMb (0) + 8000 <= 10000
+        //    so backfill MUST FREEZE: a second small job bf2 (1000 MB) must queue behind H!
         _ = try await holder.request(
             .budgetRelease, params: BudgetReleaseParams(leaseId: r1.leaseId), expecting: WireEmpty.self)
+        let bf2 = DaemonClient(socketPath: env.socketPath)
+        defer { Task { await bf2.close() } }
+        let bf2Task = Task {
+            try await bf2.requestWithEvents(
+                .budgetAcquire,
+                params: BudgetAcquireParams(
+                    checkout: "/tmp/p", kind: "typecheck", label: "small-2", memoryMb: 1_000, pid: Int(getpid())),
+                expecting: BudgetAcquireResult.self,
+                readTimeoutSeconds: 10,
+                onEvent: { _, _ in })
+        }
+        let bf2QueuedBehindHead = try await eventually(within: .seconds(3)) {
+            await env.coordinator.status().queue.map(\.label) == ["head", "small-2"]
+        }
+        #expect(bf2QueuedBehindHead)
+
+        // 5. Release bf1 -> head admits first, and small-2 (1000 MB) fits beside head (8000 + 1000 <= 10000).
+        _ = try await bf1.request(
+            .budgetRelease, params: BudgetReleaseParams(leaseId: bfResult.leaseId), expecting: WireEmpty.self)
         let headResult = try await headTask.value
         #expect(!headResult.backfill)
         #expect(headResult.memoryMb == 8_000)
+        let bf2Result = try await bf2Task.value
+        #expect(!bf2Result.backfill)
 
+        await bf2.close()
         await bf1.close()
         await headClient.close()
         await holder.close()
@@ -431,5 +452,107 @@ import Testing
         _ = try await waitTask.value
         await waiter.close()
         await holder.close()
+    }
+
+    @Test func sigkillOfQueuedHeadWaiterRemovesItAndPromotesNextWaiter() async throws {
+        let probes = MutableProbes()
+        let env = try await startBudgetServer(probes: probes.makeProbes(), overrideMb: 10_000)
+        defer { Task { await env.cleanup() } }
+
+        // Hold 5000 MB so an 8000 MB head waiter blocks, while a 4000 MB second waiter would fit if head vanishes.
+        let holder = DaemonClient(socketPath: env.socketPath)
+        defer { Task { await holder.close() } }
+        let held = try await holder.request(
+            .budgetAcquire,
+            params: BudgetAcquireParams(
+                checkout: "/tmp/p", kind: "test", label: "holder", memoryMb: 5_000, pid: Int(getpid())),
+            expecting: BudgetAcquireResult.self)
+
+        let script = """
+        import json, os, socket, sys, time
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(sys.argv[1])
+        f = s.makefile('rwb', buffering=0)
+        f.readline()
+        req = {"id":"1","method":"budget.acquire","params":{"checkout":"/tmp/p","kind":"browser","label":"queued-victim","memoryMb":8000,"pid":os.getpid()}}
+        f.write((json.dumps(req) + "\\n").encode())
+        time.sleep(60)
+        """
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        proc.arguments = ["-c", script, env.socketPath]
+        try proc.run()
+        let victimPid = proc.processIdentifier
+        defer {
+            if proc.isRunning { kill(victimPid, SIGKILL) }
+        }
+
+        let victimQueued = try await eventually(within: .seconds(5)) {
+            await env.coordinator.status().queue.map(\.label) == ["queued-victim"]
+        }
+        #expect(victimQueued)
+
+        // Waiter #2 wants 4000 MB (> backfillCap 2500 MB, so it must wait behind queued-victim).
+        let waiter2 = DaemonClient(socketPath: env.socketPath)
+        defer { Task { await waiter2.close() } }
+        let waiter2Task = Task {
+            try await waiter2.requestWithEvents(
+                .budgetAcquire,
+                params: BudgetAcquireParams(
+                    checkout: "/tmp/p", kind: "test", label: "second", memoryMb: 4_000, pid: Int(getpid())),
+                expecting: BudgetAcquireResult.self,
+                readTimeoutSeconds: 10,
+                onEvent: { _, _ in })
+        }
+        let bothQueued = try await eventually(within: .seconds(3)) {
+            await env.coordinator.status().queue.map(\.label) == ["queued-victim", "second"]
+        }
+        #expect(bothQueued)
+
+        // SIGKILL the queued head waiter -> immediately removed -> waiter2 promotes and admits (5000 + 4000 <= 10000)!
+        kill(victimPid, SIGKILL)
+        let admitted2 = try await waiter2Task.value
+        #expect(!admitted2.backfill)
+        #expect(admitted2.memoryMb == 4_000)
+
+        let status = await env.coordinator.status()
+        #expect(status.queue.isEmpty)
+        #expect(Set(status.leases.map(\.label)) == ["holder", "second"])
+
+        // Idempotent release + invalid configure refusal + reload persistence + reset to 75%.
+        _ = try await holder.request(
+            .budgetRelease, params: BudgetReleaseParams(leaseId: held.leaseId), expecting: WireEmpty.self)
+        _ = try await holder.request(
+            .budgetRelease, params: BudgetReleaseParams(leaseId: held.leaseId), expecting: WireEmpty.self)
+        await #expect(throws: WireError.self) {
+            _ = try await holder.request(
+                .budgetConfigure, params: BudgetConfigureParams(usablePercent: 5), expecting: BudgetStatusResult.self)
+        }
+        _ = try await holder.request(
+            .budgetConfigure, params: BudgetConfigureParams(usablePercent: 55), expecting: BudgetStatusResult.self)
+        let reloaded = BudgetCoordinator(configFile: env.configFile, probes: probes.makeProbes())
+        #expect(await reloaded.status().usablePercent == 55)
+        await reloaded.stop()
+        let resetStatus = try await holder.request(
+            .budgetConfigure, params: BudgetConfigureParams(usablePercent: nil), expecting: BudgetStatusResult.self)
+        #expect(resetStatus.usablePercent == 75)
+
+        await waiter2.close()
+        await holder.close()
+    }
+
+    @Test func liveDarwinProbesAndProcessTreeHelpersReturnValidReadings() {
+        let selfPid = getpid()
+        let ancestors = ProcessTree.ancestorPids(of: selfPid)
+        #expect(ancestors.first == getppid())
+        #expect(ProcessTree.ancestorPids(of: 1).isEmpty)
+        #expect(ProcessTree.ancestorPids(of: selfPid, maxDepth: 1).count <= 1)
+        #expect(ProcessTree.descendantAndSessionPids(of: [selfPid]).contains(selfPid))
+        #expect(BudgetProbes.readFreeDiskMb(at: "/tmp") != nil)
+        #expect(BudgetProbes.readFreeDiskMb(at: "/nonexistent-directa-path-check") == nil)
+        #expect(BudgetProbes.sampleFootprintMb(roots: [selfPid]) > 0)
+        if let level = BudgetProbes.readMemoryStatusLevel() {
+            #expect((0...100).contains(level))
+        }
     }
 }

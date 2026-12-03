@@ -208,7 +208,7 @@ struct BudgetRun: AsyncParsableCommand {
         note: @escaping @Sendable (String) -> Void
     ) async -> AcquireOutcome {
         var didBootstrap = false
-        let restoreDeadline = ContinuousClock.now.advanced(by: .seconds(restoreWaitSeconds))
+        var restoreDeadline: ContinuousClock.Instant?
         var reconnectDeadline: ContinuousClock.Instant?
         var everConnected = false
 
@@ -233,6 +233,11 @@ struct BudgetRun: AsyncParsableCommand {
                     })
                 return .leased(client, result)
             } catch let error as WireError {
+                /** A completed hello handshake proves the daemon was reachable
+                    before this failure (e.g. daemon restarted mid-wait). */
+                if await client.didCompleteHello {
+                    everConnected = true
+                }
                 await client.close()
 
                 if error.isUnknownMethod(.budgetAcquire) {
@@ -243,7 +248,11 @@ struct BudgetRun: AsyncParsableCommand {
 
                 if error.code == .daemonStarting {
                     everConnected = true
-                    if ContinuousClock.now < restoreDeadline {
+                    let deadline =
+                        restoreDeadline
+                        ?? ContinuousClock.now.advanced(by: .seconds(restoreWaitSeconds))
+                    restoreDeadline = deadline
+                    if ContinuousClock.now < deadline {
                         try? await Task.sleep(for: .milliseconds(250))
                         continue
                     }
@@ -364,6 +373,18 @@ struct BudgetHold: AsyncParsableCommand {
         return lines.joined(separator: "\n")
     }
 
+    static func fallbackWorkers(
+        inherited: [String: String], scale: BudgetWorkerScale?
+    ) -> Int? {
+        guard let scale else { return nil }
+        if let raw = inherited[BudgetPolicy.workersEnvironmentKey],
+            let parsed = Int(raw), parsed > 0
+        {
+            return parsed
+        }
+        return scale.minWorkers
+    }
+
     func run() async throws {
         if let error = Self.usageError(
             memoryMb: memoryMb,
@@ -386,13 +407,15 @@ struct BudgetHold: AsyncParsableCommand {
         let inherited = ProcessInfo.processInfo.environment
 
         if BudgetPolicy.shouldBypass(environment: inherited) {
-            let inheritedLease = inherited[BudgetPolicy.leaseEnvironmentKey]
+            let leaseId =
+                inherited[BudgetPolicy.leaseEnvironmentKey].flatMap { $0.isEmpty ? nil : $0 }
+                ?? "bypass"
             let synthetic = BudgetAcquireResult(
                 backfill: false,
                 budgetMb: 0,
-                leaseId: (inheritedLease?.isEmpty == false ? inheritedLease! : "bypass"),
+                leaseId: leaseId,
                 memoryMb: 0,
-                workers: scale?.minWorkers)
+                workers: Self.fallbackWorkers(inherited: inherited, scale: scale))
             Self.emitGrant(synthetic, json: global.json)
             await BudgetHoldWaiter.waitUntilReleased()
             return
@@ -414,11 +437,14 @@ struct BudgetHold: AsyncParsableCommand {
             note: { CLIRunner.note($0) })
 
         switch outcome {
-        case .leased(let client, let result):
+        case .leased(let client, var result):
             if let ancestorPid = result.joinedAncestorPid {
                 CLIRunner.note(
                     "\(BudgetPolicy.waitLinePrefix) warning: joined ancestor lease (pid \(ancestorPid)) because \(BudgetPolicy.leaseEnvironmentKey) did not reach this process."
                 )
+                if result.workers == nil {
+                    result.workers = Self.fallbackWorkers(inherited: inherited, scale: scale)
+                }
             }
             Self.emitGrant(result, json: global.json)
             await BudgetHoldWaiter.waitUntilReleased()
@@ -438,7 +464,7 @@ struct BudgetHold: AsyncParsableCommand {
                 budgetMb: 0,
                 leaseId: "fallback",
                 memoryMb: 0,
-                workers: scale?.minWorkers)
+                workers: Self.fallbackWorkers(inherited: inherited, scale: scale))
             Self.emitGrant(synthetic, json: global.json)
             await BudgetHoldWaiter.waitUntilReleased()
         }
@@ -607,7 +633,7 @@ enum BudgetChildRunner {
         posix_spawnattr_setsigmask(&attr, &emptyMask)
         posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK))
 
-        let argvStrings = ["/usr/bin/env"] + command
+        let argvStrings = ["/usr/bin/env", "--"] + command
         let cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
         defer { for ptr in cArgv { free(ptr) } }
 

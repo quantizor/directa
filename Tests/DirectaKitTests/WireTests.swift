@@ -943,5 +943,13 @@ import Testing
         #expect(BudgetConfigureParams(usablePercent: 96).refusal()?.code == .usage)
         #expect(BudgetConfigureParams(usablePercent: 75).refusal() == nil)
         #expect(BudgetConfigureParams(usablePercent: nil).refusal() == nil)
+        #expect(BudgetWorkerScale(extraMb: 0, maxWorkers: 2, minWorkers: 2).refusal() == nil)
+        #expect(BudgetWorkerScale(extraMb: 100, maxWorkers: 1, minWorkers: 2).refusal()?.code == .usage)
+        #expect(
+            BudgetAcquireParams(
+                checkout: "/tmp", kind: "   ", label: "x", memoryMb: 1_000, pid: 10
+            ).refusal()?.code == .usage)
+        #expect(WireError(code: .daemonUnreachable, message: WireError.readTimeoutMessage).isReadTimeout)
+        #expect(!WireError(code: .daemonUnreachable, message: "daemon closed the connection").isReadTimeout)
     }
 }

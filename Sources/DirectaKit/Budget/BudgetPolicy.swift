@@ -68,8 +68,6 @@ public enum BudgetPolicy {
     public static let maxUsablePercent = 95
     public static let maxWorkers = 1_024
     public static let minUsablePercent = 10
-    public static let sliderMaxPercent = 90
-    public static let sliderMinPercent = 25
     public static let sliderStepPercent = 5
     public static let waitLineIntervalSeconds: TimeInterval = 60
     public static let waitLinePrefix = "directa budget:"
@@ -227,7 +225,7 @@ public enum BudgetPolicy {
         }
 
         let headMb = min(head.requestMb, baseBudgetMb)
-        guard regularLiveMb + headMb > budgetMb else {
+        guard regularLiveMb > 0, regularLiveMb + headMb > budgetMb else {
             return admitted
         }
 
@@ -335,11 +333,10 @@ public enum BudgetPolicy {
     }
 
     public static func formatGb(mb: Int) -> String {
-        let tenths = (Double(max(0, mb)) / mbPerGb * 10.0).rounded(.down) / 10.0
-        if tenths.truncatingRemainder(dividingBy: 1) == 0 {
-            return String(Int(tenths))
-        }
-        return String(format: "%.1f", tenths)
+        let scaled = Int((Double(max(0, mb)) / mbPerGb * 10.0).rounded(.down))
+        let whole = scaled / 10
+        let tenth = scaled % 10
+        return tenth == 0 ? "\(whole)" : "\(whole).\(tenth)"
     }
 }
 

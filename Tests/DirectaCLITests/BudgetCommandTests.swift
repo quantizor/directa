@@ -2,11 +2,12 @@ import ArgumentParser
 import DirectaKit
 import DirectaTestSupport
 import Foundation
+import os
 import Testing
 
 @testable import directa
 
-@Suite(.temporaryTree) struct BudgetCommandTests {
+@Suite(.serialized, .temporaryTree) struct BudgetCommandTests {
     @Test func parsesBudgetRunOptionsAndVerbatimCommandAfterTerminator() throws {
         let cmd = try BudgetRun.parse([
             "--mb", "6000",
@@ -145,15 +146,33 @@ import Testing
         #expect(
             BudgetHold.formatHumanGrant(grant)
                 == "DIRECTA_BUDGET_LEASE=lease-9\nDIRECTA_BUDGET_WORKERS=4")
+        #expect(
+            BudgetHold.formatHumanGrant(
+                BudgetAcquireResult(backfill: false, budgetMb: 24_576, leaseId: "lease-9", memoryMb: 4_096)
+            ) == "DIRECTA_BUDGET_LEASE=lease-9")
+        #expect(
+            BudgetHold.fallbackWorkers(
+                inherited: ["DIRECTA_BUDGET_WORKERS": "6"],
+                scale: BudgetWorkerScale(extraMb: 500, maxWorkers: 6, minWorkers: 2)) == 6)
+        #expect(BudgetRun.resolvedLabel(explicit: "   ", command: ["pnpm", "test"]) == "pnpm test")
+        #expect(BudgetRun.resolvedLabel(explicit: nil, command: [String(repeating: "a", count: 150)]).count == 120)
 
-        // Prove BudgetHoldWaiter suspends until the input pipe reaches EOF without blocking the pool.
+        // Prove BudgetHoldWaiter ignores non-EOF bytes and only releases once the input pipe closes.
         let pipe = Pipe()
         let readFd = pipe.fileHandleForReading.fileDescriptor
         let writeHandle = pipe.fileHandleForWriting
+        let finished = OSAllocatedUnfairLock(initialState: false)
         let holdTask = Task {
             await BudgetHoldWaiter.waitUntilReleased(inputFd: readFd)
+            finished.withLock { $0 = true }
         }
+        try writeHandle.write(contentsOf: Data("keep-open\n".utf8))
+        let releasedEarly = try await eventually(within: .milliseconds(80)) {
+            finished.withLock { $0 }
+        }
+        #expect(!releasedEarly)
         try writeHandle.close()
         await holdTask.value
+        #expect(finished.withLock { $0 })
     }
 }

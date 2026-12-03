@@ -81,11 +81,13 @@ public actor BudgetCoordinator {
     private let probes: BudgetProbes
 
     private var cachedRss: (at: ContinuousClock.Instant, mb: Int)?
-    private var inFlightProbe: Task<BudgetSystemSnapshot, Never>?
+    private var inFlightProbe: (generation: UInt64, task: Task<BudgetSystemSnapshot, Never>)?
     private var lastSnapshot: BudgetSystemSnapshot?
     private var leases: [LiveLease] = []
     private var nextSequence: UInt64 = 0
     private var queue: [QueuedWaiter] = []
+    private var rssGeneration: UInt64 = 0
+    private var stopped = false
     private var tickerTask: Task<Void, Never>?
     private var usablePercent: Int
     private var warnedDiskUnreadable = false
@@ -115,6 +117,7 @@ public actor BudgetCoordinator {
     /** Stops the background waiter ticker and releases any pending waiters as
         disconnected. Called on daemon drain/shutdown and test teardown. */
     public func stop() {
+        stopped = true
         tickerTask?.cancel()
         tickerTask = nil
         let pending = queue
@@ -128,8 +131,9 @@ public actor BudgetCoordinator {
     /** Invalidates the cached dev-server footprint after an explicit
         `server.stop` or `group.down`, then re-evaluates queued waiters. */
     public func invalidateDevServerRssCache() {
+        rssGeneration &+= 1
         cachedRss = nil
-        guard !queue.isEmpty else { return }
+        guard !stopped, !queue.isEmpty else { return }
         Task { [weak self] in
             await self?.refreshAndSchedule(notifyDueWaiters: false)
         }
@@ -146,7 +150,7 @@ public actor BudgetCoordinator {
         if let error = params.refusal() {
             throw error
         }
-        guard !isClosed() else { return .disconnected }
+        guard !stopped, !isClosed() else { return .disconnected }
 
         /** Assign FIFO arrival sequence synchronously before any `await` so
             concurrent callers cannot invert arrival order across probe reads. */
@@ -160,11 +164,11 @@ public actor BudgetCoordinator {
             `DIRECTA_BUDGET_LEASE`) before admitting or queueing. */
         if !leases.isEmpty, let narrowPid = ProcessTree.narrowed(params.pid) {
             let ancestors = await probes.ancestorPids(narrowPid)
-            guard !isClosed() else { return .disconnected }
+            guard !stopped, !isClosed() else { return .disconnected }
             let ancestorSet = Set(ancestors.map(Int.init))
             if let parentLease = leases.first(where: { ancestorSet.contains($0.pid) }) {
                 let snapshot = await readSnapshot()
-                guard !isClosed() else { return .disconnected }
+                guard !stopped, !isClosed() else { return .disconnected }
                 let budgetMb = effectiveBudgetMb(snapshot)
                 return .admitted(
                     BudgetAcquireResult(
@@ -178,11 +182,11 @@ public actor BudgetCoordinator {
         }
 
         let snapshot = await readSnapshot()
-        guard !isClosed() else { return .disconnected }
+        guard !stopped, !isClosed() else { return .disconnected }
 
         let now = probes.now()
         return await withCheckedContinuation { continuation in
-            guard !isClosed() else {
+            guard !stopped, !isClosed() else {
                 continuation.resume(returning: .disconnected)
                 return
             }
@@ -193,7 +197,7 @@ public actor BudgetCoordinator {
                 isClosed: isClosed,
                 kind: params.kind,
                 label: params.label,
-                lastNotifiedAt: nil,
+                lastNotifiedAt: now,
                 pid: params.pid,
                 queuedAt: now,
                 requestMb: params.memoryMb,
@@ -267,13 +271,7 @@ public actor BudgetCoordinator {
         queue (checking whether the head waiter is stopped). */
     public func status() async -> BudgetStatusResult {
         let snapshot = await readSnapshot()
-        let headStopped: Bool?
-        if let head = queue.first, let pid = ProcessTree.narrowed(head.pid) {
-            headStopped = await probes.isProcessStopped(pid)
-        } else {
-            headStopped = nil
-        }
-        return buildStatus(snapshot: snapshot, headStopped: headStopped)
+        return await status(using: snapshot)
     }
 
     /** Persists a new `usablePercent` (or resets to default 75% when nil),
@@ -290,7 +288,18 @@ public actor BudgetCoordinator {
 
         let snapshot = await readSnapshot()
         scheduleSynchronously(snapshot: snapshot)
-        return await status()
+        return await status(using: snapshot)
+    }
+
+    private func status(using snapshot: BudgetSystemSnapshot) async -> BudgetStatusResult {
+        let checked = await checkHeadStopped()
+        let headStopped: Bool?
+        if let head = queue.first {
+            headStopped = (head.waiterId == checked.waiterId) ? checked.stopped : false
+        } else {
+            headStopped = nil
+        }
+        return buildStatus(snapshot: snapshot, headStopped: headStopped)
     }
 
     // MARK: - Scheduling & notifications
@@ -389,7 +398,7 @@ public actor BudgetCoordinator {
         }
         guard !dueIds.isEmpty else { return }
 
-        let headStopped = await checkHeadStopped()
+        let checkedHead = await checkHeadStopped()
         let diskLow = snapshot.freeDiskMb.map { $0 < BudgetPolicy.diskWaitBelowMb } ?? false
         var registeredById: [String: Bool] = [:]
         if diskLow {
@@ -403,32 +412,36 @@ public actor BudgetCoordinator {
             sendWaitingEvent(
                 waiterId: id,
                 snapshot: snapshot,
-                headStopped: headStopped,
+                checkedHead: checkedHead,
                 registeredCheckout: registeredById[id] == true)
         }
     }
 
     private func notifyWaiter(waiterId: String, snapshot: BudgetSystemSnapshot) async {
         guard let waiter = queue.first(where: { $0.waiterId == waiterId }) else { return }
-        let headStopped = await checkHeadStopped()
+        let checkedHead = await checkHeadStopped()
         let diskLow = snapshot.freeDiskMb.map { $0 < BudgetPolicy.diskWaitBelowMb } ?? false
         let registered = diskLow ? await probes.isRegisteredProject(waiter.checkout) : false
         sendWaitingEvent(
             waiterId: waiterId,
             snapshot: snapshot,
-            headStopped: headStopped,
+            checkedHead: checkedHead,
             registeredCheckout: registered)
     }
 
-    private func checkHeadStopped() async -> Bool {
-        guard let head = queue.first, let pid = ProcessTree.narrowed(head.pid) else { return false }
-        return await probes.isProcessStopped(pid)
+    private func checkHeadStopped() async -> (waiterId: String?, stopped: Bool) {
+        guard let head = queue.first, let pid = ProcessTree.narrowed(head.pid) else {
+            return (nil, false)
+        }
+        let headId = head.waiterId
+        let isStopped = await probes.isProcessStopped(pid)
+        return (headId, isStopped)
     }
 
     private func sendWaitingEvent(
         waiterId: String,
         snapshot: BudgetSystemSnapshot,
-        headStopped: Bool,
+        checkedHead: (waiterId: String?, stopped: Bool),
         registeredCheckout: Bool
     ) {
         guard let index = queue.firstIndex(where: { $0.waiterId == waiterId }) else { return }
@@ -453,7 +466,12 @@ public actor BudgetCoordinator {
             freeDiskMb: snapshot.freeDiskMb)
 
         let headInfo: BudgetWaiterInfo? =
-            isHead ? nil : queue.first?.info(stopped: headStopped)
+            isHead
+            ? nil
+            : queue.first.map { head in
+                let isStopped = (head.waiterId == checkedHead.waiterId) ? checkedHead.stopped : false
+                return head.info(stopped: isStopped)
+            }
         let now = probes.now()
         let event = BudgetWaitingEvent(
             head: headInfo,
@@ -472,7 +490,7 @@ public actor BudgetCoordinator {
     // MARK: - Ticker & coalesced probes
 
     private func ensureTickerRunning() {
-        guard tickerTask == nil, !queue.isEmpty else { return }
+        guard !stopped, tickerTask == nil, !queue.isEmpty else { return }
         let interval = probes.tickerInterval
         tickerTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -490,8 +508,9 @@ public actor BudgetCoordinator {
     }
 
     private func readSnapshot() async -> BudgetSystemSnapshot {
-        if let inFlight = inFlightProbe {
-            return await inFlight.value
+        let startGeneration = rssGeneration
+        if let inFlight = inFlightProbe, inFlight.generation == startGeneration {
+            return await inFlight.task.value
         }
         let cachedRssValue: Int?
         if let cached = cachedRss, cached.at.duration(to: .now) < probes.rssCacheTTL {
@@ -516,10 +535,12 @@ public actor BudgetCoordinator {
                 levelPercent: await level,
                 physicalMemoryBytes: probes.physicalMemoryBytes())
         }
-        inFlightProbe = task
+        inFlightProbe = (generation: startGeneration, task: task)
         let snapshot = await task.value
-        inFlightProbe = nil
-        if cachedRssValue == nil {
+        if inFlightProbe?.generation == startGeneration {
+            inFlightProbe = nil
+        }
+        if cachedRssValue == nil, rssGeneration == startGeneration {
             cachedRss = (at: .now, mb: snapshot.devServerRssMb)
         }
         if snapshot.levelPercent == nil, !warnedMemoryUnreadable {

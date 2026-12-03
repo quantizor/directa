@@ -466,15 +466,32 @@ public enum ProcessTree {
         its parent-chain descendants, and its session members while skipping
         the per-process `ProcessUniqueIDs` sweep that teardown alone needs. */
     public static func descendantAndSessionPids(of roots: [pid_t]) -> Set<pid_t> {
-        guard !roots.isEmpty else { return [] }
-        var result = Set(roots.filter { $0 > 0 })
+        let validRoots = roots.filter { $0 > 0 }
+        guard !validRoots.isEmpty else { return [] }
+        var result = Set(validRoots)
         guard case .ok(let table) = fetchProcessTable() else { return result }
-        for root in roots where root > 0 {
-            for identity in descendants(of: root, in: table) {
-                result.insert(identity.pid)
+
+        var childrenByParent: [pid_t: [pid_t]] = [:]
+        childrenByParent.reserveCapacity(table.count)
+        for row in table where row.pid != row.parent {
+            childrenByParent[row.parent, default: []].append(row.pid)
+        }
+
+        var queue = validRoots
+        while let parent = queue.popLast() {
+            for child in childrenByParent[parent] ?? [] where result.insert(child).inserted {
+                queue.append(child)
             }
-            for identity in sessionMembers(of: root, in: table) {
-                result.insert(identity.pid)
+        }
+
+        let mine = getpid()
+        let daemonSession = getsid(mine)
+        let sessionRoots = Set(validRoots.filter { $0 != daemonSession })
+        if !sessionRoots.isEmpty {
+            for row in table where row.pid != mine && !result.contains(row.pid) {
+                if sessionRoots.contains(getsid(row.pid)) {
+                    result.insert(row.pid)
+                }
             }
         }
         return result
