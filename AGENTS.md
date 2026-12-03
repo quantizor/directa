@@ -46,7 +46,7 @@ Codebase map (depth: docs/architecture.md)
   - Log/DirectaLog.swift (OSLog facade); Events/: DaemonRestartBurstCounter, EventDetailFormats (the one home for event detail strings a reader interprets).
   - Telemetry/: DaemonActivity, TelemetryRecords, TelemetryCadence, TelemetryLog, DaemonIncident (docs/macos-lifecycle.md "Daemon telemetry").
 - Sources/DirectaDaemonCore: daemon logic as a library.
-  - Budget/: BudgetCoordinator (actor owning socket-bound leases, FIFO wait queue, coalesced probes, zero-idle-CPU ticker, persisted `budget.json`) and BudgetProbes (Darwin `sysctlbyname`, `statfs`, `PROC_PIDTBSDINFO`, single-pass dev-server footprint).
+  - Budget/: BudgetCoordinator (actor owning leases, FIFO wait queue, coalesced probes, zero-idle-CPU ticker, persisted `budget.json` and `budget-leases.json`) and BudgetProbes (Darwin `sysctlbyname`, `statfs`, `PROC_PIDTBSDINFO`, single-pass dev-server footprint).
   - Supervisor/ServerSupervisor.swift: per-server actor (spawn, spool capture, phase machine, ensure/wait, teardown). RunTeardown owns signalRun, grace waits, and escalation as the one signalling path.
   - Supervisor/ProcessTree.swift: liveDescendants is the one home for the four-source descendant union; narrowed/isAlive for turning a pid read off disk or the wire into a kernel call.
   - Supervisor/ProcessLauncher.swift (LaunchdJobLauncher under the SMAppService agent; reports SpawnedProcess with root ProcessIdentity captured at spawn); Supervisor/ExitWatcher.swift, the one process-wide exit watcher.

@@ -175,4 +175,187 @@ import Testing
         await holdTask.value
         #expect(finished.withLock { $0 })
     }
+
+    @Test func budgetRunAndHoldNameThisProcessAsTheHolder() throws {
+        let dir = try TemporaryTree.directory(named: "budget-holder-pid")
+        let me = Int(getpid())
+        let scale = BudgetWorkerScale(extraMb: 500, maxWorkers: 6, minWorkers: 2)
+
+        #expect(
+            BudgetRun.acquireParams(
+                checkout: dir.path, command: ["echo", "hi"], kind: "test", label: nil, memoryMb: 2_000,
+                scale: scale)
+                == BudgetAcquireParams(
+                    checkout: canonicalProjectPath(dir.path), holderPid: me, kind: "test", label: "echo hi",
+                    memoryMb: 2_000, pid: me, scale: scale))
+        #expect(
+            BudgetHold.acquireParams(
+                checkout: dir.path, kind: "vitest", label: "hold", memoryMb: 2_000, ownerPid: 99_999, scale: nil)
+                == BudgetAcquireParams(
+                    checkout: canonicalProjectPath(dir.path), holderPid: me, kind: "vitest", label: "hold",
+                    memoryMb: 2_000, pid: 99_999))
+        #expect(
+            BudgetHold.acquireParams(
+                checkout: dir.path, kind: "vitest", label: "hold", memoryMb: 2_000, ownerPid: nil, scale: nil)
+                == BudgetAcquireParams(
+                    checkout: canonicalProjectPath(dir.path), holderPid: me, kind: "vitest", label: "hold",
+                    memoryMb: 2_000, pid: me))
+    }
+
+    /** A queued client survives two daemon restarts that land further apart
+        than the reconnect budget: the `budget.waiting` event on the reconnected
+        socket starts the next outage's budget afresh. Each outage itself is
+        shorter than the budget. */
+    @Test func aQueuedClientSurvivesTwoRestartsFurtherApartThanTheReconnectBudget() async throws {
+        let daemon = RestartingDaemon()
+        let params = BudgetAcquireParams(
+            checkout: "/tmp/p", holderPid: Int(getpid()), kind: "test", label: "queued", memoryMb: 1_000,
+            pid: Int(getpid()))
+        let answer = BudgetAcquireResult(
+            backfill: false, budgetMb: 10_000, leaseId: "lease-after-restarts", memoryMb: 1_000)
+        let lives = daemon.run(
+            waiting: [
+                RestartingDaemon.Life(downSeconds: 0.3, lingerSeconds: 0.1),
+                RestartingDaemon.Life(downSeconds: 0.3, lingerSeconds: 1.5),
+            ],
+            answer: answer)
+        let notes = OSAllocatedUnfairLock(initialState: 0)
+
+        let outcome = await BudgetRun.acquireWithFallback(
+            params: params, bootstrap: false, socketPath: daemon.path, reconnectBudgetSeconds: 1,
+            note: { _ in notes.withLock { $0 += 1 } })
+
+        switch outcome {
+        case .leased(let client, let result):
+            #expect(result == answer)
+            await client.close()
+        case .fallback(let reason):
+            Issue.record("expected the lease after both restarts, fell back: \(reason)")
+        }
+        for await _ in lives {}
+        #expect(daemon.received.withLock { $0 } == [params, params, params])
+        #expect(notes.withLock { $0 } == 2)
+    }
+}
+
+/** A daemon that dies and comes back. Each waiting life binds the socket
+    path, accepts one connection, sends hello, reads the `budget.acquire`
+    request, sends one `budget.waiting` event, holds the connection for
+    `lingerSeconds`, then goes away (listener, path, and connection) for
+    `downSeconds`, so a reconnect finds nothing to connect to. The last life
+    answers the request and stays until the client closes. Runs on its own
+    thread, since accept and read block. */
+private final class RestartingDaemon: Sendable {
+    struct Life: Sendable {
+        let downSeconds: Double
+        let lingerSeconds: Double
+    }
+
+    let path = "/tmp/directa-bc-\(UUID().uuidString.prefix(8)).sock"
+    let received = OSAllocatedUnfairLock(initialState: [BudgetAcquireParams]())
+
+    deinit {
+        unlink(path)
+    }
+
+    func run(waiting: [Life], answer: BudgetAcquireResult) -> AsyncStream<Void> {
+        let (done, finish) = AsyncStream<Void>.makeStream()
+        let firstListener = bindAndListen()
+        Thread {
+            defer { finish.finish() }
+            var nextListener = firstListener
+            for life in waiting {
+                guard let listener = nextListener ?? self.bindAndListen() else { return }
+                nextListener = nil
+                guard let (connection, id) = self.acceptRequest(on: listener) else {
+                    close(listener)
+                    unlink(self.path)
+                    return
+                }
+                _ = id
+                Self.send(
+                    WireEvent(
+                        event: BudgetWireEvent.waiting,
+                        params: BudgetWaitingEvent(
+                            leases: [], memoryMb: 1_000, now: Date(), why: BudgetWaitReason(reason: .turn))),
+                    to: connection)
+                Thread.sleep(forTimeInterval: life.lingerSeconds)
+                close(listener)
+                unlink(self.path)
+                close(connection)
+                Thread.sleep(forTimeInterval: life.downSeconds)
+            }
+            guard let listener = nextListener ?? self.bindAndListen() else { return }
+            guard let (connection, id) = self.acceptRequest(on: listener) else {
+                close(listener)
+                unlink(self.path)
+                return
+            }
+            Self.send(WireResponse(id: id, ok: true, result: answer), to: connection)
+            var scratch = [UInt8](repeating: 0, count: 256)
+            while read(connection, &scratch, scratch.count) > 0 {}
+            close(listener)
+            unlink(self.path)
+            close(connection)
+        }.start()
+        return done
+    }
+
+    private func bindAndListen() -> Int32? {
+        let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard listener >= 0 else { return nil }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: bytes) }
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bound == 0, listen(listener, 4) == 0 else {
+            close(listener)
+            return nil
+        }
+        return listener
+    }
+
+    /** Accepts one connection on `listener`, sends hello, and reads one
+        request, recording its params; nil when the accept times out or any
+        step fails. */
+    private func acceptRequest(on listener: Int32) -> (connection: Int32, id: String)? {
+        var pfd = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
+        guard poll(&pfd, 1, 5_000) > 0 else { return nil }
+        let connection = accept(listener, nil, nil)
+        guard connection >= 0 else { return nil }
+        Self.send(
+            WireEvent(
+                event: "hello",
+                params: HelloParams(daemonVersion: DirectaVersion.version, proto: DirectaVersion.proto)),
+            to: connection)
+        var buffer = NDJSONBuffer()
+        var scratch = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let n = read(connection, &scratch, scratch.count)
+            guard n > 0 else {
+                close(connection)
+                return nil
+            }
+            guard let line = buffer.feed(Data(scratch[0..<n])).first else { continue }
+            guard
+                let request = try? JSONCoding.decoder().decode(
+                    WireRequest<BudgetAcquireParams>.self, from: line)
+            else {
+                close(connection)
+                return nil
+            }
+            received.withLock { $0.append(request.params) }
+            return (connection, request.id)
+        }
+    }
+
+    private static func send<T: Encodable>(_ frame: T, to connection: Int32) {
+        guard let data = try? NDJSON.encodeLine(frame) else { return }
+        _ = data.withUnsafeBytes { write(connection, $0.baseAddress, $0.count) }
+    }
 }

@@ -83,6 +83,7 @@ public struct DirectaPaths: Sendable {
     public var lockFile: URL { dataDir.appending(path: "daemon.lock") }
     /** Persisted machine budget configuration (`usablePercent`). */
     public var budgetConfigFile: URL { dataDir.appending(path: "budget.json") }
+    public var budgetLeasesFile: URL { dataDir.appending(path: "budget-leases.json") }
     /** Held resource locks (`project::resource` → holder + paused servers).
         Survives a daemon crash so mid-lock deaths can still resume what pause
         stopped. */

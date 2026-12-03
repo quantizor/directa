@@ -891,6 +891,28 @@ import Testing
                 == #"{"checkout":"/Users/me/code/app","kind":"test","label":"pnpm test","memoryMb":6000,"pid":4242,"scale":{"extraMb":1200,"maxWorkers":6,"minWorkers":2}}"#
         )
 
+        /** `holderPid` is append-only: present, it sorts between `checkout`
+            and `kind`; absent (an older client), the frame is unchanged and
+            still decodes. */
+        let acquireWithHolder = BudgetAcquireParams(
+            checkout: "/Users/me/code/app",
+            holderPid: 9_876,
+            kind: "test",
+            label: "pnpm test",
+            memoryMb: 6_000,
+            pid: 4_242,
+            scale: BudgetWorkerScale(extraMb: 1_200, maxWorkers: 6, minWorkers: 2))
+        let acquireWithHolderJson = String(
+            decoding: try JSONCoding.encoder().encode(acquireWithHolder), as: UTF8.self)
+        #expect(
+            acquireWithHolderJson
+                == #"{"checkout":"/Users/me/code/app","holderPid":9876,"kind":"test","label":"pnpm test","memoryMb":6000,"pid":4242,"scale":{"extraMb":1200,"maxWorkers":6,"minWorkers":2}}"#
+        )
+        #expect(
+            try JSONCoding.decoder().decode(BudgetAcquireParams.self, from: Data(acquireWithHolderJson.utf8))
+                == acquireWithHolder)
+        #expect(try JSONCoding.decoder().decode(BudgetAcquireParams.self, from: Data(acquireJson.utf8)) == acquire)
+
         let result = BudgetAcquireResult(
             backfill: false, budgetMb: 24_576, leaseId: "lease-1", memoryMb: 7_200, workers: 3)
         let resultJson = String(decoding: try JSONCoding.encoder().encode(result), as: UTF8.self)
@@ -933,6 +955,24 @@ import Testing
             BudgetAcquireParams(
                 checkout: "/tmp", kind: "test", label: "x", memoryMb: 1_000, pid: Int(Int32.max) + 1
             ).refusal()?.code == .usage)
+        /** Pid 1 is launchd, which never exits, so it can never bound a lease. */
+        for refused in [Int(Int32.min), -1, 0, 1, Int(Int32.max) + 1] {
+            #expect(
+                BudgetAcquireParams(
+                    checkout: "/tmp", holderPid: refused, kind: "test", label: "x", memoryMb: 1_000, pid: 10
+                ).refusal()
+                    == WireError(
+                        code: .usage,
+                        message:
+                            "holderPid must be between 2 and \(Int32.max) (pid 1 is launchd, which never exits), got \(refused)"
+                    ))
+        }
+        for accepted in [2, Int(Int32.max)] {
+            #expect(
+                BudgetAcquireParams(
+                    checkout: "/tmp", holderPid: accepted, kind: "test", label: "x", memoryMb: 1_000, pid: 10
+                ).refusal() == nil)
+        }
         #expect(
             BudgetAcquireParams(
                 checkout: "/tmp", kind: "test", label: "x", memoryMb: 0, pid: 10

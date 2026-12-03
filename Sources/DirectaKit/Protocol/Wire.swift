@@ -1093,6 +1093,9 @@ public struct BudgetWorkerScale: Codable, Equatable, Sendable {
 
 public struct BudgetAcquireParams: Codable, Equatable, Sendable {
     public var checkout: String
+    /** The process whose life bounds the lease once its socket is gone (a
+        daemon restart): absent from an older client, where `pid` stands in. */
+    public var holderPid: Int?
     public var kind: String
     public var label: String
     public var memoryMb: Int
@@ -1101,6 +1104,7 @@ public struct BudgetAcquireParams: Codable, Equatable, Sendable {
 
     public init(
         checkout: String,
+        holderPid: Int? = nil,
         kind: String,
         label: String,
         memoryMb: Int,
@@ -1108,6 +1112,7 @@ public struct BudgetAcquireParams: Codable, Equatable, Sendable {
         scale: BudgetWorkerScale? = nil
     ) {
         self.checkout = checkout
+        self.holderPid = holderPid
         self.kind = kind
         self.label = label
         self.memoryMb = memoryMb
@@ -1125,6 +1130,11 @@ public struct BudgetAcquireParams: Codable, Equatable, Sendable {
             return WireError(
                 code: .usage,
                 message: "pid must be between 1 and \(Int32.max), got \(pid)")
+        }
+        if let holderPid, holderPid <= 1 || holderPid > Int(Int32.max) {
+            return WireError(
+                code: .usage,
+                message: "holderPid must be between 2 and \(Int32.max) (pid 1 is launchd, which never exits), got \(holderPid)")
         }
         guard !kind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return WireError(code: .usage, message: "kind must not be empty")

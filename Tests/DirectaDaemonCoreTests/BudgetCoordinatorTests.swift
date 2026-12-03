@@ -15,6 +15,8 @@ import Testing
             var devServerRssMb = 0
             var freeDiskMb: Int? = 80_000
             var levelPercent: Int? = 65
+            /** nil reads the real clock, which the wait-line cadence needs. */
+            var now: Date?
             var physicalMemoryBytes: UInt64 = 32 * 1_024 * 1_024 * 1_024
             var registeredProjects: Set<String> = []
         }
@@ -27,7 +29,10 @@ import Testing
             self.state = OSAllocatedUnfairLock(initialState: initial)
         }
 
-        func makeProbes(useLiveStoppedCheck: Bool = false) -> BudgetProbes {
+        func makeProbes(
+            processIdentity: @escaping @Sendable (pid_t) -> ProcessIdentity? = { ProcessTree.identity(of: $0) },
+            useLiveStoppedCheck: Bool = false
+        ) -> BudgetProbes {
             let box = self
             return BudgetProbes(
                 ancestorPids: { pid in box.state.withLock { $0.ancestorPids[pid] ?? [] } },
@@ -41,7 +46,9 @@ import Testing
                     box.state.withLock { $0.registeredProjects.contains(path) }
                 },
                 memoryStatusLevel: { box.state.withLock { $0.levelPercent } },
+                now: { box.state.withLock { $0.now } ?? Date() },
                 physicalMemoryBytes: { box.state.withLock { $0.physicalMemoryBytes } },
+                processIdentity: processIdentity,
                 rssCacheTTL: .milliseconds(5),
                 tickerInterval: .milliseconds(25),
                 waitLineInterval: 0.05)
@@ -55,6 +62,7 @@ import Testing
         socketPath: String,
         coordinator: BudgetCoordinator,
         configFile: URL,
+        leasesFile: URL,
         cleanup: @Sendable () async -> Void
     ) {
         let base = try TemporaryTree.directory(named: "budget")
@@ -64,6 +72,7 @@ import Testing
         try FileManager.default.createDirectory(at: paths.logsDir, withIntermediateDirectories: true)
         let coordinator = BudgetCoordinator(
             configFile: paths.budgetConfigFile,
+            leasesFile: paths.budgetLeasesFile,
             overrideMb: overrideMb,
             probes: probes)
         let router = Router(
@@ -78,6 +87,7 @@ import Testing
             socketPath,
             coordinator,
             paths.budgetConfigFile,
+            paths.budgetLeasesFile,
             {
                 await coordinator.stop()
                 _ = server
@@ -530,7 +540,8 @@ import Testing
         }
         _ = try await holder.request(
             .budgetConfigure, params: BudgetConfigureParams(usablePercent: 55), expecting: BudgetStatusResult.self)
-        let reloaded = BudgetCoordinator(configFile: env.configFile, probes: probes.makeProbes())
+        let reloaded = BudgetCoordinator(
+            configFile: env.configFile, leasesFile: env.leasesFile, probes: probes.makeProbes())
         #expect(await reloaded.status().usablePercent == 55)
         await reloaded.stop()
         let resetStatus = try await holder.request(
@@ -554,5 +565,618 @@ import Testing
         if let level = BudgetProbes.readMemoryStatusLevel() {
             #expect((0...100).contains(level))
         }
+    }
+
+    // MARK: - Persisted leases
+
+    /** A wall-clock instant with whole milliseconds, so a lease's `startedAt`
+        survives the file's millisecond timestamps unchanged. */
+    private static let fixedNow = Date(timeIntervalSince1970: 1_752_868_000)
+
+    /** A coordinator over `budget.json` and `budget-leases.json` in `dir`,
+        driven directly rather than over a socket. */
+    private func directCoordinator(in dir: URL, probes: BudgetProbes) -> BudgetCoordinator {
+        BudgetCoordinator(
+            configFile: dir.appending(path: "budget.json"),
+            leasesFile: leasesFile(in: dir),
+            overrideMb: 10_000,
+            probes: probes)
+    }
+
+    private func leasesFile(in dir: URL) -> URL {
+        dir.appending(path: "budget-leases.json")
+    }
+
+    private func onDisk(_ dir: URL) throws -> BudgetLeasesFile? {
+        try AtomicFile.load(BudgetLeasesFile.self, from: leasesFile(in: dir))
+    }
+
+    private func seed(_ rows: [PersistedBudgetLease], in dir: URL) throws {
+        try AtomicFile.write(
+            JSONCoding.fileEncoder().encode(BudgetLeasesFile(leases: rows)), to: leasesFile(in: dir))
+    }
+
+    private func acquireParams(
+        checkout: URL, holderPid: pid_t?, label: String, memoryMb: Int, pid: pid_t,
+        scale: BudgetWorkerScale? = nil
+    ) -> BudgetAcquireParams {
+        BudgetAcquireParams(
+            checkout: checkout.path, holderPid: holderPid.map(Int.init), kind: "test", label: label,
+            memoryMb: memoryMb, pid: Int(pid), scale: scale)
+    }
+
+    private func admit(
+        _ coordinator: BudgetCoordinator, _ params: BudgetAcquireParams, connectionId: UUID
+    ) async throws -> BudgetAcquireResult {
+        let outcome = try await coordinator.acquire(
+            params: params, connectionId: connectionId, isClosed: { false }, sendEvent: { _ in })
+        guard case .admitted(let result) = outcome else {
+            Issue.record("expected \(params.label) to be admitted, got \(outcome)")
+            throw WireError(code: .internalError, message: "not admitted")
+        }
+        return result
+    }
+
+    /** A lease row as the coordinator should record it for `params`. */
+    private func expectedLease(
+        _ params: BudgetAcquireParams, _ result: BudgetAcquireResult
+    ) -> BudgetLeaseInfo {
+        BudgetLeaseInfo(
+            backfill: result.backfill, checkout: canonicalProjectPath(params.checkout), kind: params.kind,
+            label: params.label, leaseId: result.leaseId, memoryMb: result.memoryMb, pid: params.pid,
+            startedAt: Self.fixedNow, workers: result.workers)
+    }
+
+    /** Holder processes a test spawns. Each ends through `end`, which waits
+        for its exit; the deferred `killRemaining` kills only those a failed
+        test never reached, so no pid is signaled after its process is gone
+        and the number may name another. */
+    private final class Holders: Sendable {
+        private let live = OSAllocatedUnfairLock(initialState: Set<pid_t>())
+
+        func spawn() throws -> (pid: pid_t, identity: ProcessIdentity) {
+            let pid = try spawnReapedSessionLeader(["/bin/sleep", "60"])
+            live.withLock { _ = $0.insert(pid) }
+            guard let identity = ProcessTree.identity(of: pid) else {
+                throw WireError(code: .internalError, message: "no identity for sleeper \(pid)")
+            }
+            return (pid, identity)
+        }
+
+        func end(_ pids: pid_t...) async throws {
+            for pid in pids {
+                kill(pid, SIGKILL)
+                #expect(try await awaitExit(pid, within: .seconds(5)))
+                live.withLock { _ = $0.remove(pid) }
+            }
+        }
+
+        func killRemaining() {
+            live.withLock { pids in
+                for pid in pids { kill(pid, SIGKILL) }
+                pids.removeAll()
+            }
+        }
+    }
+
+    private func fixedProbes() -> MutableProbes {
+        MutableProbes { $0.now = Self.fixedNow }
+    }
+
+    @Test func aDistinctHolderIsPersistedWhileStatusAndAncestorJoinsUseTheOwner() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-holder")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let owner = try holders.spawn()
+        let holder = try holders.spawn()
+        let probes = fixedProbes()
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
+
+        let firstParams = acquireParams(
+            checkout: dir, holderPid: holder.pid, label: "first", memoryMb: 3_000, pid: owner.pid)
+        let first = try await admit(coordinator, firstParams, connectionId: UUID())
+        let firstLease = expectedLease(firstParams, first)
+        #expect(await coordinator.status().leases == [firstLease])
+        #expect(try onDisk(dir) == BudgetLeasesFile(leases: [PersistedBudgetLease(holder: holder.identity, lease: firstLease)]))
+
+        let ownersChild: pid_t = 70_001
+        let holdersChild: pid_t = 70_002
+        probes.state.withLock {
+            $0.ancestorPids[ownersChild] = [owner.pid]
+            $0.ancestorPids[holdersChild] = [holder.pid]
+        }
+        let joined = try await admit(
+            coordinator,
+            acquireParams(checkout: dir, holderPid: nil, label: "child", memoryMb: 1_000, pid: ownersChild),
+            connectionId: UUID())
+        #expect(
+            joined
+                == BudgetAcquireResult(
+                    backfill: false, budgetMb: first.budgetMb, joinedAncestorPid: Int(owner.pid),
+                    leaseId: first.leaseId, memoryMb: 0, workers: nil))
+
+        let unrelatedParams = acquireParams(
+            checkout: dir, holderPid: nil, label: "holders-child", memoryMb: 1_000, pid: holdersChild)
+        let unrelated = try await admit(coordinator, unrelatedParams, connectionId: UUID())
+        #expect(unrelated.joinedAncestorPid == nil)
+        #expect(await coordinator.status().leases == [firstLease, expectedLease(unrelatedParams, unrelated)])
+
+        await coordinator.stop()
+        try await holders.end(owner.pid, holder.pid)
+    }
+
+    @Test func releaseAndConnectionCloseRemoveTheirRowsFromTheFile() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-release")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let holder = try holders.spawn()
+        let coordinator = directCoordinator(in: dir, probes: fixedProbes().makeProbes())
+
+        let releasedConnection = UUID()
+        let closedConnection = UUID()
+        let releasedParams = acquireParams(
+            checkout: dir, holderPid: holder.pid, label: "released", memoryMb: 3_000, pid: holder.pid)
+        let released = try await admit(coordinator, releasedParams, connectionId: releasedConnection)
+        let closedParams = acquireParams(
+            checkout: dir, holderPid: holder.pid, label: "closed", memoryMb: 2_000, pid: holder.pid)
+        let closed = try await admit(coordinator, closedParams, connectionId: closedConnection)
+        let closedRow = PersistedBudgetLease(holder: holder.identity, lease: expectedLease(closedParams, closed))
+        #expect(
+            try onDisk(dir)
+                == BudgetLeasesFile(leases: [
+                    PersistedBudgetLease(holder: holder.identity, lease: expectedLease(releasedParams, released)),
+                    closedRow,
+                ]))
+
+        try await coordinator.release(leaseId: released.leaseId, connectionId: releasedConnection)
+        #expect(try onDisk(dir) == BudgetLeasesFile(leases: [closedRow]))
+
+        await coordinator.connectionClosed(closedConnection)
+        #expect(try onDisk(dir) == BudgetLeasesFile(leases: []))
+
+        await coordinator.stop()
+        try await holders.end(holder.pid)
+    }
+
+    @Test func stopReleasesAQueuedWaiterAndKeepsTheHoldersRowThroughItsClose() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-seal")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let holder = try holders.spawn()
+        let coordinator = directCoordinator(in: dir, probes: fixedProbes().makeProbes())
+
+        let holderConnection = UUID()
+        let holderParams = acquireParams(
+            checkout: dir, holderPid: holder.pid, label: "holder", memoryMb: 8_000, pid: holder.pid)
+        let held = try await admit(coordinator, holderParams, connectionId: holderConnection)
+        let sealed = BudgetLeasesFile(leases: [
+            PersistedBudgetLease(holder: holder.identity, lease: expectedLease(holderParams, held))
+        ])
+
+        let waiterTask = Task {
+            try await coordinator.acquire(
+                params: acquireParams(
+                    checkout: dir, holderPid: holder.pid, label: "waiter", memoryMb: 8_000, pid: holder.pid),
+                connectionId: UUID(), isClosed: { false }, sendEvent: { _ in })
+        }
+        let queued = try await eventually(within: .seconds(3)) {
+            await coordinator.status().queue.map(\.label) == ["waiter"]
+        }
+        #expect(queued)
+
+        await coordinator.stop()
+        await coordinator.connectionClosed(holderConnection)
+        #expect(try await waiterTask.value == .disconnected)
+        let rewritten = try await eventually(within: .milliseconds(300)) { try onDisk(dir) != sealed }
+        #expect(!rewritten)
+
+        try await holders.end(holder.pid)
+    }
+
+    @Test func aSealedCoordinatorKeepsTheFileWhenAClientSocketCloses() async throws {
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let holder = try holders.spawn()
+        let env = try await startBudgetServer(probes: fixedProbes().makeProbes(), overrideMb: 10_000)
+        defer { Task { await env.cleanup() } }
+
+        let client = DaemonClient(socketPath: env.socketPath)
+        let lease = try await client.request(
+            .budgetAcquire,
+            params: BudgetAcquireParams(
+                checkout: "/tmp/p", holderPid: Int(holder.pid), kind: "test", label: "socket-seal",
+                memoryMb: 3_000, pid: Int(holder.pid)),
+            expecting: BudgetAcquireResult.self)
+        let sealed = try #require(try AtomicFile.load(BudgetLeasesFile.self, from: env.leasesFile))
+        #expect(sealed.leases.map(\.lease.leaseId) == [lease.leaseId])
+
+        await env.coordinator.stop()
+        await client.close()
+        let rewritten = try await eventually(within: .milliseconds(500)) {
+            try AtomicFile.load(BudgetLeasesFile.self, from: env.leasesFile) != sealed
+        }
+        #expect(!rewritten)
+
+        try await holders.end(holder.pid)
+    }
+
+    @Test func everyMutationAfterStopLeavesTheFileAndConfigAlone() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-sealed-mutations")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let holder = try holders.spawn()
+        let coordinator = directCoordinator(in: dir, probes: fixedProbes().makeProbes())
+
+        let connection = UUID()
+        let params = acquireParams(
+            checkout: dir, holderPid: holder.pid, label: "sealed", memoryMb: 3_000, pid: holder.pid)
+        let held = try await admit(coordinator, params, connectionId: connection)
+        let sealed = BudgetLeasesFile(leases: [
+            PersistedBudgetLease(holder: holder.identity, lease: expectedLease(params, held))
+        ])
+
+        await coordinator.stop()
+        try await coordinator.release(leaseId: held.leaseId, connectionId: connection)
+        await coordinator.invalidateDevServerRssCache()
+        await coordinator.restore()
+        let lateAcquire = try await coordinator.acquire(
+            params: params, connectionId: UUID(), isClosed: { false }, sendEvent: { _ in })
+        #expect(lateAcquire == .disconnected)
+        let refusal = try await #require(throws: WireError.self) {
+            _ = try await coordinator.configure(usablePercent: 55)
+        }
+        #expect(
+            refusal
+                == WireError(
+                    code: .daemonStarting, hint: "run: directa budget set --percent 55",
+                    message: "the daemon is shutting down, so the machine budget was not changed"))
+        #expect(!FileManager.default.fileExists(atPath: dir.appending(path: "budget.json").path))
+        #expect(try onDisk(dir) == sealed)
+
+        try await holders.end(holder.pid)
+    }
+
+    @Test func aRetriedAcquireFromARestoredHolderAdoptsItsLease() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-adopt")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let holder = try holders.spawn()
+        let restored = BudgetLeaseInfo(
+            backfill: true, checkout: "/tmp/p", kind: "test", label: "retried", leaseId: "restored-1",
+            memoryMb: 4_000, pid: Int(holder.pid), startedAt: Self.fixedNow, workers: 3)
+        let row = PersistedBudgetLease(holder: holder.identity, lease: restored)
+        try seed([row], in: dir)
+        let coordinator = directCoordinator(in: dir, probes: fixedProbes().makeProbes())
+        await coordinator.restore()
+
+        let connection = UUID()
+        let adopted = try await admit(
+            coordinator,
+            acquireParams(checkout: dir, holderPid: holder.pid, label: "retried", memoryMb: 4_000, pid: holder.pid),
+            connectionId: connection)
+        let status = await coordinator.status()
+        #expect(
+            adopted
+                == BudgetAcquireResult(
+                    backfill: true, budgetMb: status.budgetMb, leaseId: "restored-1", memoryMb: 4_000, workers: 3))
+        #expect(status.leases == [restored])
+        #expect(try onDisk(dir) == BudgetLeasesFile(leases: [row]))
+
+        await coordinator.connectionClosed(connection)
+        #expect(await coordinator.status().leases.isEmpty)
+        #expect(try onDisk(dir) == BudgetLeasesFile(leases: []))
+
+        await coordinator.stop()
+        try await holders.end(holder.pid)
+    }
+
+    @Test func restoreKeepsOnlyRowsWhoseHolderIsTheSameLiveProcess() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-restore")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let live = try holders.spawn()
+        let dead = try await TestProcess.run("/usr/bin/true", [])
+        let me = try #require(ProcessTree.identity(of: getpid()))
+        let id = live.identity
+
+        func row(_ leaseId: String, _ holder: ProcessIdentity?) -> PersistedBudgetLease {
+            PersistedBudgetLease(
+                holder: holder,
+                lease: BudgetLeaseInfo(
+                    backfill: false, checkout: "/tmp/p", kind: "test", label: leaseId, leaseId: leaseId,
+                    memoryMb: 1_000, pid: Int(live.pid), startedAt: Self.fixedNow))
+        }
+        let kept = row("live", id)
+        try seed(
+            [
+                kept,
+                row("dead", ProcessIdentity(pid: dead.pid, startMicroseconds: 0, startSeconds: 1, uniqueID: nil)),
+                row(
+                    "seconds",
+                    ProcessIdentity(
+                        pid: id.pid, startMicroseconds: id.startMicroseconds, startSeconds: id.startSeconds - 10,
+                        uniqueID: id.uniqueID)),
+                row(
+                    "microseconds",
+                    ProcessIdentity(
+                        pid: id.pid, startMicroseconds: (id.startMicroseconds + 1) % 1_000_000,
+                        startSeconds: id.startSeconds, uniqueID: id.uniqueID)),
+                row(
+                    "unique-id",
+                    ProcessIdentity(
+                        pid: id.pid, startMicroseconds: id.startMicroseconds, startSeconds: id.startSeconds,
+                        uniqueID: (id.uniqueID ?? 0) &+ 1)),
+                row(
+                    "no-unique-id",
+                    ProcessIdentity(
+                        pid: id.pid, startMicroseconds: id.startMicroseconds, startSeconds: id.startSeconds,
+                        uniqueID: nil)),
+                row("no-holder", nil),
+                row("zero", ProcessIdentity(pid: 0, startMicroseconds: 0, startSeconds: 1, uniqueID: nil)),
+                row("negative", ProcessIdentity(pid: -5, startMicroseconds: 0, startSeconds: 1, uniqueID: nil)),
+                row("launchd", ProcessTree.identity(of: 1)),
+                row("daemon", me),
+            ], in: dir)
+
+        let coordinator = directCoordinator(in: dir, probes: fixedProbes().makeProbes())
+        await coordinator.restore()
+        #expect(await coordinator.status().leases == [kept.lease])
+        #expect(try onDisk(dir) == BudgetLeasesFile(leases: [kept]))
+
+        await coordinator.restore()
+        #expect(await coordinator.status().leases == [kept.lease])
+
+        await coordinator.stop()
+        try await holders.end(live.pid)
+    }
+
+    @Test func restoreTellsAMissingACorruptAndAnUnreadableFileApart() async throws {
+        let probes = fixedProbes()
+
+        let missing = try TemporaryTree.directory(named: "budget-missing")
+        let missingCoordinator = directCoordinator(in: missing, probes: probes.makeProbes())
+        await missingCoordinator.restore()
+        #expect(await missingCoordinator.status().leases.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: leasesFile(in: missing).path))
+        await missingCoordinator.stop()
+
+        let lease =
+            #"{"backfill":false,"checkout":"/tmp/p","kind":"test","label":"x","leaseId":"x","memoryMb":1000,"pid":4242,"startedAt":"2025-07-18T19:46:40.000Z"}"#
+        let corruptBodies = [
+            "not json",
+            #"{"leases":[{"holder":{"pid":4294967296,"startMicroseconds":0,"startSeconds":1},"lease":\#(lease)}]}"#,
+        ]
+        for (index, body) in corruptBodies.enumerated() {
+            let corrupt = try TemporaryTree.directory(named: "budget-corrupt-\(index)")
+            try Data(body.utf8).write(to: leasesFile(in: corrupt))
+            let corruptCoordinator = directCoordinator(in: corrupt, probes: probes.makeProbes())
+            await corruptCoordinator.restore()
+            #expect(await corruptCoordinator.status().leases.isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: leasesFile(in: corrupt).path))
+            let quarantined = try FileManager.default.contentsOfDirectory(atPath: corrupt.path)
+                .filter { $0.hasPrefix("budget-leases.json.corrupt-") }
+            #expect(quarantined.count == 1)
+            await corruptCoordinator.stop()
+        }
+
+        let unreadable = try TemporaryTree.directory(named: "budget-unreadable")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let holder = try holders.spawn()
+        try seed(
+            [
+                PersistedBudgetLease(
+                    holder: holder.identity,
+                    lease: BudgetLeaseInfo(
+                        backfill: false, checkout: "/tmp/p", kind: "test", label: "x", leaseId: "x",
+                        memoryMb: 1_000, pid: Int(holder.pid), startedAt: Self.fixedNow))
+            ], in: unreadable)
+        let file = leasesFile(in: unreadable)
+        let written = try Data(contentsOf: file)
+        #expect(chmod(file.path, 0o000) == 0)
+        let unreadableCoordinator = directCoordinator(in: unreadable, probes: probes.makeProbes())
+        await unreadableCoordinator.restore()
+        #expect(await unreadableCoordinator.status().leases.isEmpty)
+        await unreadableCoordinator.stop()
+        #expect(chmod(file.path, 0o644) == 0)
+        #expect(try Data(contentsOf: file) == written)
+
+        try await holders.end(holder.pid)
+    }
+
+    @Test func restoreWritesTheFileOnlyWhenItDropsARow() async throws {
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let live = try holders.spawn()
+        let dead = try await TestProcess.run("/usr/bin/true", [])
+        let keptRow = PersistedBudgetLease(
+            holder: live.identity,
+            lease: BudgetLeaseInfo(
+                backfill: false, checkout: "/tmp/p", kind: "test", label: "live", leaseId: "live",
+                memoryMb: 1_000, pid: Int(live.pid), startedAt: Self.fixedNow))
+        let probes = fixedProbes()
+
+        let untouched = try TemporaryTree.directory(named: "budget-untouched")
+        try seed([keptRow], in: untouched)
+        let seededBytes = try Data(contentsOf: leasesFile(in: untouched))
+        let keeping = directCoordinator(in: untouched, probes: probes.makeProbes())
+        await keeping.restore()
+        #expect(await keeping.status().leases == [keptRow.lease])
+        #expect(try Data(contentsOf: leasesFile(in: untouched)) == seededBytes)
+        await keeping.stop()
+
+        let dropping = try TemporaryTree.directory(named: "budget-dropping")
+        try seed(
+            [
+                keptRow,
+                PersistedBudgetLease(
+                    holder: ProcessIdentity(pid: dead.pid, startMicroseconds: 0, startSeconds: 1, uniqueID: nil),
+                    lease: BudgetLeaseInfo(
+                        backfill: false, checkout: "/tmp/p", kind: "test", label: "dead", leaseId: "dead",
+                        memoryMb: 1_000, pid: Int(dead.pid), startedAt: Self.fixedNow)),
+            ], in: dropping)
+        let rewriting = directCoordinator(in: dropping, probes: probes.makeProbes())
+        await rewriting.restore()
+        #expect(try onDisk(dropping) == BudgetLeasesFile(leases: [keptRow]))
+        await rewriting.stop()
+
+        let racing = try TemporaryTree.directory(named: "budget-post-arm")
+        try seed([keptRow], in: racing)
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let liveIdentity = live.identity
+        let exitsAfterFirstRead = probes.makeProbes(processIdentity: { pid in
+            guard pid == liveIdentity.pid else { return ProcessTree.identity(of: pid) }
+            return reads.withLock { count in
+                count += 1
+                return count == 1 ? liveIdentity : nil
+            }
+        })
+        let racingCoordinator = directCoordinator(in: racing, probes: exitsAfterFirstRead)
+        await racingCoordinator.restore()
+        #expect(reads.withLock { $0 } == 2)
+        #expect(await racingCoordinator.status().leases.isEmpty)
+        #expect(try onDisk(racing) == BudgetLeasesFile(leases: []))
+        await racingCoordinator.stop()
+
+        try await holders.end(live.pid)
+    }
+
+    @Test func leasesSurviveTwoRestoresAndAreReclaimedWhenTheirHolderExits() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-generations")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let bigHolder = try holders.spawn()
+        let backfillOwner = try holders.spawn()
+        let backfillHolder = try holders.spawn()
+        let probes = fixedProbes()
+
+        let first = directCoordinator(in: dir, probes: probes.makeProbes())
+        let bigParams = acquireParams(
+            checkout: dir, holderPid: bigHolder.pid, label: "big", memoryMb: 7_000, pid: bigHolder.pid)
+        let big = try await admit(first, bigParams, connectionId: UUID())
+        let headTask = Task {
+            try await first.acquire(
+                params: acquireParams(
+                    checkout: dir, holderPid: bigHolder.pid, label: "head", memoryMb: 8_000, pid: bigHolder.pid),
+                connectionId: UUID(), isClosed: { false }, sendEvent: { _ in })
+        }
+        let headQueued = try await eventually(within: .seconds(3)) {
+            await first.status().queue.map(\.label) == ["head"]
+        }
+        #expect(headQueued)
+        let backfillParams = acquireParams(
+            checkout: dir, holderPid: backfillHolder.pid, label: "backfill", memoryMb: 2_500,
+            pid: backfillOwner.pid, scale: BudgetWorkerScale(extraMb: 500, maxWorkers: 6, minWorkers: 2))
+        let backfill = try await admit(first, backfillParams, connectionId: UUID())
+        #expect(backfill.backfill)
+        #expect(backfill.workers == 2)
+        let backfillLease = expectedLease(backfillParams, backfill)
+        #expect(await first.status().leases == [expectedLease(bigParams, big), backfillLease])
+        await first.stop()
+        #expect(try await headTask.value == .disconnected)
+
+        try await holders.end(backfillOwner.pid, bigHolder.pid)
+
+        let second = directCoordinator(in: dir, probes: probes.makeProbes())
+        await second.restore()
+        #expect(await second.status().leases == [backfillLease])
+        let backfillRow = PersistedBudgetLease(holder: backfillHolder.identity, lease: backfillLease)
+        #expect(try onDisk(dir) == BudgetLeasesFile(leases: [backfillRow]))
+        await second.stop()
+
+        let third = directCoordinator(in: dir, probes: probes.makeProbes())
+        await third.restore()
+        #expect(await third.status().leases == [backfillLease])
+
+        let waiterParams = acquireParams(
+            checkout: dir, holderPid: nil, label: "after-exit", memoryMb: 9_000, pid: getpid())
+        let waiterTask = Task {
+            try await third.acquire(
+                params: waiterParams, connectionId: UUID(), isClosed: { false }, sendEvent: { _ in })
+        }
+        let waiterQueued = try await eventually(within: .seconds(3)) {
+            await third.status().queue.map(\.label) == ["after-exit"]
+        }
+        #expect(waiterQueued)
+
+        try await holders.end(backfillHolder.pid)
+        guard case .admitted(let admitted) = try await waiterTask.value else {
+            Issue.record("expected the waiter to be admitted once the restored holder exited")
+            await third.stop()
+            return
+        }
+        #expect(await third.status().leases == [expectedLease(waiterParams, admitted)])
+        #expect(
+            try onDisk(dir)
+                == BudgetLeasesFile(leases: [PersistedBudgetLease(holder: nil, lease: expectedLease(waiterParams, admitted))]))
+        await third.stop()
+    }
+
+    @Test func releaseOfARestoredLeaseFromAnotherConnectionKeepsIt() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-restored-release")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let holder = try holders.spawn()
+        let row = PersistedBudgetLease(
+            holder: holder.identity,
+            lease: BudgetLeaseInfo(
+                backfill: false, checkout: "/tmp/p", kind: "test", label: "restored", leaseId: "restored",
+                memoryMb: 4_000, pid: Int(holder.pid), startedAt: Self.fixedNow))
+        try seed([row], in: dir)
+        let coordinator = directCoordinator(in: dir, probes: fixedProbes().makeProbes())
+        await coordinator.restore()
+
+        try await coordinator.release(leaseId: "restored", connectionId: UUID())
+        #expect(await coordinator.status().leases == [row.lease])
+        #expect(try onDisk(dir) == BudgetLeasesFile(leases: [row]))
+
+        await coordinator.stop()
+        try await holders.end(holder.pid)
+    }
+
+    @Test func aMissingHolderPidFallsBackToThePidAndAnUnrecordableHolderIsNotPersisted() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-fallback-holder")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let owner = try holders.spawn()
+        let probes = fixedProbes()
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
+
+        let legacyParams = acquireParams(
+            checkout: dir, holderPid: nil, label: "legacy", memoryMb: 1_000, pid: owner.pid)
+        let legacy = try await admit(coordinator, legacyParams, connectionId: UUID())
+        let daemonParams = acquireParams(
+            checkout: dir, holderPid: getpid(), label: "daemon", memoryMb: 1_000, pid: owner.pid)
+        let daemon = try await admit(coordinator, daemonParams, connectionId: UUID())
+        let launchdParams = acquireParams(
+            checkout: dir, holderPid: nil, label: "launchd", memoryMb: 1_000, pid: 1)
+        let launchd = try await admit(coordinator, launchdParams, connectionId: UUID())
+        let legacyRow = PersistedBudgetLease(holder: owner.identity, lease: expectedLease(legacyParams, legacy))
+        #expect(
+            try onDisk(dir)
+                == BudgetLeasesFile(leases: [
+                    legacyRow,
+                    PersistedBudgetLease(holder: nil, lease: expectedLease(daemonParams, daemon)),
+                    PersistedBudgetLease(holder: nil, lease: expectedLease(launchdParams, launchd)),
+                ]))
+        await coordinator.stop()
+
+        let unreadableDir = try TemporaryTree.directory(named: "budget-unreadable-holder")
+        let unreadable = directCoordinator(in: unreadableDir, probes: probes.makeProbes(processIdentity: { _ in nil }))
+        let unreadableParams = acquireParams(
+            checkout: unreadableDir, holderPid: owner.pid, label: "unread", memoryMb: 1_000, pid: owner.pid)
+        let unread = try await admit(unreadable, unreadableParams, connectionId: UUID())
+        #expect(
+            try onDisk(unreadableDir)
+                == BudgetLeasesFile(leases: [PersistedBudgetLease(holder: nil, lease: expectedLease(unreadableParams, unread))]))
+        await unreadable.stop()
+
+        let next = directCoordinator(in: dir, probes: probes.makeProbes())
+        await next.restore()
+        #expect(await next.status().leases == [legacyRow.lease])
+        #expect(try onDisk(dir) == BudgetLeasesFile(leases: [legacyRow]))
+        await next.stop()
+
+        try await holders.end(owner.pid)
     }
 }

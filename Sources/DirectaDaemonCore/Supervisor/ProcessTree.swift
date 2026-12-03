@@ -7,8 +7,10 @@ import Foundation
     `kinfo_proc.kp_proc.p_starttime`; `uniqueID` is the kernel's never-reused
     id (`ProcessUniqueIDs`), nil only when that read failed. Every identity is
     built through `ProcessTree`, which reads all three the same way, so two
-    reads of one live process compare equal and a recycled pid never does. */
-public struct ProcessIdentity: Hashable, Sendable, Equatable {
+    reads of one live process compare equal and a recycled pid never does.
+    Codable because a budget lease's holder is persisted in
+    `budget-leases.json` and compared against a fresh read after a restart. */
+public struct ProcessIdentity: Codable, Hashable, Sendable, Equatable {
     public let pid: pid_t
     public let startMicroseconds: suseconds_t
     public let startSeconds: time_t

@@ -297,6 +297,11 @@ public actor Router {
                     /** Set before the answer goes out: the bounce that follows
                         sends SIGTERM, and its drain must already know. */
                     handedOff = true
+                    /** Before the answer, for the same reason: the budget
+                        coordinator is sealed so the connection teardown that
+                        follows the exit never rewrites the leases file the
+                        next daemon restores. */
+                    await resolvedBudget().stop()
                     /** Before the answer: the bounce starts when the client
                         reads it, and the positions must be on disk by then. */
                     await prepareSupervisorsForHandoff()
@@ -306,6 +311,10 @@ public actor Router {
                     }
                     return frame
                 }
+                /** Sealed before the answer: the client may close its socket
+                    the moment it reads the frame, and that teardown must not
+                    rewrite the leases file the next daemon restores. */
+                await resolvedBudget().stop()
                 let frame = try respond(id: head.id, result: WireEmpty())
                 let initiator = requestsHandoff ? "daemon.shutdown (handoff)" : "daemon.shutdown"
                 Task { [weak self] in
@@ -781,6 +790,7 @@ public actor Router {
         let registry = self.registry
         let coordinator = BudgetCoordinator(
             configFile: paths.budgetConfigFile,
+            leasesFile: paths.budgetLeasesFile,
             probes: BudgetProbes.live(
                 dataDir: paths.dataDir,
                 devServerRootPids: { [weak self] in
@@ -805,7 +815,7 @@ public actor Router {
     }
 
     public func drainAll(initiator: String = "daemon.shutdown") async {
-        await budgetForInvalidation()?.stop()
+        await resolvedBudget().stop()
         drainingDeferredSurvivors = true
         let reason = "daemon shutting down: \(initiator)"
         let deferredIDs = Array(deferredSurvivors.keys)
@@ -857,6 +867,7 @@ public actor Router {
         follows a handoff terminates the old daemon, and draining then would
         stop the servers the handoff exists to keep. */
     public func drainOnTermination(initiator: String = "SIGTERM") async {
+        await resolvedBudget().stop()
         guard !handedOff else { return }
         await drainAll(initiator: initiator)
     }
@@ -968,6 +979,7 @@ public actor Router {
     public func recoverAtStartup() async {
         await pruneMissingProjects()
         await reconcileLocksAtStartup()
+        await resolvedBudget().restore()
         /** Loaded once per boot restore, not per server: `launchctl list` is a
             shell-out, and every server's adoption check and the leftover-job
             reap at the end need the same snapshot. Empty outside agent mode

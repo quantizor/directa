@@ -477,4 +477,108 @@ import os
         gate.signal(.signaled(signal: Int(SIGKILL)))
         try await finish(pid: pid, routers: [first, next], project: env.project)
     }
+
+    /** Every way a daemon exits seals the machine budget before its clients'
+        sockets close: a handoff and a drain before the shutdown answer goes
+        out, SIGTERM before its drain. The leases file then still holds the
+        lease the client held, and the next daemon restores it while its
+        holder lives. */
+    @Test(arguments: ["handoff", "drain", "sigterm"])
+    func aDaemonExitKeepsTheBudgetLeasesForTheNextDaemon(exit: String) async throws {
+        let env = try makeRouterEnv(named: "handoff-budget-\(exit)")
+        try FileManager.default.createDirectory(at: env.paths.dataDir, withIntermediateDirectories: true)
+        let exits = ExitRecorder()
+        let first = Router(
+            agentJobs: agentJobs(),
+            exitProcess: { exits.record($0) },
+            launcher: SubprocessLauncher(),
+            paths: env.paths,
+            registry: Registry(paths: env.paths))
+        let socketPath = env.paths.socketPath
+        let server = try ControlServer(router: first, socketPath: socketPath)
+        try await server.startAccepting()
+        defer {
+            withExtendedLifetime(server) {}
+            try? FileManager.default.removeItem(atPath: socketPath)
+        }
+
+        let holderPid = try spawnReapedSessionLeader(["/bin/sleep", "60"])
+        var holderEnded = false
+        defer { if !holderEnded { kill(holderPid, SIGKILL) } }
+
+        let client = DaemonClient(socketPath: socketPath)
+        let acquired = try await client.request(
+            .budgetAcquire,
+            params: BudgetAcquireParams(
+                checkout: env.project, holderPid: Int(holderPid), kind: "test", label: "surviving-run",
+                memoryMb: 3_000, pid: Int(holderPid)),
+            expecting: BudgetAcquireResult.self)
+        let held = try await first.call(.budgetStatus, WireEmpty(), BudgetStatusResult.self).leases
+        #expect(held.map(\.leaseId) == [acquired.leaseId])
+        let sealed = try #require(try AtomicFile.load(BudgetLeasesFile.self, from: env.paths.budgetLeasesFile))
+
+        switch exit {
+        case "handoff":
+            _ = try await first.call(.daemonShutdown, ShutdownParams(handoff: true), WireEmpty.self)
+            await client.close()
+            #expect(try await exits.firstReason() == "daemon.shutdown handoff")
+        case "drain":
+            _ = try await first.call(.daemonShutdown, ShutdownParams(handoff: false), WireEmpty.self)
+            await client.close()
+            #expect(try await exits.firstReason() == "daemon.shutdown request")
+        default:
+            await first.drainOnTermination()
+            await client.close()
+        }
+        let rewritten = try await eventually(within: .milliseconds(500)) {
+            try AtomicFile.load(BudgetLeasesFile.self, from: env.paths.budgetLeasesFile) != sealed
+        }
+        #expect(!rewritten)
+
+        let next = Router(
+            agentJobs: agentJobs(),
+            launcher: SubprocessLauncher(),
+            paths: env.paths,
+            registry: Registry(paths: env.paths))
+        await next.recoverAtStartup()
+        #expect(try await next.call(.budgetStatus, WireEmpty(), BudgetStatusResult.self).leases == held)
+
+        await next.drainAll()
+        kill(holderPid, SIGKILL)
+        #expect(try await awaitExit(holderPid, within: .seconds(5)))
+        holderEnded = true
+    }
+
+    /** A shutdown that lands while boot restore is still running seals the
+        budget before restore reaches it, so restore never rewrites the file
+        the next daemon reads. */
+    @Test func aShutdownBeforeBudgetRestoreLeavesTheLeasesFileUnwritten() async throws {
+        let env = try makeRouterEnv(named: "handoff-budget-early")
+        try FileManager.default.createDirectory(at: env.paths.dataDir, withIntermediateDirectories: true)
+        let exited = try await TestProcess.run("/usr/bin/true", [])
+        let unrestorable = PersistedBudgetLease(
+            holder: ProcessIdentity(pid: exited.pid, startMicroseconds: 0, startSeconds: 1, uniqueID: nil),
+            lease: BudgetLeaseInfo(
+                backfill: false, checkout: env.project, kind: "test", label: "unrestored",
+                leaseId: "unrestored", memoryMb: 1_000, pid: Int(exited.pid),
+                startedAt: Date(timeIntervalSince1970: 1_752_868_000)))
+        try AtomicFile.write(
+            JSONCoding.fileEncoder().encode(BudgetLeasesFile(leases: [unrestorable])),
+            to: env.paths.budgetLeasesFile)
+        let written = try Data(contentsOf: env.paths.budgetLeasesFile)
+
+        let exits = ExitRecorder()
+        let router = Router(
+            agentJobs: agentJobs(),
+            exitProcess: { exits.record($0) },
+            launcher: SubprocessLauncher(),
+            paths: env.paths,
+            registry: Registry(paths: env.paths))
+        await router.setRestoring(true)
+        _ = try await router.call(.daemonShutdown, ShutdownParams(handoff: false), WireEmpty.self)
+        #expect(try await exits.firstReason() == "daemon.shutdown request")
+        await router.recoverAtStartup()
+
+        #expect(try Data(contentsOf: env.paths.budgetLeasesFile) == written)
+    }
 }

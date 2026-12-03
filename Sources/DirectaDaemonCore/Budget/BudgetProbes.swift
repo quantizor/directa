@@ -38,6 +38,10 @@ public struct BudgetProbes: Sendable {
     public var memoryStatusLevel: @Sendable () async -> Int?
     public var now: @Sendable () -> Date
     public var physicalMemoryBytes: @Sendable () -> UInt64
+    /** Synchronous because admission records a holder inside the actor's
+        scheduling pass, which must not suspend between choosing a lease and
+        granting it; the live read is one `sysctl` and one `proc_pidinfo`. */
+    public var processIdentity: @Sendable (pid_t) -> ProcessIdentity?
     public var rssCacheTTL: Duration
     public var tickerInterval: Duration
     public var waitLineInterval: TimeInterval
@@ -52,6 +56,7 @@ public struct BudgetProbes: Sendable {
         memoryStatusLevel: @escaping @Sendable () async -> Int?,
         now: @escaping @Sendable () -> Date = { Date() },
         physicalMemoryBytes: @escaping @Sendable () -> UInt64,
+        processIdentity: @escaping @Sendable (pid_t) -> ProcessIdentity? = { ProcessTree.identity(of: $0) },
         rssCacheTTL: Duration = .seconds(2),
         tickerInterval: Duration = .seconds(2),
         waitLineInterval: TimeInterval = BudgetPolicy.waitLineIntervalSeconds
@@ -65,6 +70,7 @@ public struct BudgetProbes: Sendable {
         self.memoryStatusLevel = memoryStatusLevel
         self.now = now
         self.physicalMemoryBytes = physicalMemoryBytes
+        self.processIdentity = processIdentity
         self.rssCacheTTL = rssCacheTTL
         self.tickerInterval = tickerInterval
         self.waitLineInterval = waitLineInterval

@@ -1656,6 +1656,59 @@ private func logTexts(router: Router, project: String, name: String) async throw
         #expect(await registry.persistedState(serverID: id) == nil)
     }
 
+    @Test func recoverAtStartupRestoresLiveBudgetLeasesAndDropsDeadOnes() async throws {
+        let env = try makeRecoverEnv()
+        let registry = Registry(paths: env.paths)
+        let livePid = try spawnReapedSessionLeader(["/bin/sleep", "60"])
+        var liveEnded = false
+        defer { if !liveEnded { kill(livePid, SIGKILL) } }
+        let liveIdentity = try #require(ProcessTree.identity(of: livePid))
+        let deadProcess = try await TestProcess.run("/usr/bin/true", [])
+        let deadPid = deadProcess.pid
+        let startedAt = Date(timeIntervalSince1970: 1_752_868_000)
+
+        let live = PersistedBudgetLease(
+            holder: liveIdentity,
+            lease: BudgetLeaseInfo(
+                backfill: false,
+                checkout: env.projectPath,
+                kind: "test",
+                label: "live-budget",
+                leaseId: "recover-live",
+                memoryMb: 2_500,
+                pid: Int(livePid),
+                startedAt: startedAt))
+        let dead = PersistedBudgetLease(
+            holder: ProcessIdentity(pid: deadPid, startMicroseconds: 0, startSeconds: 1, uniqueID: nil),
+            lease: BudgetLeaseInfo(
+                backfill: false,
+                checkout: env.projectPath,
+                kind: "test",
+                label: "dead-budget",
+                leaseId: "recover-dead",
+                memoryMb: 2_500,
+                pid: Int(deadPid),
+                startedAt: startedAt))
+        try AtomicFile.write(
+            JSONCoding.fileEncoder().encode(BudgetLeasesFile(leases: [live, dead])),
+            to: env.paths.budgetLeasesFile)
+
+        let router = Router(
+            launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
+        await router.recoverAtStartup()
+
+        let status = try await router.call(.budgetStatus, WireEmpty(), BudgetStatusResult.self)
+        #expect(status.leases == [live.lease])
+        #expect(
+            try AtomicFile.load(BudgetLeasesFile.self, from: env.paths.budgetLeasesFile)
+                == BudgetLeasesFile(leases: [live]))
+
+        await router.drainAll()
+        kill(livePid, SIGKILL)
+        #expect(try await awaitExit(livePid, within: .seconds(5)))
+        liveEnded = true
+    }
+
     private static func lockedDatabase(locks: [String]) -> String {
         let declared = locks.map { "\"\($0)\"" }.joined(separator: ", ")
         return """

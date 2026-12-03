@@ -119,6 +119,27 @@ struct BudgetRun: AsyncParsableCommand {
         return params.refusal()
     }
 
+    /** The holder is this process: `budget run` lives exactly as long as the
+        command it wraps, so a lease handed to the next daemon is reclaimed
+        when it exits. */
+    static func acquireParams(
+        checkout: String,
+        command: [String],
+        kind: String,
+        label: String?,
+        memoryMb: Int,
+        scale: BudgetWorkerScale?
+    ) -> BudgetAcquireParams {
+        BudgetAcquireParams(
+            checkout: canonicalProjectPath(checkout),
+            holderPid: Int(getpid()),
+            kind: kind,
+            label: resolvedLabel(explicit: label, command: command),
+            memoryMb: memoryMb,
+            pid: Int(getpid()),
+            scale: scale)
+    }
+
     func run() async throws {
         if let error = Self.usageError(
             memoryMb: memoryMb,
@@ -146,14 +167,12 @@ struct BudgetRun: AsyncParsableCommand {
             Foundation.exit(status)
         }
 
-        let resolvedCheckout = canonicalProjectPath(checkout ?? callerCwd)
-        let resolvedLabel = Self.resolvedLabel(explicit: label, command: command)
-        let params = BudgetAcquireParams(
-            checkout: resolvedCheckout,
+        let params = Self.acquireParams(
+            checkout: checkout ?? callerCwd,
+            command: command,
             kind: kind,
-            label: resolvedLabel,
+            label: label,
             memoryMb: memoryMb,
-            pid: Int(getpid()),
             scale: scale)
 
         let outcome = await Self.acquireWithFallback(
@@ -200,11 +219,17 @@ struct BudgetRun: AsyncParsableCommand {
 
     /** Connects, waits out `.daemonStarting` or mid-wait daemon restarts,
         streams `budget.waiting` lines to stderr, and falls back gracefully if
-        the daemon is unavailable or predates `budget.acquire`. */
+        the daemon is unavailable or predates `budget.acquire`. The reconnect
+        and restore budgets cover one outage: a `budget.waiting` event on a
+        new connection proves the daemon came back and requeued this client,
+        so the next outage gets a fresh budget rather than what is left of the
+        first one's. */
     static func acquireWithFallback(
         params: BudgetAcquireParams,
         bootstrap: Bool,
         socketPath: String,
+        reconnectBudgetSeconds: Double = BudgetRun.reconnectBudgetSeconds,
+        restoreWaitSeconds: Double = BudgetRun.restoreWaitSeconds,
         note: @escaping @Sendable (String) -> Void
     ) async -> AcquireOutcome {
         var didBootstrap = false
@@ -217,6 +242,7 @@ struct BudgetRun: AsyncParsableCommand {
             let kind = params.kind
             let label = params.label
             let connectTimeout: Double = reconnectDeadline == nil ? 10 : 2
+            let sawWaiting = OSAllocatedUnfairLock(initialState: false)
             do {
                 let result = try await client.requestWithEvents(
                     .budgetAcquire,
@@ -225,7 +251,9 @@ struct BudgetRun: AsyncParsableCommand {
                     connectTimeoutSeconds: connectTimeout,
                     readTimeoutSeconds: readTimeoutSeconds,
                     onEvent: { eventName, frame in
-                        guard eventName == BudgetWireEvent.waiting,
+                        guard eventName == BudgetWireEvent.waiting else { return }
+                        sawWaiting.withLock { $0 = true }
+                        guard
                             let decoded = try? JSONCoding.decoder().decode(
                                 WireEvent<BudgetWaitingEvent>.self, from: frame)
                         else { return }
@@ -239,6 +267,10 @@ struct BudgetRun: AsyncParsableCommand {
                     everConnected = true
                 }
                 await client.close()
+                if sawWaiting.withLock({ $0 }) {
+                    reconnectDeadline = nil
+                    restoreDeadline = nil
+                }
 
                 if error.isUnknownMethod(.budgetAcquire) {
                     return .fallback(
@@ -385,6 +417,28 @@ struct BudgetHold: AsyncParsableCommand {
         return scale.minWorkers
     }
 
+    /** The holder is this process, not the `--pid` owner: the hold ends when
+        this process does, so a lease handed to the next daemon is reclaimed
+        then, while the owner still decides ancestor joins and the pid status
+        shows. */
+    static func acquireParams(
+        checkout: String,
+        kind: String,
+        label: String,
+        memoryMb: Int,
+        ownerPid: Int?,
+        scale: BudgetWorkerScale?
+    ) -> BudgetAcquireParams {
+        BudgetAcquireParams(
+            checkout: canonicalProjectPath(checkout),
+            holderPid: Int(getpid()),
+            kind: kind,
+            label: label,
+            memoryMb: memoryMb,
+            pid: ownerPid ?? Int(getpid()),
+            scale: scale)
+    }
+
     func run() async throws {
         if let error = Self.usageError(
             memoryMb: memoryMb,
@@ -421,13 +475,12 @@ struct BudgetHold: AsyncParsableCommand {
             return
         }
 
-        let resolvedCheckout = canonicalProjectPath(checkout ?? callerCwd)
-        let params = BudgetAcquireParams(
-            checkout: resolvedCheckout,
+        let params = Self.acquireParams(
+            checkout: checkout ?? callerCwd,
             kind: kind,
             label: label,
             memoryMb: memoryMb,
-            pid: ownerPid ?? Int(getpid()),
+            ownerPid: ownerPid,
             scale: scale)
 
         let outcome = await BudgetRun.acquireWithFallback(
