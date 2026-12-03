@@ -68,8 +68,6 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: Hooks
-
     private var hooksSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             sectionTitle("Agent hooks")
@@ -112,13 +110,11 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: Machine budget
-
     private var budgetSection: some View {
         let displayedPercent = Int(budgetPercent.rounded())
         let physicalBytes = ProcessInfo.processInfo.physicalMemory
         let physicalMb = budgetStatus?.physicalMb ?? BudgetPolicy.physicalMemoryMb(physicalMemoryBytes: physicalBytes)
-        let previewBaseMb = Int((Double(physicalMb) * Double(displayedPercent) / 100.0).rounded(.down))
+        let previewBaseMb = BudgetPolicy.thresholdMb(physicalMb: physicalMb, sharePercent: displayedPercent)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 sectionTitle("Machine budget")
@@ -170,7 +166,7 @@ struct SettingsView: View {
 
             if let status = budgetStatus {
                 Text(
-                    "\(BudgetPolicy.formatGb(mb: status.governedMb)) GB in use of \(BudgetPolicy.formatGb(mb: status.thresholdMb)) GB · \(status.leases.count) active, \(status.queue.count) waiting"
+                    "\(BudgetPolicy.formatGb(mb: status.governedMb)) GB counted of \(BudgetPolicy.formatGb(mb: status.thresholdMb)) GB · \(status.leases.count) active, \(status.queue.count) waiting"
                 )
                     .font(.caption)
                     .foregroundStyle(.tertiary)
@@ -190,8 +186,6 @@ struct SettingsView: View {
             }
         }
     }
-
-    // MARK: General
 
     private var generalSection: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -226,8 +220,6 @@ struct SettingsView: View {
                 }
         }
     }
-
-    // MARK: Uninstall
 
     private var uninstallSection: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -271,8 +263,6 @@ struct SettingsView: View {
             }
         }
     }
-
-    // MARK: Actions
 
     private func sectionTitle(_ text: String) -> some View {
         Text(text)

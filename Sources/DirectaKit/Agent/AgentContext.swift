@@ -35,7 +35,7 @@ public enum AgentContext {
         repo whenever `ddirecta` is reachable, even when the repo has no
         `devservers.json` or is untrusted. Contains zero project-supplied text. */
     public static let budgetDirective =
-        "Machine budget: wrap heavy local runs (tests, typecheck, builds, browser suites) with `directa budget run -- <cmd>` so parallel sessions share this Mac's RAM and CPU. Add `--fast` for quick checks (lint, one test file, a typecheck) and `--idle` for background work. Use `directa budget hold --json` for multi-command scripts and `directa budget status --json` to inspect. No size is needed: the daemon measures each run."
+        "Machine budget: wrap heavy local runs (tests, typecheck, builds, browser suites) with `directa budget run -- <cmd>` so parallel sessions share this Mac's RAM and CPU. Add `--fast` only for short runs (lint, one test file, a typecheck). Add `--idle` only for work that can wait indefinitely for spare CPU, never for work you are waiting on. A `\(BudgetPolicy.waitLinePrefix) waiting to run` line means the run is queued: do not kill it or rerun it unwrapped. Use `directa budget hold --json` for multi-command scripts and `directa budget status --json` to inspect. No size is needed: the daemon measures each run."
 
     /** Which agent harness is asking, so the monitor-tool line names a tool
         that harness actually has (Claude Code's Monitor, Grok Build's

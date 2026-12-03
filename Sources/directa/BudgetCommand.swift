@@ -41,22 +41,23 @@ struct BudgetLaneOptions: ParsableArguments {
     @Option(name: .customLong("workers-min"), help: ArgumentHelp(visibility: .private))
     var legacyWorkersMin: Int?
 
-    /** `example` is the literal command the usage hint shows. */
-    func resolvedLane(example: String) -> Result<BudgetLane, WireError> {
+    /** `hint` is the usage hint shown when both lanes are asked for; it names
+        both choices so neither reads as the suggested one. */
+    func resolvedLane(hint: String) -> Result<BudgetLane, WireError> {
         let wantsFast = fast || legacyPriority == .fast
         if wantsFast && idle {
             return .failure(
                 WireError(
                     code: .usage,
-                    hint: "run: \(example)",
+                    hint: hint,
                     message: "--fast and --idle are two different lanes; pass one (the legacy --priority fast counts as --fast)"
                 ))
         }
         return .success(idle ? .idle : wantsFast ? .fast : .default)
     }
 
-    func lane(example: String, json: Bool) -> BudgetLane {
-        switch resolvedLane(example: example) {
+    func lane(hint: String, json: Bool) -> BudgetLane {
+        switch resolvedLane(hint: hint) {
         case .success(let lane): lane
         case .failure(let error): CLIRunner.fail(error, json: json)
         }
@@ -99,6 +100,7 @@ struct BudgetRun: AsyncParsableCommand {
     )
     var command: [String] = []
 
+    static let laneChoiceHint = "run: directa budget run --fast -- <command> or directa budget run --idle -- <command>"
     static let maxDefaultLabelLength = 120
     static let readTimeoutSeconds: Double = 150
     static let restoreWaitSeconds: Double = 15
@@ -153,7 +155,7 @@ struct BudgetRun: AsyncParsableCommand {
         if let error = Self.usageError(kind: kind, label: label, command: command) {
             CLIRunner.fail(error, json: global.json)
         }
-        let lane = laneOptions.lane(example: "directa budget run --idle -- <command>", json: global.json)
+        let lane = laneOptions.lane(hint: Self.laneChoiceHint, json: global.json)
         let callerCwd = FileManager.default.currentDirectoryPath
         guard callerCwd.hasPrefix("/") else {
             CLIRunner.fail(GlobalOptions.goneWorkingDirectory, json: global.json)
@@ -353,6 +355,8 @@ struct BudgetHold: AsyncParsableCommand {
         help: "Root process whose memory the lease is charged for (defaults to this command's parent).")
     var ownerPid: Int?
 
+    static let laneChoiceHint = "run: directa budget hold --fast or directa budget hold --idle"
+
     static func bypassGrant(lane: BudgetLane, inherited: [String: String]) -> BudgetAcquireResult {
         let leaseId = inherited[BudgetPolicy.leaseEnvironmentKey].flatMap { $0.isEmpty ? nil : $0 } ?? "bypass"
         return BudgetAcquireResult(lane: lane, leaseId: leaseId)
@@ -401,7 +405,7 @@ struct BudgetHold: AsyncParsableCommand {
         if let error = Self.usageError(kind: kind, label: label, ownerPid: ownerPid) {
             CLIRunner.fail(error, json: global.json)
         }
-        let lane = laneOptions.lane(example: "directa budget hold --idle", json: global.json)
+        let lane = laneOptions.lane(hint: Self.laneChoiceHint, json: global.json)
         let callerCwd = FileManager.default.currentDirectoryPath
         guard callerCwd.hasPrefix("/") else {
             CLIRunner.fail(GlobalOptions.goneWorkingDirectory, json: global.json)
@@ -421,10 +425,12 @@ struct BudgetHold: AsyncParsableCommand {
             lane: lane,
             ownerPid: ownerPid)
 
-        let outcome = await BudgetRun.acquireWithFallback(
+        let input = BudgetHoldInput()
+        let outcome = await Self.acquire(
             params: params,
             bootstrap: !global.noBootstrap && !DirectaPaths.hasEnvironmentOverride(inherited),
             socketPath: DirectaPaths.fromEnvironment(inherited).socketPath,
+            input: input,
             note: { CLIRunner.note($0) })
 
         switch outcome {
@@ -435,7 +441,7 @@ struct BudgetHold: AsyncParsableCommand {
                 )
             }
             Self.emitGrant(result, json: global.json)
-            await BudgetHoldWaiter.waitUntilReleased()
+            await BudgetHoldWaiter.waitUntilReleased(input: input)
             if result.joinedAncestorPid == nil {
                 _ = try? await client.request(
                     .budgetRelease,
@@ -448,8 +454,25 @@ struct BudgetHold: AsyncParsableCommand {
         case .fallback(let reason):
             CLIRunner.note(reason)
             Self.emitGrant(Self.fallbackGrant(lane: lane), json: global.json)
-            await BudgetHoldWaiter.waitUntilReleased()
+            await BudgetHoldWaiter.waitUntilReleased(input: input)
         }
+    }
+
+    /** `abandon` runs when the input ends before the grant arrives, since
+        nobody is left to use the lease. The default exits, and the closed
+        socket drops this waiter from the daemon's queue. The acquire itself
+        cannot be cancelled: it blocks in a socket read. */
+    static func acquire(
+        params: BudgetAcquireParams,
+        bootstrap: Bool,
+        socketPath: String,
+        input: BudgetHoldInput,
+        abandon: @escaping @Sendable () -> Void = { Foundation.exit(0) },
+        note: @escaping @Sendable (String) -> Void
+    ) async -> BudgetRun.AcquireOutcome {
+        input.onClose(abandon)
+        return await BudgetRun.acquireWithFallback(
+            params: params, bootstrap: bootstrap, socketPath: socketPath, note: note)
     }
 
     private static func emitGrant(_ result: BudgetAcquireResult, json: Bool) {
@@ -458,14 +481,81 @@ struct BudgetHold: AsyncParsableCommand {
     }
 }
 
-/** Suspends off the cooperative pool until `stdin` reaches EOF or `SIGINT`/
+/** Finds end of file on a hold's input. The read blocks a thread of its own,
+    because a kqueue read source never fires when a named pipe's last writer
+    closes. The thread starts at init and stays parked in its read after a
+    signal, which is fine since the process exits next. */
+final class BudgetHoldInput: Sendable {
+    private struct State {
+        var closed = false
+        var handler: (@Sendable () -> Void)?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(inputFd: Int32 = STDIN_FILENO) {
+        let reader = Thread { [self] in
+            Self.drain(inputFd)
+            markClosed()
+        }
+        reader.name = "dev.quantizor.directa.budget.hold.input"
+        reader.start()
+    }
+
+    var isClosed: Bool { state.withLock { $0.closed } }
+
+    /** Replaces the handler that runs once at end of file, or runs `handler`
+        at once when the input already ended. */
+    func onClose(_ handler: @escaping @Sendable () -> Void) {
+        let alreadyClosed = state.withLock { state -> Bool in
+            if state.closed { return true }
+            state.handler = handler
+            return false
+        }
+        if alreadyClosed { handler() }
+    }
+
+    private func markClosed() {
+        let handler = state.withLock { state -> (@Sendable () -> Void)? in
+            state.closed = true
+            let pending = state.handler
+            state.handler = nil
+            return pending
+        }
+        handler?()
+    }
+
+    private static func drain(_ inputFd: Int32) {
+        var scratch = [UInt8](repeating: 0, count: 256)
+        while true {
+            let n = Darwin.read(inputFd, &scratch, scratch.count)
+            if n > 0 { continue }
+            if n == 0 { return }
+            if errno == EINTR { continue }
+            if errno == EAGAIN {
+                var ready = pollfd(fd: inputFd, events: Int16(POLLIN), revents: 0)
+                _ = poll(&ready, 1, nonBlockingRecheckMs)
+                continue
+            }
+            return
+        }
+    }
+
+    /** macOS `poll` does not wake when the last writer of a named pipe
+        closes, so a non-blocking input is read again after this long even
+        when `poll` reported nothing; the read then returns 0. */
+    private static let nonBlockingRecheckMs: Int32 = 250
+}
+
+/** Suspends off the cooperative pool until the hold's input ends or `SIGINT`/
     `SIGTERM` arrives, so a parent process that crashes or closes the pipe
-    releases its `directa budget hold` lease immediately. EOF is found by a
-    blocking read on a thread of its own, because a kqueue read source never
-    fires when a named pipe's last writer closes. After a signal the thread
-    stays parked in its read, which is fine since the process exits next. */
+    releases its `directa budget hold` lease immediately. */
 enum BudgetHoldWaiter {
     static func waitUntilReleased(inputFd: Int32 = STDIN_FILENO) async {
+        await waitUntilReleased(input: BudgetHoldInput(inputFd: inputFd))
+    }
+
+    static func waitUntilReleased(input: BudgetHoldInput) async {
         await withCheckedContinuation { continuation in
             let queue = DispatchQueue(label: "dev.quantizor.directa.budget.hold")
             let settled = OSAllocatedUnfairLock(initialState: false)
@@ -493,25 +583,7 @@ enum BudgetHoldWaiter {
             termSource.setEventHandler { finish() }
             intSource.resume()
             termSource.resume()
-
-            let reader = Thread {
-                var scratch = [UInt8](repeating: 0, count: 256)
-                while true {
-                    let n = Darwin.read(inputFd, &scratch, scratch.count)
-                    if n > 0 { continue }
-                    if n == 0 { break }
-                    if errno == EINTR { continue }
-                    if errno == EAGAIN {
-                        var ready = pollfd(fd: inputFd, events: Int16(POLLIN), revents: 0)
-                        _ = poll(&ready, 1, -1)
-                        continue
-                    }
-                    break
-                }
-                finish()
-            }
-            reader.name = "dev.quantizor.directa.budget.hold.input"
-            reader.start()
+            input.onClose(finish)
         }
     }
 }

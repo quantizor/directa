@@ -63,10 +63,10 @@ import Testing
         #expect(AgentContext.render(list: ServerListResult(servers: []), harness: .neutral) == expected)
     }
 
-    @Test func budgetDirectiveNamesTheLanesAndAsksForNoSize() {
+    @Test func budgetDirectiveLimitsEachLaneAndTellsAQueuedRunToStay() {
         #expect(
             AgentContext.budgetDirective
-                == "Machine budget: wrap heavy local runs (tests, typecheck, builds, browser suites) with `directa budget run -- <cmd>` so parallel sessions share this Mac's RAM and CPU. Add `--fast` for quick checks (lint, one test file, a typecheck) and `--idle` for background work. Use `directa budget hold --json` for multi-command scripts and `directa budget status --json` to inspect. No size is needed: the daemon measures each run."
+                == "Machine budget: wrap heavy local runs (tests, typecheck, builds, browser suites) with `directa budget run -- <cmd>` so parallel sessions share this Mac's RAM and CPU. Add `--fast` only for short runs (lint, one test file, a typecheck). Add `--idle` only for work that can wait indefinitely for spare CPU, never for work you are waiting on. A `directa budget: waiting to run` line means the run is queued: do not kill it or rerun it unwrapped. Use `directa budget hold --json` for multi-command scripts and `directa budget status --json` to inspect. No size is needed: the daemon measures each run."
         )
     }
 
@@ -390,8 +390,6 @@ import Testing
         #expect(text.contains("port 3000"))
         #expect(text.components(separatedBy: "</directa-servers>").count == 2)
     }
-
-    // MARK: - Harness-specific monitor line
 
     /** Claude Code gets the exact Monitor-tool invocation, placed right
         after the intro and ahead of the per-server bullets so it survives

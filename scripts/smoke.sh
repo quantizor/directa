@@ -1074,6 +1074,9 @@ budget_cli() { env -u CI -u DIRECTA_BUDGET_LEASE "$DIRECTA" budget "$@" }
 budget_leases() {
   budget_cli status --json | /usr/bin/python3 -c 'import json,sys; print(",".join(l["lane"] for l in json.load(sys.stdin)["leases"]))'
 }
+budget_lease_pids() {
+  budget_cli status --json | /usr/bin/python3 -c 'import json,sys; print(",".join(str(l["pid"]) for l in json.load(sys.stdin)["leases"]))'
+}
 
 BUDGET_ERR="$(budget_cli run -- true 2>&1 >/dev/null)" || fail "budget run -- true failed: $BUDGET_ERR"
 [[ -z "$BUDGET_ERR" ]] || fail "budget run -- true fell back instead of leasing: $BUDGET_ERR"
@@ -1084,11 +1087,8 @@ BUDGET_ERR="$(budget_cli run --mb 100 -- true 2>&1 >/dev/null)" || fail "legacy 
 BUDGET_RC=0
 budget_cli run --fast --idle -- true >/dev/null 2>&1 || BUDGET_RC=$?
 [[ "$BUDGET_RC" -eq 2 ]] || fail "--fast with --idle exited $BUDGET_RC, expected the usage exit 2"
-BUDGET_HELP="$(budget_cli run --help)"
-[[ "$BUDGET_HELP" == *"--fast"* && "$BUDGET_HELP" == *"--idle"* ]] || fail "budget run --help lacks the lane flags"
-[[ "$BUDGET_HELP" != *"--mb"* ]] || fail "budget run --help lists the legacy --mb flag"
 [[ -z "$(budget_leases)" ]] || fail "leases outlived their budget runs: $(budget_leases)"
-pass "budget run leases through the daemon on every lane flag, accepts legacy --mb, refuses --fast with --idle, and leaves no lease"
+pass "budget run leases through the daemon in the default and fast lanes, accepts legacy --mb, refuses --fast with --idle, and leaves no lease"
 
 BUDGET_HOLD_IN="$WORK/budget-hold.in"
 BUDGET_HOLD_OUT="$WORK/budget-hold.out"
@@ -1107,6 +1107,8 @@ done
 BUDGET_GRANT_LANE="$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["lane"])' "$BUDGET_HOLD_OUT")"
 [[ "$BUDGET_GRANT_LANE" == "fast" ]] || fail "budget hold granted lane '$BUDGET_GRANT_LANE', expected fast"
 [[ "$(budget_leases)" == "fast" ]] || fail "status did not report exactly one fast lease while held: '$(budget_leases)'"
+[[ "$(budget_lease_pids)" == "$BUDGET_HOLD_PID" ]] \
+  || fail "status roots the held lease at pid '$(budget_lease_pids)', expected the hold's own pid $BUDGET_HOLD_PID (this shell is the daemon's ancestor, so the root falls back to the holder)"
 exec 9>&-
 BUDGET_DEADLINE=$((SECONDS + 30))
 while kill -0 "$BUDGET_HOLD_PID" 2>/dev/null; do
@@ -1119,7 +1121,7 @@ until [[ -z "$(budget_leases)" ]]; do
   (( SECONDS < BUDGET_DEADLINE )) || fail "status still reports a lease after budget hold released: '$(budget_leases)'"
   sleep 0.1
 done
-pass "budget hold holds a fast-lane lease that status reports until stdin closes, then releases it"
+pass "budget hold holds a fast-lane lease rooted at its own pid that status reports until stdin closes, then releases it"
 
 # Bundle advertises the custom URL scheme and ships CLI + daemon for first-run.
 # Ad-hoc on purpose: the gate asserts layout and never installs this bundle, so
