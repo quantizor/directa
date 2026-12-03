@@ -2,540 +2,926 @@ import DirectaKit
 import Foundation
 import Testing
 
+private let t0 = Date(timeIntervalSince1970: 1_752_868_000)
+
+private func at(_ seconds: Double) -> Date {
+    t0.addingTimeInterval(seconds)
+}
+
+private func waiter(_ id: String, _ lane: BudgetLane, queuedAt: Date = t0) -> BudgetScheduledWaiter {
+    BudgetScheduledWaiter(lane: lane, queuedAt: queuedAt, waiterId: id)
+}
+
+private func liveLeases(_ count: Int = 1) -> [BudgetScheduledLease] {
+    (0..<count).map { BudgetScheduledLease(lane: .default, leaseId: "live-\($0)") }
+}
+
+private func run(
+    leases: [BudgetScheduledLease] = liveLeases(),
+    queue: [BudgetScheduledWaiter],
+    signals: BudgetSchedulerSignals,
+    now: Date = t0
+) -> BudgetScheduleResult {
+    BudgetPolicy.schedule(leases: leases, now: now, queue: queue, signals: signals)
+}
+
+private func readings(_ points: [(Double, Int)]) -> [BudgetFootprintReading] {
+    points.map { BudgetFootprintReading(at: at($0.0), mb: $0.1) }
+}
+
+private let mb = 1_048_576 as UInt64
+
 @Suite struct BudgetPolicyTests {
-    private static let ram32Gb: UInt64 = 32 * 1_024 * 1_024 * 1_024
-
-    @Test func budgetAndCoreMathFollowsUsablePercentAndDevServerFootprint() {
-        #expect(BudgetPolicy.physicalMemoryMb(physicalMemoryBytes: Self.ram32Gb) == 32_768)
-        #expect(BudgetPolicy.baseBudgetMb(physicalMemoryBytes: Self.ram32Gb, usablePercent: 75) == 24_576)
-        #expect(BudgetPolicy.baseBudgetMb(physicalMemoryBytes: Self.ram32Gb, usablePercent: 50) == 16_384)
-        #expect(
-            BudgetPolicy.effectiveBudgetMb(
-                physicalMemoryBytes: Self.ram32Gb,
-                usablePercent: 75,
-                devServerRssMb: 1_576,
-                overrideMb: nil) == 23_000)
-        #expect(
-            BudgetPolicy.effectiveBudgetMb(
-                physicalMemoryBytes: Self.ram32Gb,
-                usablePercent: 75,
-                devServerRssMb: 50_000,
-                overrideMb: nil) == 1)
-        #expect(
-            BudgetPolicy.effectiveBudgetMb(
-                physicalMemoryBytes: Self.ram32Gb,
-                usablePercent: 75,
-                devServerRssMb: 2_000,
-                overrideMb: 12_000) == 12_000)
-        #expect(BudgetPolicy.usableCores(cpuCount: 12, usablePercent: 75) == 9)
-        #expect(BudgetPolicy.usableCores(cpuCount: 12, usablePercent: 50) == 6)
-        #expect(BudgetPolicy.usableCores(cpuCount: 1, usablePercent: 10) == 1)
+    @Test func sharePercentClampsToItsRangeAndDefaultsWhenAbsent() {
+        #expect(BudgetPolicy.clampedSharePercent(nil) == 75)
+        #expect(BudgetPolicy.clampedSharePercent(5) == 10)
+        #expect(BudgetPolicy.clampedSharePercent(10) == 10)
+        #expect(BudgetPolicy.clampedSharePercent(60) == 60)
+        #expect(BudgetPolicy.clampedSharePercent(95) == 95)
+        #expect(BudgetPolicy.clampedSharePercent(200) == 95)
     }
 
-    @Test func healthFloorsGateAloneAtCriticalAndWithLiveLeasesAtLowOrDisk() {
-        #expect(
-            BudgetPolicy.healthWaitReason(levelPercent: 14, freeDiskMb: 50_000, liveCount: 0)
-                == BudgetWaitReason(levelPercent: 14, reason: .levelCritical))
-        #expect(
-            BudgetPolicy.healthWaitReason(levelPercent: 15, freeDiskMb: 50_000, liveCount: 0) == nil)
-        #expect(
-            BudgetPolicy.healthWaitReason(levelPercent: 25, freeDiskMb: 50_000, liveCount: 0) == nil)
-        #expect(
-            BudgetPolicy.healthWaitReason(levelPercent: 25, freeDiskMb: 50_000, liveCount: 1)
-                == BudgetWaitReason(levelPercent: 25, reason: .levelLow))
-        #expect(
-            BudgetPolicy.healthWaitReason(levelPercent: 50, freeDiskMb: 8_192, liveCount: 0) == nil)
-        #expect(
-            BudgetPolicy.healthWaitReason(levelPercent: 50, freeDiskMb: 8_192, liveCount: 1)
-                == BudgetWaitReason(freeDiskMb: 8_192, reason: .diskLow))
-        #expect(
-            BudgetPolicy.healthWaitReason(levelPercent: nil, freeDiskMb: nil, liveCount: 2) == nil)
+    @Test func systemReserveIsTenPercentOfRamWithATwoGigabyteFloor() {
+        #expect(BudgetPolicy.systemReserveMb(physicalMb: 8_192) == 2_048)
+        #expect(BudgetPolicy.systemReserveMb(physicalMb: 20_480) == 2_048)
+        #expect(BudgetPolicy.systemReserveMb(physicalMb: 32_768) == 3_276)
+        #expect(BudgetPolicy.systemReserveMb(physicalMb: 65_536) == 6_553)
+        #expect(BudgetPolicy.physicalMemoryMb(physicalMemoryBytes: 32 * 1_024 * 1_024 * 1_024) == 32_768)
     }
 
-    @Test func grantWorkersExpandsWithinHalfRoomAndCapsOnBackfillOrLowMemory() {
-        let scale = BudgetWorkerScale(extraMb: 1_000, maxWorkers: 16, minWorkers: 2)
-        // Half-room is strictly the smallest bound: room=12000 -> half=6000 -> +6 -> 8 (below max 16 and cores 12).
-        let memoryBound = BudgetPolicy.grantWorkers(
-            budgetMb: 20_000,
-            cpuCount: 16,
-            usablePercent: 75,
-            levelPercent: 60,
-            liveMb: 4_000,
-            memoryMb: 4_000,
-            scale: scale,
-            allowGrowth: true)
-        #expect(memoryBound.workers == 8)
-        #expect(memoryBound.memoryMb == 10_000)
-
-        // Usable cores is strictly the smallest bound: 8 * 75% = 6 cores (below max 16 and memory bound).
-        let coreBound = BudgetPolicy.grantWorkers(
-            budgetMb: 100_000,
-            cpuCount: 8,
-            usablePercent: 75,
-            levelPercent: 60,
-            liveMb: 0,
-            memoryMb: 4_000,
-            scale: scale,
-            allowGrowth: true)
-        #expect(coreBound.workers == 6)
-        #expect(coreBound.memoryMb == 8_000)
-
-        // Fixed workers (min == max, extraMb == 0).
-        let fixed = BudgetPolicy.grantWorkers(
-            budgetMb: 20_000,
-            cpuCount: 12,
-            usablePercent: 75,
-            levelPercent: 60,
-            liveMb: 0,
-            memoryMb: 4_000,
-            scale: BudgetWorkerScale(extraMb: 0, maxWorkers: 2, minWorkers: 2),
-            allowGrowth: true)
-        #expect(fixed.workers == 2)
-        #expect(fixed.memoryMb == 4_000)
-
-        let backfilled = BudgetPolicy.grantWorkers(
-            budgetMb: 20_000,
-            cpuCount: 12,
-            usablePercent: 75,
-            levelPercent: 60,
-            liveMb: 4_000,
-            memoryMb: 2_000,
-            scale: scale,
-            allowGrowth: false)
-        #expect(backfilled.workers == 2)
-        #expect(backfilled.memoryMb == 2_000)
-
-        let lowMemory = BudgetPolicy.grantWorkers(
-            budgetMb: 20_000,
-            cpuCount: 12,
-            usablePercent: 75,
-            levelPercent: 25,
-            liveMb: 0,
-            memoryMb: 4_000,
-            scale: scale,
-            allowGrowth: true)
-        #expect(lowMemory.workers == 2)
-        #expect(lowMemory.memoryMb == 4_000)
+    @Test func laneTuningHoldsEachLanesPlaceholderWarmupWindowAndCap() {
+        #expect(
+            BudgetPolicy.tuning(for: .fast)
+                == BudgetLaneTuning(placeholderMb: 2_048, warmupCapSeconds: 10, warmupWindowSeconds: 2))
+        #expect(
+            BudgetPolicy.tuning(for: .default)
+                == BudgetLaneTuning(placeholderMb: 4_096, warmupCapSeconds: 60, warmupWindowSeconds: 10))
+        #expect(
+            BudgetPolicy.tuning(for: .idle)
+                == BudgetLaneTuning(placeholderMb: 4_096, warmupCapSeconds: 60, warmupWindowSeconds: 10))
     }
 
-    @Test func fifoHeadGetsFirstCrackAndConsecutiveHeadsAdmit() {
-        let queue = [
-            BudgetScheduledWaiter(requestMb: 4_000, waiterId: "w1"),
-            BudgetScheduledWaiter(requestMb: 4_000, waiterId: "w2"),
-            BudgetScheduledWaiter(requestMb: 4_000, waiterId: "w3"),
-        ]
-        let admitted = BudgetPolicy.schedule(
+    @Test func configFilePersistsSharePercentAndReadsAnOlderUsablePercentAsIt() throws {
+        let encoded = String(
+            decoding: try JSONCoding.encoder().encode(BudgetConfigFile(sharePercent: 60)), as: UTF8.self)
+        #expect(encoded == #"{"sharePercent":60}"#)
+        #expect(
+            String(decoding: try JSONCoding.encoder().encode(BudgetConfigFile()), as: UTF8.self) == "{}")
+
+        let decoder = JSONCoding.decoder()
+        #expect(try decoder.decode(BudgetConfigFile.self, from: Data(#"{"sharePercent":60}"#.utf8)).sharePercent == 60)
+        #expect(try decoder.decode(BudgetConfigFile.self, from: Data(#"{"usablePercent":55}"#.utf8)).sharePercent == 55)
+        #expect(
+            try decoder.decode(BudgetConfigFile.self, from: Data(#"{"sharePercent":60,"usablePercent":55}"#.utf8))
+                .sharePercent == 60)
+        #expect(try decoder.decode(BudgetConfigFile.self, from: Data("{}".utf8)).sharePercent == nil)
+    }
+
+    private func sample(
+        _ seconds: Double,
+        ticks: BudgetCpuTicks? = nil,
+        swapMb: UInt64? = nil
+    ) -> BudgetMachineSample {
+        BudgetMachineSample(
+            at: at(seconds),
+            cpuTicks: ticks,
+            physicalMb: 32_768,
+            swapTrafficBytes: swapMb.map { $0 * mb })
+    }
+
+    @Test func swapRateIsTrafficDeltaOverElapsedSecondsRoundedToTenths() {
+        let steady = BudgetPolicy.signals(
+            previous: sample(0, swapMb: 100), current: sample(10, swapMb: 130))
+        #expect(steady.swapMbPerSecond == 3.0)
+
+        let irregular = BudgetPolicy.signals(
+            previous: sample(0, swapMb: 100), current: sample(3, swapMb: 200))
+        #expect(irregular.swapMbPerSecond == 33.3)
+    }
+
+    @Test func cpuIdleIsTheIdleShareOfTickDeltas() {
+        let signals = BudgetPolicy.signals(
+            previous: sample(0, ticks: BudgetCpuTicks(idle: 1_000, nice: 0, system: 200, user: 800)),
+            current: sample(10, ticks: BudgetCpuTicks(idle: 1_750, nice: 0, system: 300, user: 950)))
+        #expect(signals.cpuIdlePercent == 75.0)
+    }
+
+    @Test func ratesStayAbsentWithoutTwoUsableSamples() {
+        let ticks = BudgetCpuTicks(idle: 100, nice: 0, system: 50, user: 50)
+        let behind = BudgetCpuTicks(idle: 90, nice: 0, system: 50, user: 50)
+
+        #expect(BudgetPolicy.signals(previous: nil, current: sample(10, ticks: ticks, swapMb: 5)) == BudgetSignals())
+        #expect(
+            BudgetPolicy.signals(previous: sample(0), current: sample(10, ticks: ticks, swapMb: 5))
+                == BudgetSignals())
+        #expect(
+            BudgetPolicy.signals(previous: sample(0, ticks: ticks, swapMb: 5), current: sample(10))
+                == BudgetSignals())
+        #expect(
+            BudgetPolicy.signals(
+                previous: sample(10, ticks: ticks, swapMb: 50), current: sample(20, ticks: behind, swapMb: 40))
+                == BudgetSignals())
+        #expect(
+            BudgetPolicy.signals(
+                previous: sample(10, ticks: ticks, swapMb: 50), current: sample(10, ticks: ticks, swapMb: 60))
+                == BudgetSignals())
+    }
+
+    @Test func criticalMeansPressureLevelFourOrSwapTrafficOverTheCriticalRate() {
+        #expect(BudgetPolicy.isCritical(pressureLevel: 4, swapMbPerSecond: nil))
+        #expect(BudgetPolicy.isCritical(pressureLevel: 1, swapMbPerSecond: 150.1))
+        #expect(!BudgetPolicy.isCritical(pressureLevel: 2, swapMbPerSecond: 150.0))
+        #expect(!BudgetPolicy.isCritical(pressureLevel: nil, swapMbPerSecond: nil))
+        #expect(!BudgetPolicy.isCritical(pressureLevel: 1, swapMbPerSecond: 0))
+    }
+
+    @Test func swapLatchTurnsOnOnlyWhenTheRateExceedsTheHoldRate() {
+        #expect(BudgetSwapLatch.initial.advanced(swapMbPerSecond: 20.0, at: at(0)) == .initial)
+        #expect(
+            BudgetSwapLatch.initial.advanced(swapMbPerSecond: 20.1, at: at(0))
+                == BudgetSwapLatch(isOn: true, lastOverAt: at(0)))
+    }
+
+    @Test func swapLatchHoldsThroughQuietSamplesUntilTheQuietWindowPasses() {
+        let on = BudgetSwapLatch(isOn: true, lastOverAt: at(0))
+        #expect(on.advanced(swapMbPerSecond: 5, at: at(30)) == on)
+        #expect(on.advanced(swapMbPerSecond: 20, at: at(89.9)) == on)
+        #expect(on.advanced(swapMbPerSecond: 5, at: at(90)) == .initial)
+    }
+
+    @Test func aSwapOverSampleDuringTheHoldRestartsTheQuietWindow() {
+        let on = BudgetSwapLatch(isOn: true, lastOverAt: at(0))
+        let renewed = on.advanced(swapMbPerSecond: 60, at: at(80))
+        #expect(renewed == BudgetSwapLatch(isOn: true, lastOverAt: at(80)))
+        #expect(renewed.advanced(swapMbPerSecond: 5, at: at(169.9)) == renewed)
+        #expect(renewed.advanced(swapMbPerSecond: 5, at: at(170)) == .initial)
+    }
+
+    @Test func aSwapSampleWithNoRateCountsAsQuietButStillLetsTheHoldExpire() {
+        let on = BudgetSwapLatch(isOn: true, lastOverAt: at(0))
+        #expect(BudgetSwapLatch.initial.advanced(swapMbPerSecond: nil, at: at(0)) == .initial)
+        #expect(on.advanced(swapMbPerSecond: nil, at: at(30)) == on)
+        #expect(on.advanced(swapMbPerSecond: nil, at: at(90)) == .initial)
+    }
+
+    @Test func swapLatchReadsTimestampsSoIrregularSpacingChangesNothing() {
+        let on = BudgetSwapLatch(isOn: true, lastOverAt: at(0))
+        #expect(on.advanced(swapMbPerSecond: 0, at: at(200)) == .initial)
+
+        var rapid = on
+        for step in 1...100 {
+            rapid = rapid.advanced(swapMbPerSecond: 0, at: at(Double(step) * 0.5))
+        }
+        #expect(rapid == on)
+    }
+
+    @Test func cpuLatchTurnsOnOnceIdleStaysAboveTheThresholdForTheSpareWindow() {
+        let first = BudgetCpuLatch.initial.advanced(cpuIdlePercent: 30, at: at(0))
+        #expect(first == BudgetCpuLatch(aboveSince: at(0), isSpare: false))
+
+        let later = first.advanced(cpuIdlePercent: 40, at: at(29.9))
+        #expect(later == first)
+
+        let spare = later.advanced(cpuIdlePercent: 40, at: at(30))
+        #expect(spare == BudgetCpuLatch(aboveSince: at(0), isSpare: true))
+        #expect(spare.advanced(cpuIdlePercent: 90, at: at(500)) == spare)
+    }
+
+    @Test func cpuLatchTurnsOffAtTheFirstSampleAtOrBelowTheThreshold() {
+        let spare = BudgetCpuLatch(aboveSince: at(0), isSpare: true)
+        #expect(spare.advanced(cpuIdlePercent: 25.0, at: at(31)) == .initial)
+        #expect(spare.advanced(cpuIdlePercent: 25.1, at: at(31)) == spare)
+    }
+
+    @Test func aDipBelowTheThresholdRestartsTheSpareWindow() {
+        var latch = BudgetCpuLatch.initial.advanced(cpuIdlePercent: 30, at: at(0))
+        latch = latch.advanced(cpuIdlePercent: 25, at: at(20))
+        #expect(latch == .initial)
+
+        latch = latch.advanced(cpuIdlePercent: 30, at: at(21))
+        #expect(latch == BudgetCpuLatch(aboveSince: at(21), isSpare: false))
+        #expect(latch.advanced(cpuIdlePercent: 30, at: at(50.9)).isSpare == false)
+        #expect(latch.advanced(cpuIdlePercent: 30, at: at(51)).isSpare)
+    }
+
+    @Test func cpuLatchCountsASampleWithNoReadingAsSpare() {
+        let missing = BudgetCpuLatch.initial.advanced(cpuIdlePercent: nil, at: at(0))
+        #expect(missing == BudgetCpuLatch(aboveSince: nil, isSpare: true))
+        #expect(missing.advanced(cpuIdlePercent: 10, at: at(1)) == .initial)
+        #expect(
+            missing.advanced(cpuIdlePercent: 30, at: at(1))
+                == BudgetCpuLatch(aboveSince: at(1), isSpare: true))
+    }
+
+    @Test func cpuLatchReadsTimestampsSoIrregularSpacingChangesNothing() {
+        let first = BudgetCpuLatch.initial.advanced(cpuIdlePercent: 30, at: at(0))
+        #expect(first.advanced(cpuIdlePercent: 30, at: at(100)).isSpare)
+
+        var rapid = first
+        for step in 1...59 {
+            rapid = rapid.advanced(cpuIdlePercent: 30, at: at(Double(step) * 0.5))
+        }
+        #expect(rapid == first)
+    }
+
+    @Test func warmupWaitsWhileReadingsStayUnderTheLanesFloor() {
+        let low = readings([(1, 100), (2, 200), (3, 300), (4, 400)])
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(5), readings: low, startedAt: t0) == nil)
+    }
+
+    @Test func warmupIsStableOnceTheTrailingWindowHoldsTwoSamplesVaryingUnderFivePercent() {
+        let steady = readings([(0, 600), (1, 1_000), (2, 1_000), (3, 1_020), (4, 1_030)])
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(4), readings: steady, startedAt: t0) == .stable)
+
+        let justOver = readings([(0, 600), (1, 1_000), (2, 1_000), (3, 1_060), (4, 1_060)])
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(4), readings: justOver, startedAt: t0) == nil)
+
+        let exactlyFive = readings([(0, 600), (1, 950), (2, 950), (3, 950), (4, 1_000)])
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(4), readings: exactlyFive, startedAt: t0) == nil)
+    }
+
+    @Test func warmupKeepsWarmingWhileReadingsClimbOrSwing() {
+        let climbing = readings([(0, 600), (1, 900), (2, 1_200), (3, 1_500), (4, 1_800), (5, 2_100)])
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(5), readings: climbing, startedAt: t0) == nil)
+
+        let swinging = readings([(0, 800), (1, 2_000), (2, 800), (3, 2_000), (4, 800), (5, 2_000)])
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(5), readings: swinging, startedAt: t0) == nil)
+    }
+
+    @Test func warmupNeedsTwoSamplesInsideTheTrailingWindow() {
+        let lone = readings([(0, 1_000)])
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(2), readings: lone, startedAt: t0) == nil)
+
+        let none = readings([(0, 1_000)])
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(2.5), readings: none, startedAt: t0) == nil)
+
+        let pair = readings([(0, 1_000), (2, 1_000)])
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(2), readings: pair, startedAt: t0) == .stable)
+    }
+
+    @Test func warmupWindowOpensOnlyOnceAReadingReachesTheFloor() {
+        let late = readings([(0, 100), (1, 100), (2, 100), (3, 800), (4, 800), (5, 800)])
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(2), readings: Array(late.prefix(3)), startedAt: t0) == nil)
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(4), readings: Array(late.prefix(5)), startedAt: t0) == nil)
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(5), readings: late, startedAt: t0) == .stable)
+    }
+
+    @Test func warmupFloorIsAQuarterOfTheLanesPlaceholder() {
+        let steady = readings((0...12).map { (Double($0), 700) })
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(2), readings: steady, startedAt: t0) == .stable)
+        #expect(BudgetPolicy.warmupEnd(lane: .default, now: at(12), readings: steady, startedAt: t0) == nil)
+
+        let atFloor = readings((0...12).map { (Double($0), 1_024) })
+        #expect(BudgetPolicy.warmupEnd(lane: .default, now: at(12), readings: atFloor, startedAt: t0) == .stable)
+        let belowFloor = readings((0...12).map { (Double($0), 1_023) })
+        #expect(BudgetPolicy.warmupEnd(lane: .default, now: at(12), readings: belowFloor, startedAt: t0) == nil)
+    }
+
+    @Test func warmupEndsCappedWhenTheLanesCapPassesBeforeReadingsSettle() {
+        let swinging = readings((0...10).map { (Double($0), $0 % 2 == 0 ? 800 : 2_000) })
+        #expect(
+            BudgetPolicy.warmupEnd(
+                lane: .fast, now: at(9.9), readings: Array(swinging.prefix(10)), startedAt: t0) == nil)
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(10), readings: swinging, startedAt: t0) == .capped)
+
+        let slow = readings((0...60).map { (Double($0), $0 % 2 == 0 ? 2_000 : 4_000) })
+        #expect(
+            BudgetPolicy.warmupEnd(
+                lane: .default, now: at(59.9), readings: Array(slow.prefix(60)), startedAt: t0) == nil)
+        #expect(BudgetPolicy.warmupEnd(lane: .default, now: at(60), readings: slow, startedAt: t0) == .capped)
+        #expect(BudgetPolicy.warmupEnd(lane: .idle, now: at(60), readings: slow, startedAt: t0) == .capped)
+    }
+
+    @Test func aStableWindowBeatsTheCapWhenBothHoldAtOnce() {
+        let steady = readings((0...10).map { (Double($0), 1_500) })
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(10), readings: steady, startedAt: t0) == .stable)
+    }
+
+    @Test func defaultAndIdleLanesNeedATenSecondWindowToSettle() {
+        let steady = readings((0...12).map { (Double($0), 2_000) })
+        #expect(BudgetPolicy.warmupEnd(lane: .default, now: at(9), readings: steady, startedAt: t0) == nil)
+        #expect(BudgetPolicy.warmupEnd(lane: .default, now: at(10), readings: steady, startedAt: t0) == .stable)
+        #expect(BudgetPolicy.warmupEnd(lane: .idle, now: at(10), readings: steady, startedAt: t0) == .stable)
+    }
+
+    @Test func anEmptyTreeNeverCountsAsStable() {
+        let emptied = readings([(0, 1_000), (1, 0), (2, 0), (3, 0), (4, 0)])
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(4), readings: emptied, startedAt: t0) == nil)
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(10), readings: emptied, startedAt: t0) == .capped)
+    }
+
+    @Test func aLeaseThatEndsWhileStillWarmingEndsItsWarmupAsEnded() {
+        let swinging = readings([(0, 800), (1, 2_000), (2, 800)])
+        #expect(
+            BudgetPolicy.warmupEnd(
+                lane: .fast, leaseEnded: true, now: at(2), readings: swinging, startedAt: t0) == .ended)
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, leaseEnded: true, now: at(2), readings: [], startedAt: t0) == .ended)
+
+        let steady = readings([(0, 1_000), (1, 1_000), (2, 1_000)])
+        #expect(
+            BudgetPolicy.warmupEnd(lane: .fast, leaseEnded: true, now: at(2), readings: steady, startedAt: t0)
+                == .stable)
+        #expect(
+            BudgetPolicy.warmupEnd(lane: .fast, leaseEnded: true, now: at(10), readings: swinging, startedAt: t0)
+                == .capped)
+    }
+
+    @Test func aWarmingLeaseChargesTheLargerOfItsLanePlaceholderAndRunningPeak() {
+        #expect(BudgetPolicy.chargeMb(lane: .fast, peakMb: nil, warming: true) == 2_048)
+        #expect(BudgetPolicy.chargeMb(lane: .fast, peakMb: 1_000, warming: true) == 2_048)
+        #expect(BudgetPolicy.chargeMb(lane: .fast, peakMb: 5_000, warming: true) == 5_000)
+        #expect(BudgetPolicy.chargeMb(lane: .default, peakMb: 1_000, warming: true) == 4_096)
+        #expect(BudgetPolicy.chargeMb(lane: .idle, peakMb: nil, warming: true) == 4_096)
+    }
+
+    @Test func aWarmedLeaseChargesItsRunningPeakEvenAfterItsReadingFalls() {
+        #expect(BudgetPolicy.chargeMb(lane: .default, peakMb: 1_500, warming: false) == 1_500)
+        #expect(BudgetPolicy.chargeMb(lane: .default, peakMb: nil, warming: false) == 0)
+        #expect(
+            BudgetLeaseMeter(lane: .default, peakMb: 5_000, readingMb: 100, warming: false).chargeMb == 5_000)
+    }
+
+    private func roomSample(occupiedMb: Int?) -> BudgetMachineSample {
+        BudgetMachineSample(at: t0, occupiedMb: occupiedMb, physicalMb: 32_768)
+    }
+
+    private let roomLeases = [
+        BudgetLeaseMeter(lane: .default, peakMb: 6_000, readingMb: 6_000, warming: false),
+        BudgetLeaseMeter(lane: .default, peakMb: 1_000, readingMb: 1_000, warming: true),
+    ]
+
+    @Test func roomIsTheSmallerOfShareThresholdLessGovernedAndHeadroom() {
+        let shareBound = BudgetPolicy.room(
+            devServerMb: 1_500, leases: roomLeases, sample: roomSample(occupiedMb: 10_000), sharePercent: 75)
+        #expect(
+            shareBound
+                == BudgetRoom(
+                    governedMb: 11_596, headroomMb: 16_396, pendingMb: 3_096, roomMb: 12_980, thresholdMb: 24_576))
+
+        let headroomBound = BudgetPolicy.room(
+            devServerMb: 1_500, leases: roomLeases, sample: roomSample(occupiedMb: 25_000), sharePercent: 75)
+        #expect(
+            headroomBound
+                == BudgetRoom(
+                    governedMb: 11_596, headroomMb: 1_396, pendingMb: 3_096, roomMb: 1_396, thresholdMb: 24_576))
+    }
+
+    @Test func roomIgnoresHeadroomWhenTheMemoryReadFailed() {
+        let room = BudgetPolicy.room(
+            devServerMb: 1_500, leases: roomLeases, sample: roomSample(occupiedMb: nil), sharePercent: 75)
+        #expect(
+            room
+                == BudgetRoom(
+                    governedMb: 11_596, headroomMb: nil, pendingMb: 3_096, roomMb: 12_980, thresholdMb: 24_576))
+    }
+
+    @Test func roomGoesNegativeWhenGovernedWorkPassesTheThreshold() {
+        let room = BudgetPolicy.room(
+            devServerMb: 20_000, leases: roomLeases, sample: roomSample(occupiedMb: 10_000), sharePercent: 75)
+        #expect(room.roomMb == -5_520)
+    }
+
+    @Test func aLeaseWithNoReadingYetIsPendingItsWholeCharge() {
+        let room = BudgetPolicy.room(
+            devServerMb: 0,
+            leases: [BudgetLeaseMeter(lane: .default, warming: true)],
+            sample: roomSample(occupiedMb: 10_000),
+            sharePercent: 75)
+        #expect(room.pendingMb == 4_096)
+        #expect(room.governedMb == 4_096)
+    }
+
+    @Test func aReadingAboveTheChargeAddsNoPending() {
+        let room = BudgetPolicy.room(
+            devServerMb: 0,
+            leases: [BudgetLeaseMeter(lane: .fast, peakMb: 3_000, readingMb: 3_500, warming: false)],
+            sample: roomSample(occupiedMb: 10_000),
+            sharePercent: 75)
+        #expect(room.pendingMb == 0)
+    }
+
+    @Test func roomClampsTheSharePercentToItsRange() {
+        let room = BudgetPolicy.room(
+            devServerMb: 0, leases: [], sample: roomSample(occupiedMb: nil), sharePercent: 200)
+        #expect(room.thresholdMb == 31_129)
+    }
+
+    @Test func schedulerSignalsCombineTheSampleLatchesAndRoom() {
+        let room = BudgetRoom(governedMb: 0, headroomMb: nil, pendingMb: 0, roomMb: 7_000, thresholdMb: 0)
+        let sample = BudgetMachineSample(at: t0, freeDiskMb: 50_000, physicalMb: 32_768, pressureLevel: 2)
+        let calm = BudgetSchedulerSignals(
+            cpuLatch: BudgetCpuLatch(aboveSince: nil, isSpare: true),
+            room: room,
+            sample: sample,
+            signals: BudgetSignals(cpuIdlePercent: 80, swapMbPerSecond: 4),
+            swapLatch: .initial)
+        #expect(
+            calm
+                == BudgetSchedulerSignals(
+                    cpuIdlePercent: 80,
+                    cpuSpare: true,
+                    critical: false,
+                    freeDiskMb: 50_000,
+                    pressureLevel: 2,
+                    roomMb: 7_000,
+                    swapMbPerSecond: 4,
+                    swapping: false))
+
+        let strained = BudgetSchedulerSignals(
+            cpuLatch: .initial,
+            room: room,
+            sample: BudgetMachineSample(at: t0, physicalMb: 32_768, pressureLevel: 4),
+            signals: BudgetSignals(swapMbPerSecond: 200),
+            swapLatch: BudgetSwapLatch(isOn: true, lastOverAt: t0))
+        #expect(
+            strained
+                == BudgetSchedulerSignals(
+                    cpuSpare: false,
+                    critical: true,
+                    pressureLevel: 4,
+                    roomMb: 7_000,
+                    swapMbPerSecond: 200,
+                    swapping: true))
+
+        let overRate = BudgetSchedulerSignals(
+            cpuLatch: .initial,
+            room: room,
+            sample: BudgetMachineSample(at: t0, physicalMb: 32_768, pressureLevel: 1),
+            signals: BudgetSignals(swapMbPerSecond: 150.1),
+            swapLatch: .initial)
+        #expect(overRate.critical)
+    }
+
+    @Test func everyLaneAdmitsWhenNoGateIsClosedAndRoomCoversItsPlaceholder() {
+        for lane in BudgetLane.allCases {
+            let placeholder = BudgetPolicy.tuning(for: lane).placeholderMb
+            let result = run(
+                queue: [waiter("w", lane)], signals: BudgetSchedulerSignals(roomMb: placeholder))
+            #expect(result.admissions == [BudgetAdmission(lane: lane, waiterId: "w")])
+            #expect(result.waiting.isEmpty)
+        }
+    }
+
+    @Test func theRoomGateBlocksALaneJustBelowItsPlaceholderAndAdmitsAtIt() {
+        for lane in BudgetLane.allCases {
+            let placeholder = BudgetPolicy.tuning(for: lane).placeholderMb
+            let blocked = run(
+                queue: [waiter("w", lane)], signals: BudgetSchedulerSignals(roomMb: placeholder - 1))
+            #expect(blocked.admissions.isEmpty)
+            #expect(
+                blocked.waiting["w"] == BudgetWaitReason(reason: .room, roomMb: placeholder - 1))
+        }
+    }
+
+    @Test func theCriticalGateBlocksEveryLaneEvenWithNoLeaseLive() {
+        for lane in BudgetLane.allCases {
+            for leases in [liveLeases(), []] {
+                let result = run(
+                    leases: leases,
+                    queue: [waiter("w", lane)],
+                    signals: BudgetSchedulerSignals(
+                        critical: true, pressureLevel: 4, roomMb: 50_000, swapMbPerSecond: 12))
+                #expect(result.admissions.isEmpty)
+                #expect(
+                    result.waiting["w"]
+                        == BudgetWaitReason(pressureLevel: 4, reason: .critical, swapMbPerSecond: 12))
+            }
+        }
+    }
+
+    @Test func theDiskGateBlocksBelowTheFloorWhileALeaseIsLiveAndAdmitsAtIt() {
+        for lane in BudgetLane.allCases {
+            let blocked = run(
+                queue: [waiter("w", lane)],
+                signals: BudgetSchedulerSignals(freeDiskMb: 10_239, roomMb: 50_000))
+            #expect(blocked.admissions.isEmpty)
+            #expect(blocked.waiting["w"] == BudgetWaitReason(freeDiskMb: 10_239, reason: .diskLow))
+
+            let atFloor = run(
+                queue: [waiter("w", lane)],
+                signals: BudgetSchedulerSignals(freeDiskMb: 10_240, roomMb: 50_000))
+            #expect(atFloor.admissions.count == 1)
+
+            let unread = run(
+                queue: [waiter("w", lane)], signals: BudgetSchedulerSignals(freeDiskMb: nil, roomMb: 50_000))
+            #expect(unread.admissions.count == 1)
+        }
+    }
+
+    @Test func theSwappingGateBlocksDefaultAndIdleButNotFast() {
+        let swapping = BudgetSchedulerSignals(roomMb: 50_000, swapMbPerSecond: 35.5, swapping: true)
+        #expect(run(queue: [waiter("w", .fast)], signals: swapping).admissions.count == 1)
+
+        for lane in [BudgetLane.default, .idle] {
+            let result = run(queue: [waiter("w", lane)], signals: swapping)
+            #expect(result.admissions.isEmpty)
+            #expect(result.waiting["w"] == BudgetWaitReason(reason: .swapping, swapMbPerSecond: 35.5))
+        }
+    }
+
+    @Test func theSpareCpuGateBlocksOnlyTheIdleLane() {
+        let busy = BudgetSchedulerSignals(cpuIdlePercent: 12.5, cpuSpare: false, roomMb: 50_000)
+        #expect(run(queue: [waiter("f", .fast)], signals: busy).admissions.count == 1)
+        #expect(run(queue: [waiter("d", .default)], signals: busy).admissions.count == 1)
+
+        let idle = run(queue: [waiter("i", .idle)], signals: busy)
+        #expect(idle.admissions.isEmpty)
+        #expect(idle.waiting["i"] == BudgetWaitReason(cpuIdlePercent: 12.5, reason: .cpuBusy))
+    }
+
+    @Test func combinedGatesReportTheFirstClosedOneInCriticalDiskRoomSwappingCpuOrder() {
+        let allClosed = BudgetSchedulerSignals(
+            cpuIdlePercent: 5, cpuSpare: false, critical: true, freeDiskMb: 100, pressureLevel: 4,
+            roomMb: 10, swapMbPerSecond: 200, swapping: true)
+        let queue = [waiter("w", .idle)]
+        #expect(run(queue: queue, signals: allClosed).waiting["w"]?.reason == .critical)
+
+        var next = allClosed
+        next.critical = false
+        #expect(run(queue: queue, signals: next).waiting["w"]?.reason == .diskLow)
+        next.freeDiskMb = nil
+        #expect(run(queue: queue, signals: next).waiting["w"]?.reason == .room)
+        next.roomMb = 50_000
+        #expect(run(queue: queue, signals: next).waiting["w"]?.reason == .swapping)
+        next.swapping = false
+        #expect(run(queue: queue, signals: next).waiting["w"] == BudgetWaitReason(cpuIdlePercent: 5, reason: .cpuBusy))
+        next.cpuSpare = true
+        #expect(run(queue: queue, signals: next).admissions.count == 1)
+    }
+
+    @Test func lanesAdmitInStrictPriorityOrderWhateverTheArrivalOrder() {
+        let result = run(
+            queue: [waiter("idle", .idle), waiter("default", .default), waiter("fast", .fast)],
+            signals: BudgetSchedulerSignals(roomMb: 50_000))
+        #expect(result.admissions.map(\.waiterId) == ["fast", "default", "idle"])
+    }
+
+    @Test func aLaneAdmitsInArrivalOrderUntilRoomRunsOut() {
+        let result = run(
+            queue: [waiter("a", .default), waiter("b", .default), waiter("c", .default)],
+            signals: BudgetSchedulerSignals(roomMb: 9_000))
+        #expect(result.admissions.map(\.waiterId) == ["a", "b"])
+        #expect(result.waiting == ["c": BudgetWaitReason(reason: .room, roomMb: 808)])
+    }
+
+    @Test func eachAdmissionSubtractsItsPlaceholderSoOneRoomIsNeverSpentTwice() {
+        let result = run(
+            queue: [waiter("a", .fast), waiter("b", .fast)], signals: BudgetSchedulerSignals(roomMb: 3_000))
+        #expect(result.admissions.map(\.waiterId) == ["a"])
+        #expect(result.waiting == ["b": BudgetWaitReason(reason: .room, roomMb: 952)])
+
+        let mixed = run(
+            queue: [waiter("f", .fast), waiter("d", .default)], signals: BudgetSchedulerSignals(roomMb: 6_000))
+        #expect(mixed.admissions.map(\.waiterId) == ["f"])
+        #expect(mixed.waiting == ["d": BudgetWaitReason(reason: .room, roomMb: 3_952)])
+    }
+
+    @Test func aHeadBlockedByItsOwnGateKeepsTheWaitersBehindItWaiting() {
+        let result = run(
+            queue: [waiter("f1", .fast), waiter("f2", .fast), waiter("d", .default)],
+            signals: BudgetSchedulerSignals(roomMb: 1_000))
+        #expect(result.admissions.isEmpty)
+        #expect(result.waiting.keys.sorted() == ["d", "f1", "f2"])
+    }
+
+    @Test func aWaiterThatPassesItsOwnGatesBehindABlockedHigherHeadWaitsItsTurn() {
+        let agedDefault = waiter("d", .default, queuedAt: at(-180))
+        let result = run(
+            queue: [waiter("f", .fast), agedDefault], signals: BudgetSchedulerSignals(roomMb: 3_000))
+        #expect(result.admissions.isEmpty)
+        #expect(result.waiting["f"] == BudgetWaitReason(reason: .turn))
+        #expect(result.waiting["d"] == BudgetWaitReason(reason: .room, roomMb: 3_000))
+    }
+
+    @Test func aLoneRunPassesRoomSwappingSpareCpuAndTheDiskFloor() {
+        let strained = BudgetSchedulerSignals(
+            cpuSpare: false, freeDiskMb: 500, roomMb: -2_000, swapMbPerSecond: 60, swapping: true)
+        for lane in BudgetLane.allCases {
+            let result = run(leases: [], queue: [waiter("w", lane)], signals: strained)
+            #expect(result.admissions == [BudgetAdmission(lane: lane, waiterId: "w")])
+        }
+    }
+
+    @Test func aLoneRunNeverPassesTheCriticalGate() {
+        let result = run(
             leases: [],
-            queue: queue,
-            baseBudgetMb: 10_000,
-            budgetMb: 10_000,
-            cpuCount: 8,
-            usablePercent: 75,
-            levelPercent: 60,
-            freeDiskMb: 50_000).admissions
-        #expect(admitted.map(\.waiterId) == ["w1", "w2"])
-        #expect(admitted.allSatisfy { !$0.backfill })
+            queue: [waiter("w", .fast)],
+            signals: BudgetSchedulerSignals(critical: true, pressureLevel: 4, roomMb: 50_000))
+        #expect(result.admissions.isEmpty)
     }
 
-    @Test func nonStarvingBackfillAdmitsSmallJobsAtMinWorkersWhileRegularWorkBlocksHead() {
-        let leases = [BudgetScheduledLease(backfill: false, leaseId: "r1", memoryMb: 18_000)]
-        let smallScale = BudgetWorkerScale(extraMb: 500, maxWorkers: 6, minWorkers: 2)
-        let queue = [
-            BudgetScheduledWaiter(requestMb: 10_000, waiterId: "head"),
-            BudgetScheduledWaiter(requestMb: 5_000, waiterId: "too-big"),
-            BudgetScheduledWaiter(requestMb: 2_000, scale: smallScale, waiterId: "small-1"),
-            BudgetScheduledWaiter(requestMb: 3_000, waiterId: "small-2"),
-            BudgetScheduledWaiter(requestMb: 4_000, waiterId: "burst-1"),
-            BudgetScheduledWaiter(requestMb: 2_000, waiterId: "over-burst"),
-        ]
-        // budget = 24000, smallCap = min(4096, 6000) = 4096, burstCeiling = 28096.
-        // regularLiveMb(18000) + head(10000) = 28000 > 24000 -> head blocked by regular work.
-        // small-1 (2000) + small-2 (3000) fit in budget (23000 <= 24000);
-        // burst-1 (4000) fits in burst (27000 <= 28096); over-burst (2000) exceeds burst ceiling.
-        // Because head is blocked by regular work, its bypassCount does not increment.
-        let result = BudgetPolicy.schedule(
-            leases: leases,
-            queue: queue,
-            baseBudgetMb: 24_000,
-            budgetMb: 24_000,
-            cpuCount: 12,
-            usablePercent: 75,
-            levelPercent: 60,
-            freeDiskMb: 50_000)
-        #expect(result.admissions.map(\.waiterId) == ["small-1", "small-2", "burst-1"])
-        #expect(result.admissions.allSatisfy { $0.backfill })
-        #expect(result.admissions[0].workers == 2)
-        #expect(result.admissions[0].memoryMb == 2_000)
-        #expect(result.bypassCounts.isEmpty)
+    @Test func theLoneRunExceptionGoesToTheHighestPriorityHeadAndEndsOnceItIsAdmitted() {
+        let strained = BudgetSchedulerSignals(cpuSpare: false, roomMb: 0)
+        let ordered = run(
+            leases: [], queue: [waiter("i", .idle), waiter("d", .default)], signals: strained)
+        #expect(ordered.admissions.map(\.waiterId) == ["d"])
+        #expect(ordered.waiting["i"] == BudgetWaitReason(reason: .room, roomMb: -4_096))
+
+        let same = run(leases: [], queue: [waiter("a", .fast), waiter("b", .fast)], signals: strained)
+        #expect(same.admissions.map(\.waiterId) == ["a"])
+        #expect(same.waiting["b"] == BudgetWaitReason(reason: .room, roomMb: -2_048))
     }
 
-    @Test func fastJobsJumpAheadOfUnblockedHeadUntilAntiStarvationCapFreezesJumps() {
-        // Regular work exited; only a 5000 MB backfill job remains.
-        // Head wants 20000 MB (5000 + 20000 > 24000, so head must wait for backfill to drain),
-        // and regularLiveMb(0) + head(20000) <= 24000 -> jumps count against head's bypass budget.
-        let leases = [BudgetScheduledLease(backfill: true, leaseId: "bf1", memoryMb: 5_000)]
-        let queue = [
-            BudgetScheduledWaiter(bypassCount: 0, requestMb: 20_000, waiterId: "head"),
-            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "s1"),
-            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "s2"),
-            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "s3"),
-            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "s4"),
-            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "s5-frozen"),
-        ]
-        let firstPass = BudgetPolicy.schedule(
-            leases: leases,
-            queue: queue,
-            baseBudgetMb: 24_000,
-            budgetMb: 24_000,
-            cpuCount: 12,
-            usablePercent: 75,
-            levelPercent: 60,
-            freeDiskMb: 50_000)
-        #expect(firstPass.admissions.map(\.waiterId) == ["s1", "s2", "s3", "s4"])
-        #expect(firstPass.bypassCounts["head"] == BudgetPolicy.maxFastBypasses)
-
-        // Once head hits maxFastBypasses, further small jobs freeze so head never starves.
-        let frozenPass = BudgetPolicy.schedule(
-            leases: leases,
-            queue: [
-                BudgetScheduledWaiter(
-                    bypassCount: BudgetPolicy.maxFastBypasses, requestMb: 20_000, waiterId: "head"),
-                BudgetScheduledWaiter(requestMb: 1_000, waiterId: "s5-frozen"),
-            ],
-            baseBudgetMb: 24_000,
-            budgetMb: 24_000,
-            cpuCount: 12,
-            usablePercent: 75,
-            levelPercent: 60,
-            freeDiskMb: 50_000)
-        #expect(frozenPass.admissions.isEmpty)
+    @Test func aLiveLeaseOfAnyKindEndsTheLoneRunException() {
+        let result = run(
+            leases: [BudgetScheduledLease(lane: .idle, leaseId: "warming")],
+            queue: [waiter("w", .fast)],
+            signals: BudgetSchedulerSignals(roomMb: 0))
+        #expect(result.admissions.isEmpty)
     }
 
-    @Test func smallJobBurstsAboveFullBudgetWhenMemoryAndDiskAreHealthyAndWaitsOtherwise() {
-        let fullLease = [BudgetScheduledLease(backfill: false, leaseId: "huge", memoryMb: 24_000)]
-        let queue = [
-            BudgetScheduledWaiter(requestMb: 2_000, waiterId: "s1"),
-            BudgetScheduledWaiter(requestMb: 2_000, waiterId: "s2"),
-            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "s3-over-cap"),
-        ]
-        // Healthy: burstCeiling = 24000 + 4096 = 28096 -> s1 (26000) and s2 (28000) burst, s3 (29000) waits.
-        let healthy = BudgetPolicy.schedule(
-            leases: fullLease,
-            queue: queue,
-            baseBudgetMb: 24_000,
-            budgetMb: 24_000,
-            cpuCount: 12,
-            usablePercent: 75,
-            levelPercent: 60,
-            freeDiskMb: 50_000)
-        #expect(healthy.admissions.map(\.waiterId) == ["s1", "s2"])
-        #expect(healthy.admissions.allSatisfy { $0.backfill })
+    @Test func aDefaultHeadWaitingTheAgingWindowGoesBeforeFast() {
+        let signals = BudgetSchedulerSignals(roomMb: 5_000)
 
-        // Unreadable memory probe disables burst above budget (normal budget still works).
-        let nilLevel = BudgetPolicy.schedule(
-            leases: fullLease,
-            queue: queue,
-            baseBudgetMb: 24_000,
-            budgetMb: 24_000,
-            cpuCount: 12,
-            usablePercent: 75,
-            levelPercent: nil,
-            freeDiskMb: 50_000)
-        #expect(nilLevel.admissions.isEmpty)
+        let notYet = run(
+            queue: [waiter("f", .fast), waiter("d", .default, queuedAt: at(-179.9))], signals: signals)
+        #expect(notYet.admissions.map(\.waiterId) == ["f"])
 
-        // Unreadable disk probe disables burst above budget.
-        let nilDisk = BudgetPolicy.schedule(
-            leases: fullLease,
-            queue: queue,
-            baseBudgetMb: 24_000,
-            budgetMb: 24_000,
-            cpuCount: 12,
-            usablePercent: 75,
-            levelPercent: 60,
-            freeDiskMb: nil)
-        #expect(nilDisk.admissions.isEmpty)
+        let aged = run(
+            queue: [waiter("f", .fast), waiter("d", .default, queuedAt: at(-180))], signals: signals)
+        #expect(aged.admissions.map(\.waiterId) == ["d"])
+        #expect(aged.waiting["f"] == BudgetWaitReason(reason: .room, roomMb: 904))
+    }
 
-        // Low memory (< 30%) or low disk (< 10 GB) blocks burst.
+    @Test func agingAppliesToTheDefaultLaneOnly() {
+        let result = run(
+            queue: [waiter("i", .idle, queuedAt: at(-1_000)), waiter("f", .fast)],
+            signals: BudgetSchedulerSignals(roomMb: 5_000))
+        #expect(result.admissions.map(\.waiterId) == ["f"])
+    }
+
+    @Test func anAgedDefaultHeadBlockedByRoomStopsFastBehindIt() {
+        let result = run(
+            queue: [waiter("f", .fast), waiter("d", .default, queuedAt: at(-400))],
+            signals: BudgetSchedulerSignals(roomMb: 3_000))
+        #expect(result.admissions.isEmpty)
+    }
+
+    @Test func anAgedDefaultHeadBlockedOnlyBySwappingStillLetsFastBeEvaluated() {
+        let swapping = BudgetSchedulerSignals(roomMb: 50_000, swapMbPerSecond: 40, swapping: true)
+        let result = run(
+            queue: [waiter("d", .default, queuedAt: at(-400)), waiter("f", .fast), waiter("i", .idle)],
+            signals: swapping)
+        #expect(result.admissions.map(\.waiterId) == ["f"])
+        #expect(result.waiting["d"] == BudgetWaitReason(reason: .swapping, swapMbPerSecond: 40))
+        #expect(result.waiting["i"] == BudgetWaitReason(reason: .swapping, swapMbPerSecond: 40))
+    }
+
+    @Test func anAgedDefaultHeadBlockedBySwappingAndRoomStopsFast() {
+        let result = run(
+            queue: [waiter("d", .default, queuedAt: at(-400)), waiter("f", .fast)],
+            signals: BudgetSchedulerSignals(roomMb: 3_000, swapping: true))
+        #expect(result.admissions.isEmpty)
+        #expect(result.waiting["f"] == BudgetWaitReason(reason: .turn))
+    }
+
+    @Test func anAgedDefaultHeadStillMeetsTheCriticalGate() {
+        let result = run(
+            queue: [waiter("d", .default, queuedAt: at(-400)), waiter("f", .fast)],
+            signals: BudgetSchedulerSignals(critical: true, pressureLevel: 4, roomMb: 50_000))
+        #expect(result.admissions.isEmpty)
+    }
+
+    @Test func anAgedDefaultHeadBlockedOnlyBySwappingTakesTheLoneRunException() {
+        let result = run(
+            leases: [],
+            queue: [waiter("f", .fast), waiter("d", .default, queuedAt: at(-400))],
+            signals: BudgetSchedulerSignals(roomMb: 50_000, swapping: true))
+        #expect(result.admissions.map(\.waiterId) == ["d", "f"])
+    }
+
+    @Test func waitingReasonsCarryOnlyTheReadingsBehindEachReason() {
+        let signals = BudgetSchedulerSignals(
+            cpuIdlePercent: 11.5, cpuSpare: false, critical: true, freeDiskMb: 9_000, pressureLevel: 4,
+            roomMb: 100, swapMbPerSecond: 190, swapping: true)
         #expect(
-            BudgetPolicy.schedule(
-                leases: fullLease, queue: queue, baseBudgetMb: 24_000, budgetMb: 24_000,
-                cpuCount: 12, usablePercent: 75, levelPercent: 25, freeDiskMb: 50_000
-            ).admissions.isEmpty)
+            run(queue: [waiter("w", .idle)], signals: signals).waiting["w"]
+                == BudgetWaitReason(pressureLevel: 4, reason: .critical, swapMbPerSecond: 190))
+
+        var next = signals
+        next.critical = false
         #expect(
-            BudgetPolicy.schedule(
-                leases: fullLease, queue: queue, baseBudgetMb: 24_000, budgetMb: 24_000,
-                cpuCount: 12, usablePercent: 75, levelPercent: 60, freeDiskMb: 8_192
-            ).admissions.isEmpty)
+            run(queue: [waiter("w", .idle)], signals: next).waiting["w"]
+                == BudgetWaitReason(freeDiskMb: 9_000, reason: .diskLow))
+        next.freeDiskMb = nil
+        #expect(
+            run(queue: [waiter("w", .idle)], signals: next).waiting["w"]
+                == BudgetWaitReason(reason: .room, roomMb: 100))
+        next.roomMb = 50_000
+        #expect(
+            run(queue: [waiter("w", .idle)], signals: next).waiting["w"]
+                == BudgetWaitReason(reason: .swapping, swapMbPerSecond: 190))
+        next.swapping = false
+        #expect(
+            run(queue: [waiter("w", .idle)], signals: next).waiting["w"]
+                == BudgetWaitReason(cpuIdlePercent: 11.5, reason: .cpuBusy))
     }
 
-    @Test func explicitPriorityFastPromotesLargerQuickRunAndNormalDemotesSmallLongRun() {
-        let leases = [BudgetScheduledLease(backfill: false, leaseId: "r1", memoryMb: 18_000)]
-        let queue = [
-            BudgetScheduledWaiter(requestMb: 10_000, waiterId: "head"),
-            BudgetScheduledWaiter(priority: .normal, requestMb: 1_000, waiterId: "small-but-long"),
-            BudgetScheduledWaiter(priority: .fast, requestMb: 6_000, waiterId: "big-but-quick"),
-            BudgetScheduledWaiter(priority: .fast, requestMb: 6_000, waiterId: "big-quick-over-burst"),
-        ]
-        // budget = 24000, burstCeiling = 28096.
-        // small-but-long (--priority normal) does NOT jump ahead of head even though 1000 <= 4096.
-        // big-but-quick (--priority fast, 6000) DOES jump ahead (18000 + 6000 = 24000 <= 24000).
-        // big-quick-over-burst (6000) still respects burstCeiling (24000 + 6000 = 30000 > 28096).
-        let result = BudgetPolicy.schedule(
-            leases: leases,
-            queue: queue,
-            baseBudgetMb: 24_000,
-            budgetMb: 24_000,
-            cpuCount: 12,
-            usablePercent: 75,
-            levelPercent: 60,
-            freeDiskMb: 50_000)
-        #expect(result.admissions.map(\.waiterId) == ["big-but-quick"])
-        #expect(result.admissions[0].backfill)
+    @Test func anEmptyQueueSchedulesNothing() {
+        #expect(run(queue: [], signals: BudgetSchedulerSignals(roomMb: 50_000)) == BudgetScheduleResult(admissions: []))
     }
 
-    @Test func protectedHeadAdmitsFirstAndNextQueuedFastJobBurstsInSamePass() {
-        let queue = [
-            BudgetScheduledWaiter(
-                bypassCount: BudgetPolicy.maxFastBypasses, requestMb: 24_000, waiterId: "protected-head"),
-            BudgetScheduledWaiter(requestMb: 24_000, waiterId: "second-large"),
-            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "small"),
-        ]
-        let result = BudgetPolicy.schedule(
-            leases: [],
-            queue: queue,
-            baseBudgetMb: 24_000,
-            budgetMb: 24_000,
-            cpuCount: 12,
-            usablePercent: 75,
-            levelPercent: 60,
-            freeDiskMb: 50_000)
-        #expect(result.admissions.map(\.waiterId) == ["protected-head", "small"])
-        #expect(!result.admissions[0].backfill)
-        #expect(result.admissions[1].backfill)
+    @Test func bypassAndLeasedEnvironmentCarryTheLeaseKey() {
+        #expect(BudgetPolicy.shouldBypass(environment: ["DIRECTA_BUDGET_LEASE": "abc"]))
+        #expect(BudgetPolicy.shouldBypass(environment: ["CI": "1"]))
+        #expect(!BudgetPolicy.shouldBypass(environment: ["DIRECTA_BUDGET_LEASE": "", "CI": ""]))
+        #expect(!BudgetPolicy.shouldBypass(environment: [:]))
+        #expect(
+            BudgetPolicy.leasedEnvironment(inherited: ["PATH": "/usr/bin"], leaseId: "l1")
+                == ["DIRECTA_BUDGET_LEASE": "l1", "PATH": "/usr/bin"])
     }
 
-    @Test func smallJobTakesLoneLowMemorySlotAheadOfUnprotectedLargeRun() {
-        // levelPercent 25% (< 30%, >= 15%) allows only one lone run at a time.
-        // Small job runs first so it finishes in seconds instead of waiting behind a huge run.
-        let queue = [
-            BudgetScheduledWaiter(requestMb: 24_000, waiterId: "huge"),
-            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "small-1"),
-            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "small-2"),
-        ]
-        let result = BudgetPolicy.schedule(
-            leases: [],
-            queue: queue,
-            baseBudgetMb: 24_000,
-            budgetMb: 24_000,
-            cpuCount: 12,
-            usablePercent: 75,
-            levelPercent: 25,
-            freeDiskMb: 50_000)
-        #expect(result.admissions.map(\.waiterId) == ["small-1"])
-        #expect(result.bypassCounts["huge"] == 1)
+    @Test func numbersAndAgesFormatForPeople() {
+        #expect(BudgetPolicy.formatAge(seconds: 65) == "1m 5s")
+        #expect(BudgetPolicy.formatAge(seconds: 9.9) == "9s")
+        #expect(BudgetPolicy.formatAge(seconds: -3) == "0s")
+        #expect(BudgetPolicy.formatGb(mb: 8_192) == "8")
+        #expect(BudgetPolicy.formatGb(mb: 9_216) == "9")
+        #expect(BudgetPolicy.formatGb(mb: 11_596) == "11.3")
+        #expect(BudgetPolicy.formatTenths(3) == "3.0")
+        #expect(BudgetPolicy.formatTenths(33.33) == "33.3")
+        #expect(BudgetPolicy.formatTenths(-0.5) == "-0.5")
+        #expect(BudgetPolicy.pressureName(level: 1) == "normal")
+        #expect(BudgetPolicy.pressureName(level: 2) == "warning")
+        #expect(BudgetPolicy.pressureName(level: 4) == "critical")
+        #expect(BudgetPolicy.pressureName(level: 3) == "level 3")
     }
 
-    @Test func loneHeadAdmitsEvenWhenDevServerRssTemporarilyDipsBudgetBelowBase() {
-        let queue = [BudgetScheduledWaiter(requestMb: 10_000, waiterId: "solo")]
-        let admitted = BudgetPolicy.schedule(
-            leases: [],
-            queue: queue,
-            baseBudgetMb: 24_000,
-            budgetMb: 4_000,
-            cpuCount: 12,
-            usablePercent: 75,
-            levelPercent: 60,
-            freeDiskMb: 50_000).admissions
-        #expect(admitted.count == 1)
-        // Recorded against baseBudgetMb (10_000), not the momentary dipped budgetMb (4_000).
-        #expect(admitted[0].memoryMb == 10_000)
+    private func waitingEvent(
+        lane: BudgetLane = .default,
+        leases: [BudgetLeaseInfo] = [],
+        registeredCheckout: Bool? = nil,
+        why: BudgetWaitReason
+    ) -> BudgetWaitingEvent {
+        BudgetWaitingEvent(
+            lane: lane, leases: leases, now: t0, registeredCheckout: registeredCheckout, why: why)
     }
 
-    @Test func waitLineIncludesStoppedHeadAdviceAndSanitizesControlChars() {
-        let now = Date(timeIntervalSince1970: 1_752_868_125)
+    @Test func waitLineNamesTheLaneLeasesStoppedHeadAndSanitizesControlCharacters() {
         let event = BudgetWaitingEvent(
             head: BudgetWaiterInfo(
                 checkout: "/Users/me/code/app",
                 kind: "browser",
                 label: "pnpm\u{001B}[31m test\n",
-                memoryMb: 10_240,
+                lane: .fast,
                 pid: 4321,
-                queuedAt: now.addingTimeInterval(-90),
+                queuedAt: at(-90),
                 stopped: true,
                 waiterId: "w-head"),
+            lane: .default,
             leases: [
                 BudgetLeaseInfo(
-                    backfill: true,
+                    chargeMb: 2_048,
                     checkout: "/Users/me/code/pirl",
                     kind: "typecheck",
                     label: "pnpm typecheck",
+                    lane: .fast,
                     leaseId: "l1",
-                    memoryMb: 2_048,
                     pid: 1111,
-                    startedAt: now.addingTimeInterval(-65))
+                    startedAt: at(-65),
+                    warming: true)
             ],
-            memoryMb: 4_000,
-            now: now,
+            now: t0,
             why: BudgetWaitReason(reason: .turn))
-        let line = BudgetWaitLine.format(kind: "test", label: "pnpm test", event: event)
-        #expect(line.hasPrefix("directa budget: waiting to run test \"pnpm test\" (4000 MB): another run is first in line."))
-        #expect(line.contains("typecheck in pirl (age 1m 5s, 2048 MB, backfill)"))
-        #expect(line.contains("First in line: browser \"pnpm test\" (pid 4321, 10240 MB, stopped)."))
-        #expect(line.contains("resume it with fg or end it with kill 4321 then kill -CONT 4321."))
-        #expect(!line.contains("\u{001B}"))
-        #expect(!line.contains("\n"))
+        #expect(
+            BudgetWaitLine.format(kind: "test", label: "pnpm test", event: event)
+                == #"directa budget: waiting to run test "pnpm test" (default lane): another run is first in line. Live leases: typecheck in pirl (age 1m 5s, 2048 MB, warming). First in line: browser "pnpm test" (pid 4321, fast lane, stopped). A stopped run holds the line: resume it with fg or end it with kill 4321 then kill -CONT 4321. Nothing to do: this run starts by itself when it can."#
+        )
     }
 
-    @Test func bypassAndFallbackEnvironmentPropagateWorkersConsistently() {
-        #expect(BudgetPolicy.shouldBypass(environment: ["DIRECTA_BUDGET_LEASE": "abc"]))
-        #expect(BudgetPolicy.shouldBypass(environment: ["CI": "1"]))
-        #expect(!BudgetPolicy.shouldBypass(environment: ["DIRECTA_BUDGET_LEASE": "", "CI": ""]))
-
-        let scale = BudgetWorkerScale(extraMb: 1_000, maxWorkers: 6, minWorkers: 2)
-        let fallback = BudgetPolicy.fallbackEnvironment(inherited: ["PATH": "/usr/bin"], scale: scale)
-        #expect(fallback["DIRECTA_BUDGET_WORKERS"] == "2")
-
-        let preserved = BudgetPolicy.fallbackEnvironment(
-            inherited: ["DIRECTA_BUDGET_WORKERS": "4"], scale: scale)
-        #expect(preserved["DIRECTA_BUDGET_WORKERS"] == "4")
+    @Test func waitLineExplainsEachReasonWithItsReadings() {
+        let tail = #" Live leases: none. Nothing to do: this run starts by itself when it can."#
+        let cases: [(BudgetLane, BudgetWaitReason, String)] = [
+            (
+                .fast, BudgetWaitReason(reason: .room, roomMb: 952),
+                #"directa budget: waiting to run test "t" (fast lane): 952 MB of room is left for new runs, and the fast lane needs 2048 MB."#
+            ),
+            (
+                .default, BudgetWaitReason(reason: .room, roomMb: -300),
+                #"directa budget: waiting to run test "t" (default lane): 0 MB of room is left for new runs, and the default lane needs 4096 MB."#
+            ),
+            (
+                .idle, BudgetWaitReason(reason: .swapping, swapMbPerSecond: 35.5),
+                #"directa budget: waiting to run test "t" (idle lane): the Mac is swapping (35.5 MB/s), and this lane waits until swap traffic stays quiet for 90 seconds."#
+            ),
+            (
+                .default, BudgetWaitReason(reason: .swapping),
+                #"directa budget: waiting to run test "t" (default lane): the Mac is swapping, and this lane waits until swap traffic stays quiet for 90 seconds."#
+            ),
+            (
+                .idle, BudgetWaitReason(cpuIdlePercent: 12.3, reason: .cpuBusy),
+                #"directa budget: waiting to run test "t" (idle lane): CPU is not spare (12.3% idle), and idle runs wait until it stays above 25% idle for 30 seconds."#
+            ),
+            (
+                .idle, BudgetWaitReason(reason: .cpuBusy),
+                #"directa budget: waiting to run test "t" (idle lane): CPU is not spare (busy), and idle runs wait until it stays above 25% idle for 30 seconds."#
+            ),
+            (
+                .fast, BudgetWaitReason(pressureLevel: 4, reason: .critical),
+                #"directa budget: waiting to run test "t" (fast lane): memory pressure is critical, so every run waits, a lone run too."#
+            ),
+            (
+                .fast, BudgetWaitReason(pressureLevel: 2, reason: .critical, swapMbPerSecond: 180),
+                #"directa budget: waiting to run test "t" (fast lane): swap traffic is 180.0 MB/s, over the 150 MB/s limit, so every run waits, a lone run too."#
+            ),
+            (
+                .default, BudgetWaitReason(freeDiskMb: 9_216, reason: .diskLow),
+                #"directa budget: waiting to run test "t" (default lane): free disk is 9 GB, under the 10 GB floor, while other runs hold leases."#
+            ),
+        ]
+        for (lane, why, head) in cases {
+            #expect(
+                BudgetWaitLine.format(kind: "test", label: "t", event: waitingEvent(lane: lane, why: why))
+                    == head + tail)
+        }
     }
 
     @Test func diskLowWaitLineIncludesCleanupHintOnlyForRegisteredProjects() {
-        let now = Date(timeIntervalSince1970: 1_752_868_125)
-        let leases = [
-            BudgetLeaseInfo(
-                backfill: false,
-                checkout: "/Users/me/code/pirl",
-                kind: "test",
-                label: "pnpm test",
-                leaseId: "l1",
-                memoryMb: 4_000,
-                pid: 1_001,
-                startedAt: now.addingTimeInterval(-30))
-        ]
-        let registeredEvent = BudgetWaitingEvent(
-            leases: leases,
-            memoryMb: 2_000,
-            now: now,
-            registeredCheckout: true,
-            why: BudgetWaitReason(freeDiskMb: 9_216, reason: .diskLow))
-        let registeredLine = BudgetWaitLine.format(kind: "guardrails", label: "pnpm guardrails", event: registeredEvent)
-        #expect(registeredLine.contains("Low disk: free space within this project"))
-        #expect(registeredLine.contains("directa doctor --fix"))
+        let why = BudgetWaitReason(freeDiskMb: 9_216, reason: .diskLow)
+        let registered = BudgetWaitLine.format(
+            kind: "guardrails", label: "pnpm guardrails",
+            event: waitingEvent(registeredCheckout: true, why: why))
+        #expect(
+            registered
+                == #"directa budget: waiting to run guardrails "pnpm guardrails" (default lane): free disk is 9 GB, under the 10 GB floor, while other runs hold leases. Live leases: none. Low disk: free space within this project (remove finished worktrees or rebuildable build/test caches, or run directa doctor --fix). This run starts by itself once free disk rises above 10 GB."#
+        )
 
-        let unregisteredEvent = BudgetWaitingEvent(
-            leases: leases,
-            memoryMb: 2_000,
-            now: now,
-            registeredCheckout: nil,
-            why: BudgetWaitReason(freeDiskMb: 9_216, reason: .diskLow))
-        let unregisteredLine = BudgetWaitLine.format(kind: "guardrails", label: "pnpm guardrails", event: unregisteredEvent)
-        #expect(!unregisteredLine.contains("Low disk: free space within this project"))
-        #expect(unregisteredLine.contains("Nothing to do: this run starts by itself when it can."))
+        let unregistered = BudgetWaitLine.format(
+            kind: "guardrails", label: "pnpm guardrails",
+            event: waitingEvent(registeredCheckout: nil, why: why))
+        #expect(
+            unregistered
+                == #"directa budget: waiting to run guardrails "pnpm guardrails" (default lane): free disk is 9 GB, under the 10 GB floor, while other runs hold leases. Live leases: none. Nothing to do: this run starts by itself when it can."#
+        )
     }
 
-    @Test func backfillFreezesWhenNoRegularLeasesRemainAndHeadReachedBypassCapEvenIfDevServersDipBudgetBelowHead() {
-        // Dev servers dipped budgetMb (14576) below headMb (20000); regular work exited (regularLiveMb == 0),
-        // leaving only backfill B1. Once head hits maxFastBypasses, backfill MUST freeze so B1 drains and H enters alone.
-        let leases = [BudgetScheduledLease(backfill: true, leaseId: "bf1", memoryMb: 2_000)]
-        let queue = [
-            BudgetScheduledWaiter(
-                bypassCount: BudgetPolicy.maxFastBypasses, requestMb: 20_000, waiterId: "head"),
-            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "small-2"),
-        ]
-        let admitted = BudgetPolicy.schedule(
-            leases: leases,
-            queue: queue,
-            baseBudgetMb: 24_576,
-            budgetMb: 14_576,
-            cpuCount: 12,
-            usablePercent: 75,
-            levelPercent: 60,
-            freeDiskMb: 50_000).admissions
-        #expect(admitted.isEmpty)
-    }
-
-    @Test func oversizedRequestClampsToBaseBudgetAndHealthFloorsBlockBackfill() {
-        let clamped = BudgetPolicy.schedule(
-            leases: [],
-            queue: [BudgetScheduledWaiter(requestMb: 60_000, waiterId: "huge")],
-            baseBudgetMb: 24_000,
-            budgetMb: 24_000,
-            cpuCount: 12,
-            usablePercent: 75,
-            levelPercent: 60,
-            freeDiskMb: 50_000).admissions
-        #expect(clamped.count == 1)
-        #expect(clamped[0].memoryMb == 24_000)
-
-        let regular = [BudgetScheduledLease(backfill: false, leaseId: "r1", memoryMb: 18_000)]
-        let queue = [
-            BudgetScheduledWaiter(requestMb: 10_000, waiterId: "head"),
-            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "small"),
-        ]
-        #expect(
-            BudgetPolicy.schedule(
-                leases: regular, queue: queue, baseBudgetMb: 24_000, budgetMb: 24_000,
-                cpuCount: 12, usablePercent: 75, levelPercent: 25, freeDiskMb: 50_000
-            ).admissions.isEmpty)
-        #expect(
-            BudgetPolicy.schedule(
-                leases: regular, queue: queue, baseBudgetMb: 24_000, budgetMb: 24_000,
-                cpuCount: 12, usablePercent: 75, levelPercent: 60, freeDiskMb: 8_192
-            ).admissions.isEmpty)
-    }
-
-    @Test func statusFormatterWaitReasonAndLeasedEnvironmentCoverAllBranches() {
-        let now = Date(timeIntervalSince1970: 1_752_868_125)
-        let leases = [BudgetScheduledLease(backfill: false, leaseId: "r1", memoryMb: 18_000)]
-        #expect(
-            BudgetPolicy.waitReason(
-                for: BudgetScheduledWaiter(requestMb: 2_000, waiterId: "w2"),
-                isHead: false, leases: leases, baseBudgetMb: 24_000, budgetMb: 24_000,
-                levelPercent: 60, freeDiskMb: 50_000
-            ).reason == .turn)
-        #expect(
-            BudgetPolicy.waitReason(
-                for: BudgetScheduledWaiter(requestMb: 8_000, waiterId: "w2"),
-                isHead: false, leases: leases, baseBudgetMb: 24_000, budgetMb: 24_000,
-                levelPercent: 60, freeDiskMb: 50_000
-            ).reason == .room)
-
-        let scale = BudgetWorkerScale(extraMb: 500, maxWorkers: 6, minWorkers: 2)
-        let withWorkers = BudgetPolicy.leasedEnvironment(
-            inherited: ["DIRECTA_BUDGET_WORKERS": "2"], leaseId: "l1", workers: 5, scale: scale)
-        #expect(withWorkers["DIRECTA_BUDGET_LEASE"] == "l1")
-        #expect(withWorkers["DIRECTA_BUDGET_WORKERS"] == "5")
-        let ancestorJoin = BudgetPolicy.leasedEnvironment(
-            inherited: [:], leaseId: "l1", workers: nil, scale: scale)
-        #expect(ancestorJoin["DIRECTA_BUDGET_WORKERS"] == "2")
-
+    @Test func statusFormatterRendersEveryFigureLeaseAndWaiter() {
         let status = BudgetStatusResult(
-            budgetMb: 12_000,
-            budgetOverrideMb: 12_000,
-            devServerRssMb: 0,
+            cpuIdlePercent: 75,
+            cpuSpare: true,
+            critical: false,
+            devServerMb: 1_500,
             freeDiskMb: 8_192,
-            freeMb: 6_000,
-            leasedMb: 6_000,
+            governedMb: 11_596,
+            headroomMb: 16_396,
             leases: [
                 BudgetLeaseInfo(
-                    backfill: true, checkout: "/tmp/app", kind: "test", label: "unit\n",
-                    leaseId: "l1", memoryMb: 6_000, pid: 100, startedAt: now.addingTimeInterval(-10), workers: 2)
+                    chargeMb: 4_096, checkout: "/tmp/app", kind: "test", label: "unit\n", lane: .default,
+                    leaseId: "l1", peakMb: 3_500, pid: 100, startedAt: at(-10), warming: true)
             ],
-            levelPercent: nil,
-            physicalMemoryMb: 32_768,
+            occupiedMb: 21_000,
+            pendingMb: 3_096,
+            physicalMb: 32_768,
+            pressureLevel: 2,
             queue: [
                 BudgetWaiterInfo(
-                    checkout: "/tmp/app", kind: "browser", label: "e2e", memoryMb: 8_000,
-                    pid: 200, priority: .normal, queuedAt: now.addingTimeInterval(-5), stopped: true, waiterId: "w1")
+                    checkout: "/tmp/app", kind: "browser", label: "e2e", lane: .fast, pid: 200,
+                    queuedAt: at(-5), stopped: true, waiterId: "w1")
             ],
-            usableCores: 9,
-            usablePercent: 75)
-        let rendered = BudgetStatusFormatter.format(status, now: now)
-        #expect(rendered.contains("override 12000 MB"))
-        #expect(rendered.contains("memory level unreadable"))
-        #expect(rendered.contains("free disk 8 GB (low: prune finished worktrees/caches"))
-        #expect(rendered.contains("2w [backfill]"))
-        #expect(rendered.contains("[normal] [stopped]"))
+            roomMb: 12_980,
+            sampledAt: t0,
+            sharePercent: 75,
+            swapMbPerSecond: 3,
+            swapping: true,
+            thresholdMb: 24_576)
+        #expect(
+            BudgetStatusFormatter.format(status, now: t0)
+                == """
+                Memory: 20.5 of 32 GB in use · pressure warning
+                Governed: 11.3 of 24 GB (75% of RAM) · 1.4 GB dev servers · 3 GB pending · room 12.6 GB
+                Load: swap 3.0 MB/s · CPU 75.0% idle · swapping, cpu spare
+                Disk: 8 GB free (low: prune finished worktrees/caches in this project or run directa doctor --fix)
+                Leases (1):
+                  test "unit" · app · default · pid 100 · age 10s · 4096 MB charged, peak 3500 MB [warming]
+                Queue (1):
+                  #1 browser "e2e" · app · fast · pid 200 · waiting 5s [stopped]
+                """)
+    }
+
+    @Test func statusFormatterNamesUnreadableFiguresAndEmptyTables() {
+        let status = BudgetStatusResult(
+            cpuSpare: false,
+            critical: true,
+            devServerMb: 0,
+            governedMb: 0,
+            leases: [],
+            pendingMb: 0,
+            physicalMb: 32_768,
+            queue: [],
+            roomMb: 24_576,
+            sampledAt: t0,
+            sharePercent: 75,
+            swapping: false,
+            thresholdMb: 24_576)
+        #expect(
+            BudgetStatusFormatter.format(status, now: t0)
+                == """
+                Memory: unreadable of 32 GB in use · pressure unreadable
+                Governed: 0 of 24 GB (75% of RAM) · 0 GB dev servers · 0 GB pending · room 24 GB
+                Load: swap unmeasured · CPU unmeasured · critical
+                Disk: unreadable
+                Leases: none
+                Queue:  empty
+                """)
     }
 }

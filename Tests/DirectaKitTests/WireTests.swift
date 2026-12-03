@@ -882,14 +882,13 @@ import Testing
             checkout: "/Users/me/code/app",
             kind: "test",
             label: "pnpm test",
-            memoryMb: 6_000,
-            pid: 4_242,
-            scale: BudgetWorkerScale(extraMb: 1_200, maxWorkers: 6, minWorkers: 2))
+            pid: 4_242)
         let acquireJson = String(decoding: try JSONCoding.encoder().encode(acquire), as: UTF8.self)
         #expect(
             acquireJson
-                == #"{"checkout":"/Users/me/code/app","kind":"test","label":"pnpm test","memoryMb":6000,"pid":4242,"scale":{"extraMb":1200,"maxWorkers":6,"minWorkers":2}}"#
+                == #"{"checkout":"/Users/me/code/app","kind":"test","label":"pnpm test","lane":"default","pid":4242}"#
         )
+        #expect(try JSONCoding.decoder().decode(BudgetAcquireParams.self, from: Data(acquireJson.utf8)) == acquire)
 
         /** `holderPid` is append-only: present, it sorts between `checkout`
             and `kind`; absent (an older client), the frame is unchanged and
@@ -898,86 +897,185 @@ import Testing
             checkout: "/Users/me/code/app",
             holderPid: 9_876,
             kind: "test",
-            label: "pnpm test",
-            memoryMb: 6_000,
-            pid: 4_242,
-            scale: BudgetWorkerScale(extraMb: 1_200, maxWorkers: 6, minWorkers: 2))
+            label: "quick",
+            lane: .fast,
+            pid: 4_242)
         let acquireWithHolderJson = String(
             decoding: try JSONCoding.encoder().encode(acquireWithHolder), as: UTF8.self)
         #expect(
             acquireWithHolderJson
-                == #"{"checkout":"/Users/me/code/app","holderPid":9876,"kind":"test","label":"pnpm test","memoryMb":6000,"pid":4242,"scale":{"extraMb":1200,"maxWorkers":6,"minWorkers":2}}"#
+                == #"{"checkout":"/Users/me/code/app","holderPid":9876,"kind":"test","label":"quick","lane":"fast","pid":4242}"#
         )
         #expect(
             try JSONCoding.decoder().decode(BudgetAcquireParams.self, from: Data(acquireWithHolderJson.utf8))
                 == acquireWithHolder)
-        #expect(try JSONCoding.decoder().decode(BudgetAcquireParams.self, from: Data(acquireJson.utf8)) == acquire)
 
-        let acquireWithPriority = BudgetAcquireParams(
+        let idleJson = #"{"checkout":"/c","kind":"build","label":"b","lane":"idle","pid":7}"#
+        #expect(
+            try JSONCoding.decoder().decode(BudgetAcquireParams.self, from: Data(idleJson.utf8))
+                == BudgetAcquireParams(checkout: "/c", kind: "build", label: "b", lane: .idle, pid: 7))
+
+        /** An older client names a size, a priority, and a worker scale; none is
+            read, so its acquire runs in the default lane. */
+        let legacyJson =
+            #"{"checkout":"/c","kind":"test","label":"x","memoryMb":6000,"pid":4242,"priority":"fast","scale":{"extraMb":1200,"maxWorkers":6,"minWorkers":2}}"#
+        #expect(
+            try JSONCoding.decoder().decode(BudgetAcquireParams.self, from: Data(legacyJson.utf8))
+                == BudgetAcquireParams(checkout: "/c", kind: "test", label: "x", pid: 4_242))
+        #expect(throws: DecodingError.self) {
+            try JSONCoding.decoder().decode(
+                BudgetAcquireParams.self,
+                from: Data(#"{"checkout":"/c","kind":"test","label":"x","lane":"turbo","pid":4242}"#.utf8))
+        }
+
+        let result = BudgetAcquireResult(lane: .fast, leaseId: "lease-1")
+        #expect(
+            String(decoding: try JSONCoding.encoder().encode(result), as: UTF8.self)
+                == #"{"lane":"fast","leaseId":"lease-1"}"#)
+        let joined = BudgetAcquireResult(joinedAncestorPid: 77, lane: .default, leaseId: "lease-2")
+        let joinedJson = String(decoding: try JSONCoding.encoder().encode(joined), as: UTF8.self)
+        #expect(joinedJson == #"{"joinedAncestorPid":77,"lane":"default","leaseId":"lease-2"}"#)
+        #expect(try JSONCoding.decoder().decode(BudgetAcquireResult.self, from: Data(joinedJson.utf8)) == joined)
+
+        let reasons: [(BudgetWaitReason, String)] = [
+            (
+                BudgetWaitReason(pressureLevel: 4, reason: .critical, swapMbPerSecond: 180.5),
+                #"{"pressureLevel":4,"reason":"critical","swapMbPerSecond":180.5}"#
+            ),
+            (BudgetWaitReason(freeDiskMb: 9_216, reason: .diskLow), #"{"freeDiskMb":9216,"reason":"disk-low"}"#),
+            (BudgetWaitReason(reason: .room, roomMb: 952), #"{"reason":"room","roomMb":952}"#),
+            (
+                BudgetWaitReason(reason: .swapping, swapMbPerSecond: 35.5),
+                #"{"reason":"swapping","swapMbPerSecond":35.5}"#
+            ),
+            (
+                BudgetWaitReason(cpuIdlePercent: 12.5, reason: .cpuBusy),
+                #"{"cpuIdlePercent":12.5,"reason":"cpu-busy"}"#
+            ),
+            (BudgetWaitReason(reason: .turn), #"{"reason":"turn"}"#),
+        ]
+        for (reason, json) in reasons {
+            #expect(String(decoding: try JSONCoding.encoder().encode(reason), as: UTF8.self) == json)
+            #expect(try JSONCoding.decoder().decode(BudgetWaitReason.self, from: Data(json.utf8)) == reason)
+        }
+
+        let lease = BudgetLeaseInfo(
+            chargeMb: 6_000,
             checkout: "/Users/me/code/app",
             kind: "test",
-            label: "quick",
-            memoryMb: 6_000,
+            label: "pnpm test",
+            lane: .default,
+            leaseId: "lease-1",
+            peakMb: 5_200,
             pid: 4_242,
-            priority: .fast)
-        let acquireWithPriorityJson = String(
-            decoding: try JSONCoding.encoder().encode(acquireWithPriority), as: UTF8.self)
-        #expect(
-            acquireWithPriorityJson
-                == #"{"checkout":"/Users/me/code/app","kind":"test","label":"quick","memoryMb":6000,"pid":4242,"priority":"fast"}"#
-        )
-        #expect(
-            try JSONCoding.decoder().decode(
-                BudgetAcquireParams.self, from: Data(acquireWithPriorityJson.utf8))
-                == acquireWithPriority)
+            startedAt: t0,
+            warming: false)
+        let leaseJson =
+            #"{"chargeMb":6000,"checkout":"/Users/me/code/app","kind":"test","label":"pnpm test","lane":"default","leaseId":"lease-1","peakMb":5200,"pid":4242,"startedAt":"2025-07-18T19:46:40.000Z","warming":false}"#
+        #expect(String(decoding: try JSONCoding.encoder().encode(lease), as: UTF8.self) == leaseJson)
 
-        let result = BudgetAcquireResult(
-            backfill: false, budgetMb: 24_576, leaseId: "lease-1", memoryMb: 7_200, workers: 3)
-        let resultJson = String(decoding: try JSONCoding.encoder().encode(result), as: UTF8.self)
+        let warmingLease = BudgetLeaseInfo(
+            chargeMb: 2_048, checkout: "/c", kind: "lint", label: "l", lane: .fast, leaseId: "l2", pid: 9,
+            startedAt: t0, warming: true)
         #expect(
-            resultJson
-                == #"{"backfill":false,"budgetMb":24576,"leaseId":"lease-1","memoryMb":7200,"workers":3}"#
+            String(decoding: try JSONCoding.encoder().encode(warmingLease), as: UTF8.self)
+                == #"{"chargeMb":2048,"checkout":"/c","kind":"lint","label":"l","lane":"fast","leaseId":"l2","pid":9,"startedAt":"2025-07-18T19:46:40.000Z","warming":true}"#
         )
+
+        let waiter = BudgetWaiterInfo(
+            checkout: "/Users/me/code/app",
+            kind: "build",
+            label: "pnpm build",
+            lane: .default,
+            pid: 4_343,
+            queuedAt: t0,
+            stopped: true,
+            waiterId: "w-1")
+        let waiterJson =
+            #"{"checkout":"/Users/me/code/app","kind":"build","label":"pnpm build","lane":"default","pid":4343,"queuedAt":"2025-07-18T19:46:40.000Z","stopped":true,"waiterId":"w-1"}"#
+        #expect(String(decoding: try JSONCoding.encoder().encode(waiter), as: UTF8.self) == waiterJson)
+
+        let waiting = BudgetWaitingEvent(
+            head: waiter,
+            lane: .idle,
+            leases: [lease],
+            now: t0.addingTimeInterval(30),
+            registeredCheckout: true,
+            why: BudgetWaitReason(cpuIdlePercent: 12.5, reason: .cpuBusy))
+        let waitingJson = String(decoding: try JSONCoding.encoder().encode(waiting), as: UTF8.self)
+        #expect(
+            waitingJson
+                == #"{"head":\#(waiterJson),"lane":"idle","leases":[\#(leaseJson)],"now":"2025-07-18T19:47:10.000Z","registeredCheckout":true,"why":{"cpuIdlePercent":12.5,"reason":"cpu-busy"}}"#
+        )
+        #expect(try JSONCoding.decoder().decode(BudgetWaitingEvent.self, from: Data(waitingJson.utf8)) == waiting)
 
         let status = BudgetStatusResult(
-            budgetMb: 23_000,
-            devServerRssMb: 1_576,
+            cpuIdlePercent: 62.5,
+            cpuSpare: true,
+            critical: false,
+            devServerMb: 1_576,
             freeDiskMb: 85_000,
-            freeMb: 17_000,
-            leasedMb: 6_000,
-            leases: [
-                BudgetLeaseInfo(
-                    backfill: false,
-                    checkout: "/Users/me/code/app",
-                    kind: "test",
-                    label: "pnpm test",
-                    leaseId: "lease-1",
-                    memoryMb: 6_000,
-                    pid: 4_242,
-                    startedAt: t0,
-                    workers: 3)
-            ],
-            levelPercent: 62,
-            physicalMemoryMb: 32_768,
-            queue: [],
-            usableCores: 9,
-            usablePercent: 75)
+            governedMb: 7_576,
+            headroomMb: 9_000,
+            leases: [lease],
+            occupiedMb: 21_000,
+            pendingMb: 800,
+            physicalMb: 32_768,
+            pressureLevel: 2,
+            queue: [waiter],
+            roomMb: 9_000,
+            sampledAt: t0,
+            sharePercent: 75,
+            swapMbPerSecond: 3.5,
+            swapping: false,
+            thresholdMb: 24_576)
         let statusJson = String(decoding: try JSONCoding.encoder().encode(status), as: UTF8.self)
         #expect(
             statusJson
-                == #"{"budgetMb":23000,"devServerRssMb":1576,"freeDiskMb":85000,"freeMb":17000,"leasedMb":6000,"leases":[{"backfill":false,"checkout":"/Users/me/code/app","kind":"test","label":"pnpm test","leaseId":"lease-1","memoryMb":6000,"pid":4242,"startedAt":"2025-07-18T19:46:40.000Z","workers":3}],"levelPercent":62,"physicalMemoryMb":32768,"queue":[],"usableCores":9,"usablePercent":75}"#
+                == #"{"cpuIdlePercent":62.5,"cpuSpare":true,"critical":false,"devServerMb":1576,"freeDiskMb":85000,"governedMb":7576,"headroomMb":9000,"leases":[\#(leaseJson)],"occupiedMb":21000,"pendingMb":800,"physicalMb":32768,"pressureLevel":2,"queue":[\#(waiterJson)],"roomMb":9000,"sampledAt":"2025-07-18T19:46:40.000Z","sharePercent":75,"swapMbPerSecond":3.5,"swapping":false,"thresholdMb":24576}"#
         )
+        #expect(try JSONCoding.decoder().decode(BudgetStatusResult.self, from: Data(statusJson.utf8)) == status)
+
+        let bareStatus = BudgetStatusResult(
+            cpuSpare: true,
+            critical: false,
+            devServerMb: 0,
+            governedMb: 0,
+            leases: [],
+            pendingMb: 0,
+            physicalMb: 32_768,
+            queue: [],
+            roomMb: 24_576,
+            sampledAt: t0,
+            sharePercent: 75,
+            swapping: false,
+            thresholdMb: 24_576)
+        #expect(
+            String(decoding: try JSONCoding.encoder().encode(bareStatus), as: UTF8.self)
+                == #"{"cpuSpare":true,"critical":false,"devServerMb":0,"governedMb":0,"leases":[],"pendingMb":0,"physicalMb":32768,"queue":[],"roomMb":24576,"sampledAt":"2025-07-18T19:46:40.000Z","sharePercent":75,"swapping":false,"thresholdMb":24576}"#
+        )
+
+        #expect(
+            String(decoding: try JSONCoding.encoder().encode(BudgetConfigureParams(sharePercent: 60)), as: UTF8.self)
+                == #"{"sharePercent":60}"#)
+        #expect(String(decoding: try JSONCoding.encoder().encode(BudgetConfigureParams()), as: UTF8.self) == "{}")
+        #expect(
+            try JSONCoding.decoder().decode(BudgetConfigureParams.self, from: Data(#"{"usablePercent":55}"#.utf8))
+                == BudgetConfigureParams(sharePercent: 55))
+        #expect(
+            try JSONCoding.decoder().decode(BudgetConfigureParams.self, from: Data("{}".utf8))
+                == BudgetConfigureParams())
 
         // Untrusted input validation
         #expect(
             BudgetAcquireParams(
-                checkout: "/tmp", kind: "test", label: "x", memoryMb: 1_000, pid: Int(Int32.max) + 1
+                checkout: "/tmp", kind: "test", label: "x", pid: Int(Int32.max) + 1
             ).refusal()?.code == .usage)
         /** Pid 1 is launchd, which never exits, so it can never bound a lease. */
         for refused in [Int(Int32.min), -1, 0, 1, Int(Int32.max) + 1] {
             #expect(
                 BudgetAcquireParams(
-                    checkout: "/tmp", holderPid: refused, kind: "test", label: "x", memoryMb: 1_000, pid: 10
+                    checkout: "/tmp", holderPid: refused, kind: "test", label: "x", pid: 10
                 ).refusal()
                     == WireError(
                         code: .usage,
@@ -988,25 +1086,28 @@ import Testing
         for accepted in [2, Int(Int32.max)] {
             #expect(
                 BudgetAcquireParams(
-                    checkout: "/tmp", holderPid: accepted, kind: "test", label: "x", memoryMb: 1_000, pid: 10
+                    checkout: "/tmp", holderPid: accepted, kind: "test", label: "x", pid: 10
                 ).refusal() == nil)
         }
         #expect(
-            BudgetAcquireParams(
-                checkout: "/tmp", kind: "test", label: "x", memoryMb: 0, pid: 10
-            ).refusal()?.code == .usage)
+            BudgetAcquireParams(checkout: "/tmp", kind: "test", label: "x", pid: 0).refusal()?.code == .usage)
         #expect(
-            BudgetWorkerScale(extraMb: 0, maxWorkers: 4, minWorkers: 2).refusal()?.code == .usage)
-        #expect(BudgetConfigureParams(usablePercent: 5).refusal()?.code == .usage)
-        #expect(BudgetConfigureParams(usablePercent: 96).refusal()?.code == .usage)
-        #expect(BudgetConfigureParams(usablePercent: 75).refusal() == nil)
-        #expect(BudgetConfigureParams(usablePercent: nil).refusal() == nil)
-        #expect(BudgetWorkerScale(extraMb: 0, maxWorkers: 2, minWorkers: 2).refusal() == nil)
-        #expect(BudgetWorkerScale(extraMb: 100, maxWorkers: 1, minWorkers: 2).refusal()?.code == .usage)
+            BudgetAcquireParams(checkout: "/tmp", kind: "   ", label: "x", pid: 10).refusal()
+                == WireError(code: .usage, message: "kind must not be empty"))
         #expect(
-            BudgetAcquireParams(
-                checkout: "/tmp", kind: "   ", label: "x", memoryMb: 1_000, pid: 10
-            ).refusal()?.code == .usage)
+            BudgetAcquireParams(checkout: "/tmp", kind: "test", label: "\n", pid: 10).refusal()
+                == WireError(code: .usage, message: "label must not be empty"))
+        #expect(BudgetAcquireParams(checkout: "/tmp", kind: "test", label: "x", pid: 10).refusal() == nil)
+        #expect(
+            BudgetConfigureParams(sharePercent: 5).refusal()
+                == WireError(
+                    code: .usage,
+                    hint: "run: directa budget set --percent 75",
+                    message: "sharePercent must be between 10 and 95, got 5"))
+        #expect(BudgetConfigureParams(sharePercent: 96).refusal()?.code == .usage)
+        #expect(BudgetConfigureParams(sharePercent: 10).refusal() == nil)
+        #expect(BudgetConfigureParams(sharePercent: 95).refusal() == nil)
+        #expect(BudgetConfigureParams(sharePercent: nil).refusal() == nil)
         #expect(WireError(code: .daemonUnreachable, message: WireError.readTimeoutMessage).isReadTimeout)
         #expect(!WireError(code: .daemonUnreachable, message: "daemon closed the connection").isReadTimeout)
     }
