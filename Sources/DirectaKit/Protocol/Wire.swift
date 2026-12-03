@@ -1055,9 +1055,6 @@ public enum BudgetWireEvent {
     public static let waiting = "budget.waiting"
 }
 
-/** The scheduling lane a caller picks for a run: `fast` for a short run
-    expected to saturate and finish quickly, `default` for a full suite or
-    build, `idle` for background work that can wait for spare CPU. */
 public enum BudgetLane: String, Codable, Equatable, Sendable, CaseIterable {
     case `default`
     case fast
@@ -1112,12 +1109,6 @@ public struct BudgetAcquireParams: Codable, Equatable, Sendable {
                 code: .usage,
                 message: "holderPid must be between 2 and \(Int32.max) (pid 1 is launchd, which never exits), got \(holderPid)")
         }
-        guard !kind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return WireError(code: .usage, message: "kind must not be empty")
-        }
-        guard !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return WireError(code: .usage, message: "label must not be empty")
-        }
         for (field, text) in [("kind", kind), ("label", label)] {
             let textBytes = text.utf8.count
             guard textBytes <= Self.maxTextBytes else {
@@ -1125,6 +1116,12 @@ public struct BudgetAcquireParams: Codable, Equatable, Sendable {
                     code: .usage,
                     message: "\(field) must be at most \(Self.maxTextBytes) bytes, got \(textBytes)")
             }
+        }
+        guard !kind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return WireError(code: .usage, message: "kind must not be empty")
+        }
+        guard !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return WireError(code: .usage, message: "label must not be empty")
         }
         let checkoutBytes = checkout.utf8.count
         guard checkoutBytes <= Self.maxCheckoutBytes else {
@@ -1161,6 +1158,7 @@ public struct BudgetConfigureParams: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case sharePercent
+        case usablePercent
     }
 
     public init(sharePercent: Int? = nil) {
@@ -1174,6 +1172,7 @@ public struct BudgetConfigureParams: Codable, Equatable, Sendable {
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeIfPresent(sharePercent, forKey: .sharePercent)
+        try container.encodeIfPresent(sharePercent, forKey: .usablePercent)
     }
 
     public func refusal() -> WireError? {
@@ -1199,7 +1198,6 @@ public enum BudgetWaitReasonKind: String, Codable, Equatable, Sendable {
     case turn
 }
 
-/** Why a waiter cannot start, with the readings behind `reason`. */
 public struct BudgetWaitReason: Codable, Equatable, Sendable {
     public var cpuIdlePercent: Double?
     public var freeDiskMb: Int?
@@ -1226,18 +1224,15 @@ public struct BudgetWaitReason: Codable, Equatable, Sendable {
 }
 
 public struct BudgetLeaseInfo: Codable, Equatable, Sendable {
-    /** What the lease counts against `roomMb`. */
     public var chargeMb: Int
     public var checkout: String
     public var kind: String
     public var label: String
     public var lane: BudgetLane
     public var leaseId: String
-    /** Highest measured footprint; absent until first measured. */
     public var peakMb: Int?
     public var pid: Int
     public var startedAt: Date
-    /** True until the lease's warm-up ends. */
     public var warming: Bool
 
     public init(
@@ -1323,9 +1318,6 @@ public struct BudgetWaitingEvent: Codable, Equatable, Sendable {
     }
 }
 
-/** `budget.status` and `budget.configure` result: every figure comes from the
-    daemon's latest machine sample (`sampledAt`). A reading the daemon could
-    not take is absent. */
 public struct BudgetStatusResult: Codable, Equatable, Sendable {
     public var cpuIdlePercent: Double?
     public var cpuSpare: Bool
