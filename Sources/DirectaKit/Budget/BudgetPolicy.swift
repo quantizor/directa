@@ -87,10 +87,12 @@ public struct BudgetMachineSample: Equatable, Sendable {
 
 public struct BudgetSignals: Equatable, Sendable {
     public var cpuIdlePercent: Double?
+    public var hasRates: Bool
     public var swapMbPerSecond: Double?
 
-    public init(cpuIdlePercent: Double? = nil, swapMbPerSecond: Double? = nil) {
+    public init(cpuIdlePercent: Double? = nil, hasRates: Bool = false, swapMbPerSecond: Double? = nil) {
         self.cpuIdlePercent = cpuIdlePercent
+        self.hasRates = hasRates
         self.swapMbPerSecond = swapMbPerSecond
     }
 }
@@ -118,23 +120,27 @@ public struct BudgetSwapLatch: Equatable, Sendable {
 }
 
 public struct BudgetCpuLatch: Equatable, Sendable {
-    public static let initial = BudgetCpuLatch(aboveSince: nil, isSpare: false)
+    public static let initial = BudgetCpuLatch(aboveSince: nil, isSpare: false, lastReadingAt: nil)
 
     public var aboveSince: Date?
     public var isSpare: Bool
+    public var lastReadingAt: Date?
 
-    public init(aboveSince: Date?, isSpare: Bool) {
+    public init(aboveSince: Date?, isSpare: Bool, lastReadingAt: Date? = nil) {
         self.aboveSince = aboveSince
         self.isSpare = isSpare
+        self.lastReadingAt = lastReadingAt
     }
 
     public func advanced(cpuIdlePercent: Double?, at: Date) -> BudgetCpuLatch {
         guard let cpuIdlePercent else { return self }
         guard cpuIdlePercent > BudgetPolicy.cpuIdleAbovePercent else { return .initial }
 
-        let since = aboveSince ?? at
+        let isObservedSinceLastReading =
+            lastReadingAt.map { at.timeIntervalSince($0) <= BudgetPolicy.maxRateGapSeconds } ?? false
+        let since = isObservedSinceLastReading ? aboveSince ?? at : at
         let sustained = at.timeIntervalSince(since) >= BudgetPolicy.cpuSpareSeconds
-        return BudgetCpuLatch(aboveSince: since, isSpare: isSpare || sustained)
+        return BudgetCpuLatch(aboveSince: since, isSpare: isSpare || sustained, lastReadingAt: at)
     }
 }
 
@@ -217,6 +223,7 @@ public struct BudgetSchedulerSignals: Equatable, Sendable {
     public var criticalPressureLevel: Int?
     public var criticalSwapMbPerSecond: Double?
     public var freeDiskMb: Int?
+    public var hasRates: Bool
     public var roomMb: Int
     public var swapMbPerSecond: Double?
     public var swapping: Bool
@@ -228,6 +235,7 @@ public struct BudgetSchedulerSignals: Equatable, Sendable {
         criticalPressureLevel: Int? = nil,
         criticalSwapMbPerSecond: Double? = nil,
         freeDiskMb: Int? = nil,
+        hasRates: Bool = true,
         roomMb: Int,
         swapMbPerSecond: Double? = nil,
         swapping: Bool = false
@@ -238,6 +246,7 @@ public struct BudgetSchedulerSignals: Equatable, Sendable {
         self.criticalPressureLevel = criticalPressureLevel
         self.criticalSwapMbPerSecond = criticalSwapMbPerSecond
         self.freeDiskMb = freeDiskMb
+        self.hasRates = hasRates
         self.roomMb = roomMb
         self.swapMbPerSecond = swapMbPerSecond
         self.swapping = swapping
@@ -258,6 +267,7 @@ public struct BudgetSchedulerSignals: Equatable, Sendable {
             criticalPressureLevel: criticalLatch.pressureLevel,
             criticalSwapMbPerSecond: criticalLatch.swapMbPerSecond,
             freeDiskMb: sample.freeDiskMb,
+            hasRates: signals.hasRates,
             roomMb: room.roomMb,
             swapMbPerSecond: signals.swapMbPerSecond,
             swapping: swapLatch.isOn)
@@ -309,6 +319,7 @@ public enum BudgetPolicy {
     public static let leaseEnvironmentKey = "DIRECTA_BUDGET_LEASE"
     public static let maxRateGapSeconds: TimeInterval = 12
     public static let maxSharePercent = 95
+    public static let minRateGapSeconds: TimeInterval = 1
     public static let minSharePercent = 10
     public static let sliderStepPercent = 5
     public static let stablePercent = 5
@@ -352,7 +363,7 @@ public enum BudgetPolicy {
         guard let previous else { return BudgetSignals() }
 
         let elapsedSeconds = current.at.timeIntervalSince(previous.at)
-        guard elapsedSeconds > 0, elapsedSeconds <= maxRateGapSeconds else { return BudgetSignals() }
+        guard elapsedSeconds >= minRateGapSeconds, elapsedSeconds <= maxRateGapSeconds else { return BudgetSignals() }
 
         var swapMbPerSecond: Double?
         if let now = current.swapTrafficBytes, let before = previous.swapTrafficBytes, now >= before {
@@ -363,7 +374,7 @@ public enum BudgetPolicy {
             previous.cpuTicks.flatMap { now.idleShare(since: $0) }
         }.map { roundedToTenths($0 * 100) }
 
-        return BudgetSignals(cpuIdlePercent: cpuIdlePercent, swapMbPerSecond: swapMbPerSecond)
+        return BudgetSignals(cpuIdlePercent: cpuIdlePercent, hasRates: true, swapMbPerSecond: swapMbPerSecond)
     }
 
     static func decodedSharePercent(from decoder: any Decoder) throws -> Int? {
@@ -486,7 +497,7 @@ public enum BudgetPolicy {
                 let loneRun = isHighestPriority && liveCount == 0 && !closed.contains(.critical)
                 isHighestPriority = false
 
-                if closed.isEmpty || loneRun {
+                if (closed.isEmpty && signals.hasRates) || loneRun {
                     admissions.append(BudgetAdmission(lane: lane, waiterId: head.waiterId))
                     waitingByLane[lane]?.removeFirst()
                     roomMb -= tuning(for: lane).placeholderMb

@@ -115,13 +115,14 @@ public actor BudgetCoordinator {
         let kind: String
         let label: String
         let lane: BudgetLane
-        var lastNotifiedAt: Date?
+        var lastNotifiedAt: Date
         let queuedAt: Date
         let rootPid: Int
         let rootPids: [Int]
         let sendEvent: @Sendable (Data) -> Void
         let sequence: UInt64
         let waiterId: String
+        var why = BudgetWaitReason(reason: .turn)
 
         var scheduled: BudgetScheduledWaiter {
             BudgetScheduledWaiter(lane: lane, queuedAt: queuedAt, waiterId: waiterId)
@@ -161,12 +162,12 @@ public actor BudgetCoordinator {
     private var holderWatches: [String: any DispatchSourceProcess] = [:]
     private var inFlight: (generation: UInt64, id: UInt64, task: Task<Observation, Never>)?
     private var lastSampleAt: ContinuousClock.Instant?
-    private var lastWaiting: [String: BudgetWaitReason] = [:]
     private var leases: [LiveLease] = []
     private var nextPassId: UInt64 = 0
     private var nextSequence: UInt64 = 0
     private var observation: Observation?
     private var queue: [QueuedWaiter] = []
+    private var rateBase: BudgetMachineSample?
     private var sharePercent: Int
     private var stopped = false
     private var timerGeneration: UInt64 = 0
@@ -398,6 +399,8 @@ public actor BudgetCoordinator {
                 logLeaseEnded(lease, event: .reclaimed, reason: .disconnect, at: now)
             }
         }
+        guard !removedWaiters.isEmpty || !removedLeases.isEmpty else { return }
+
         rescheduleAfterReclaim()
     }
 
@@ -552,7 +555,7 @@ public actor BudgetCoordinator {
         scheduleSynchronously()
         if !queue.isEmpty {
             Task { [weak self] in
-                await self?.refreshAndSchedule(notifyDueWaiters: false)
+                _ = await self?.freshObservation()
             }
         }
     }
@@ -629,7 +632,11 @@ public actor BudgetCoordinator {
                 signals: BudgetSchedulerSignals(
                     cpuLatch: observation.cpuLatch, criticalLatch: observation.criticalLatch, room: room,
                     sample: observation.sample, signals: observation.signals, swapLatch: observation.swapLatch))
-            lastWaiting = result.waiting
+            for index in queue.indices {
+                if let reason = result.waiting[queue[index].waiterId] {
+                    queue[index].why = reason
+                }
+            }
 
             skippedClosed = false
             for admission in result.admissions {
@@ -712,18 +719,21 @@ public actor BudgetCoordinator {
         }
     }
 
-    private func refreshAndSchedule(notifyDueWaiters: Bool) async {
+    private func refreshAndSchedule() async {
         guard !stopped else { return }
         let taken = await sample()
         if !queue.isEmpty { _ = await secondSampleIfRatesAreMissing(after: taken) }
         guard !stopped else { return }
         scheduleSynchronously()
-        guard notifyDueWaiters, !queue.isEmpty else { return }
+        await sendDueWaitLines()
+    }
 
+    private func sendDueWaitLines() async {
         let now = probes.now()
-        let dueIds = queue.compactMap { waiter -> String? in
-            guard let last = waiter.lastNotifiedAt else { return waiter.waiterId }
-            return now.timeIntervalSince(last) >= probes.waitLineInterval ? waiter.waiterId : nil
+        var dueIds: [String] = []
+        for index in queue.indices where now.timeIntervalSince(queue[index].lastNotifiedAt) >= probes.waitLineInterval {
+            queue[index].lastNotifiedAt = now
+            dueIds.append(queue[index].waiterId)
         }
         guard !dueIds.isEmpty else { return }
 
@@ -753,7 +763,7 @@ public actor BudgetCoordinator {
         checkedNext: (waiterId: String?, stopped: Bool)
     ) async {
         guard let waiter = queue.first(where: { $0.waiterId == waiterId }) else { return }
-        let why = lastWaiting[waiterId] ?? BudgetWaitReason(reason: .turn)
+        let why = waiter.why
         let registered = why.reason == .diskLow ? await probes.isRegisteredProject(waiter.checkout) : false
 
         guard let index = queue.firstIndex(where: { $0.waiterId == waiterId }) else { return }
@@ -778,7 +788,6 @@ public actor BudgetCoordinator {
             registeredCheckout: (why.reason == .diskLow && registered) ? true : nil,
             why: why)
 
-        queue[index].lastNotifiedAt = now
         do {
             let frame = try NDJSON.encodeLine(WireEvent(event: BudgetWireEvent.waiting, params: event))
             queue[index].sendEvent(frame)
@@ -832,7 +841,7 @@ public actor BudgetCoordinator {
                 try? await clock.sleep(until: due)
                 continue
             }
-            await refreshAndSchedule(notifyDueWaiters: true)
+            await refreshAndSchedule()
         }
         if timerGeneration == generation {
             timerTask = nil
@@ -851,11 +860,15 @@ public actor BudgetCoordinator {
     }
 
     private func secondSampleIfRatesAreMissing(after first: Observation) async -> Observation {
-        let ratesCanFollow = first.signals.swapMbPerSecond == nil && first.sample.swapTrafficBytes != nil
+        let ratesCanFollow = !first.signals.hasRates && first.sample.swapTrafficBytes != nil
         guard ratesCanFollow, !leases.isEmpty else { return first }
 
-        let due = (lastSampleAt ?? .now).advanced(by: probes.cadence.statusReuse)
-        try? await ContinuousClock().sleep(until: due)
+        let due = (lastSampleAt ?? .now).advanced(by: .seconds(BudgetPolicy.minRateGapSeconds))
+        do {
+            try await ContinuousClock().sleep(until: due)
+        } catch {
+            return first
+        }
         guard !stopped else { return first }
 
         return await sample()
@@ -865,10 +878,12 @@ public actor BudgetCoordinator {
         if let observation, let lastSampleAt,
             lastSampleAt.duration(to: .now) < probes.cadence.statusReuse
         {
+            await sendDueWaitLines()
             return observation
         }
         let taken = await sample()
         scheduleSynchronously()
+        await sendDueWaitLines()
         return taken
     }
 
@@ -928,17 +943,29 @@ public actor BudgetCoordinator {
             }
         }
 
-        let signals = BudgetPolicy.signals(previous: observation?.sample, current: sample)
+        let signals: BudgetSignals
+        let newReadings: BudgetSignals
+        if let rateBase, let carried = observation?.signals,
+            case let gapSeconds = sample.at.timeIntervalSince(rateBase.at),
+            gapSeconds >= 0, gapSeconds < BudgetPolicy.minRateGapSeconds
+        {
+            signals = carried
+            newReadings = BudgetSignals()
+        } else {
+            signals = BudgetPolicy.signals(previous: rateBase, current: sample)
+            newReadings = signals
+            rateBase = sample
+        }
         let current = Observation(
             cpuLatch: (observation?.cpuLatch ?? .initial).advanced(
-                cpuIdlePercent: signals.cpuIdlePercent, at: sample.at),
+                cpuIdlePercent: newReadings.cpuIdlePercent, at: sample.at),
             criticalLatch: (observation?.criticalLatch ?? .initial).advanced(
-                pressureLevel: sample.pressureLevel, swapMbPerSecond: signals.swapMbPerSecond, at: sample.at),
+                pressureLevel: sample.pressureLevel, swapMbPerSecond: newReadings.swapMbPerSecond, at: sample.at),
             devServerMb: devReadings.values.reduce(0, +),
             sample: sample,
             signals: signals,
             swapLatch: (observation?.swapLatch ?? .initial).advanced(
-                swapMbPerSecond: signals.swapMbPerSecond, at: sample.at))
+                swapMbPerSecond: newReadings.swapMbPerSecond, at: sample.at))
         observation = current
         return current
     }

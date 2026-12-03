@@ -116,18 +116,35 @@ private let mb = 1_048_576 as UInt64
         #expect(BudgetPolicy.signals(previous: nil, current: sample(10, ticks: ticks, swapMb: 5)) == BudgetSignals())
         #expect(
             BudgetPolicy.signals(previous: sample(0), current: sample(1, ticks: ticks, swapMb: 5))
-                == BudgetSignals())
+                == BudgetSignals(hasRates: true))
         #expect(
             BudgetPolicy.signals(previous: sample(0, ticks: ticks, swapMb: 5), current: sample(1))
-                == BudgetSignals())
+                == BudgetSignals(hasRates: true))
         #expect(
             BudgetPolicy.signals(
                 previous: sample(10, ticks: ticks, swapMb: 50), current: sample(11, ticks: ticks, swapMb: 40))
-                == BudgetSignals())
+                == BudgetSignals(hasRates: true))
         #expect(
             BudgetPolicy.signals(
                 previous: sample(10, ticks: ticks, swapMb: 50), current: sample(10, ticks: ticks, swapMb: 60))
                 == BudgetSignals())
+    }
+
+    @Test func ratesAreAbsentWhenTheSamplesAreCloserThanTheMinimumRateGap() {
+        let before = BudgetCpuTicks(idle: 100, nice: 0, system: 50, user: 50)
+        let after = BudgetCpuTicks(idle: 200, nice: 0, system: 100, user: 100)
+        let previous = sample(0, ticks: before, swapMb: 100)
+
+        #expect(BudgetPolicy.minRateGapSeconds == 1)
+        #expect(
+            BudgetPolicy.signals(previous: previous, current: sample(0.05, ticks: after, swapMb: 103))
+                == BudgetSignals())
+        #expect(
+            BudgetPolicy.signals(previous: previous, current: sample(0.999, ticks: after, swapMb: 150))
+                == BudgetSignals())
+        #expect(
+            BudgetPolicy.signals(previous: previous, current: sample(1, ticks: after, swapMb: 150))
+                == BudgetSignals(cpuIdlePercent: 50.0, hasRates: true, swapMbPerSecond: 50.0))
     }
 
     @Test func ratesAreAbsentWhenTheSamplesAreFurtherApartThanTheRateGap() {
@@ -138,10 +155,10 @@ private let mb = 1_048_576 as UInt64
         #expect(BudgetPolicy.maxRateGapSeconds == 12)
         #expect(
             BudgetPolicy.signals(previous: previous, current: sample(5, ticks: after, swapMb: 150))
-                == BudgetSignals(cpuIdlePercent: 50.0, swapMbPerSecond: 10.0))
+                == BudgetSignals(cpuIdlePercent: 50.0, hasRates: true, swapMbPerSecond: 10.0))
         #expect(
             BudgetPolicy.signals(previous: previous, current: sample(12, ticks: after, swapMb: 220))
-                == BudgetSignals(cpuIdlePercent: 50.0, swapMbPerSecond: 10.0))
+                == BudgetSignals(cpuIdlePercent: 50.0, hasRates: true, swapMbPerSecond: 10.0))
         #expect(
             BudgetPolicy.signals(previous: previous, current: sample(13, ticks: after, swapMb: 130))
                 == BudgetSignals())
@@ -234,53 +251,88 @@ private let mb = 1_048_576 as UInt64
 
     @Test func cpuLatchTurnsOnOnceIdleStaysAboveTheThresholdForTheSpareWindow() {
         let first = BudgetCpuLatch.initial.advanced(cpuIdlePercent: 30, at: at(0))
-        #expect(first == BudgetCpuLatch(aboveSince: at(0), isSpare: false))
+        #expect(first == BudgetCpuLatch(aboveSince: at(0), isSpare: false, lastReadingAt: at(0)))
 
-        let later = first.advanced(cpuIdlePercent: 40, at: at(29.9))
-        #expect(later == first)
+        let later = first.advanced(cpuIdlePercent: 40, at: at(10))
+            .advanced(cpuIdlePercent: 40, at: at(20))
+            .advanced(cpuIdlePercent: 40, at: at(29.9))
+        #expect(later == BudgetCpuLatch(aboveSince: at(0), isSpare: false, lastReadingAt: at(29.9)))
 
         let spare = later.advanced(cpuIdlePercent: 40, at: at(30))
-        #expect(spare == BudgetCpuLatch(aboveSince: at(0), isSpare: true))
-        #expect(spare.advanced(cpuIdlePercent: 90, at: at(500)) == spare)
+        #expect(spare == BudgetCpuLatch(aboveSince: at(0), isSpare: true, lastReadingAt: at(30)))
+        #expect(
+            spare.advanced(cpuIdlePercent: 90, at: at(40))
+                == BudgetCpuLatch(aboveSince: at(0), isSpare: true, lastReadingAt: at(40)))
     }
 
     @Test func cpuLatchTurnsOffAtTheFirstSampleAtOrBelowTheThreshold() {
-        let spare = BudgetCpuLatch(aboveSince: at(0), isSpare: true)
+        let spare = BudgetCpuLatch(aboveSince: at(0), isSpare: true, lastReadingAt: at(30))
         #expect(spare.advanced(cpuIdlePercent: 25.0, at: at(31)) == .initial)
-        #expect(spare.advanced(cpuIdlePercent: 25.1, at: at(31)) == spare)
+        #expect(
+            spare.advanced(cpuIdlePercent: 25.1, at: at(31))
+                == BudgetCpuLatch(aboveSince: at(0), isSpare: true, lastReadingAt: at(31)))
     }
 
     @Test func aDipBelowTheThresholdRestartsTheSpareWindow() {
         var latch = BudgetCpuLatch.initial.advanced(cpuIdlePercent: 30, at: at(0))
-        latch = latch.advanced(cpuIdlePercent: 25, at: at(20))
+        latch = latch.advanced(cpuIdlePercent: 25, at: at(10))
         #expect(latch == .initial)
 
-        latch = latch.advanced(cpuIdlePercent: 30, at: at(21))
-        #expect(latch == BudgetCpuLatch(aboveSince: at(21), isSpare: false))
-        #expect(latch.advanced(cpuIdlePercent: 30, at: at(50.9)).isSpare == false)
-        #expect(latch.advanced(cpuIdlePercent: 30, at: at(51)).isSpare)
+        latch = latch.advanced(cpuIdlePercent: 30, at: at(11))
+        #expect(latch == BudgetCpuLatch(aboveSince: at(11), isSpare: false, lastReadingAt: at(11)))
+        for reading in [21.0, 31.0, 40.9] {
+            latch = latch.advanced(cpuIdlePercent: 30, at: at(reading))
+            #expect(!latch.isSpare)
+        }
+        #expect(latch.advanced(cpuIdlePercent: 30, at: at(41)).isSpare)
     }
 
     @Test func cpuLatchLeavesItsStateAloneForASampleWithNoReading() {
         #expect(BudgetCpuLatch.initial.advanced(cpuIdlePercent: nil, at: at(0)) == .initial)
 
-        let counting = BudgetCpuLatch(aboveSince: at(0), isSpare: false)
+        let counting = BudgetCpuLatch(aboveSince: at(0), isSpare: false, lastReadingAt: at(25))
         #expect(counting.advanced(cpuIdlePercent: nil, at: at(40)) == counting)
-        #expect(counting.advanced(cpuIdlePercent: nil, at: at(20)).advanced(cpuIdlePercent: 30, at: at(30)).isSpare)
+        #expect(counting.advanced(cpuIdlePercent: nil, at: at(30)).advanced(cpuIdlePercent: 30, at: at(30)).isSpare)
 
-        let spare = BudgetCpuLatch(aboveSince: at(0), isSpare: true)
+        let spare = BudgetCpuLatch(aboveSince: at(0), isSpare: true, lastReadingAt: at(25))
         #expect(spare.advanced(cpuIdlePercent: nil, at: at(40)) == spare)
     }
 
-    @Test func cpuLatchReadsTimestampsSoIrregularSpacingChangesNothing() {
-        let first = BudgetCpuLatch.initial.advanced(cpuIdlePercent: 30, at: at(0))
-        #expect(first.advanced(cpuIdlePercent: 30, at: at(100)).isSpare)
-
-        var rapid = first
-        for step in 1...59 {
+    @Test func cpuLatchCountsTheTimeBetweenReadingsNotTheirNumber() {
+        var rapid = BudgetCpuLatch.initial
+        for step in 0...59 {
             rapid = rapid.advanced(cpuIdlePercent: 30, at: at(Double(step) * 0.5))
         }
-        #expect(rapid == first)
+        #expect(!rapid.isSpare)
+
+        var sparse = BudgetCpuLatch.initial
+        for reading in [0.0, 10, 20, 30] {
+            sparse = sparse.advanced(cpuIdlePercent: 30, at: at(reading))
+        }
+        #expect(sparse.isSpare)
+    }
+
+    @Test func aReadingAfterAGapPastTheRateGapRestartsTheSpareCount() {
+        var edge = BudgetCpuLatch.initial
+        for reading in [0.0, 12, 24, 36] {
+            edge = edge.advanced(cpuIdlePercent: 30, at: at(reading))
+        }
+        #expect(edge.isSpare)
+
+        var latch = BudgetCpuLatch.initial.advanced(cpuIdlePercent: 30, at: at(0))
+            .advanced(cpuIdlePercent: 30, at: at(12))
+        latch = latch.advanced(cpuIdlePercent: 30, at: at(24.5))
+        #expect(latch == BudgetCpuLatch(aboveSince: at(24.5), isSpare: false, lastReadingAt: at(24.5)))
+        for reading in [34.5, 44.5] {
+            latch = latch.advanced(cpuIdlePercent: 30, at: at(reading))
+            #expect(!latch.isSpare)
+        }
+        #expect(latch.advanced(cpuIdlePercent: 30, at: at(54.5)).isSpare)
+
+        let spare = BudgetCpuLatch(aboveSince: at(0), isSpare: true, lastReadingAt: at(30))
+        #expect(
+            spare.advanced(cpuIdlePercent: 30, at: at(500))
+                == BudgetCpuLatch(aboveSince: at(500), isSpare: true, lastReadingAt: at(500)))
     }
 
     @Test func warmupWaitsWhileReadingsStayUnderTheLanesFloor() {
@@ -549,7 +601,7 @@ private let mb = 1_048_576 as UInt64
             criticalLatch: .initial,
             room: room,
             sample: sample,
-            signals: BudgetSignals(cpuIdlePercent: 80, swapMbPerSecond: 4),
+            signals: BudgetSignals(cpuIdlePercent: 80, hasRates: true, swapMbPerSecond: 4),
             swapLatch: .initial)
         #expect(
             calm
@@ -567,7 +619,7 @@ private let mb = 1_048_576 as UInt64
             criticalLatch: BudgetCriticalLatch(heldUntil: at(10), pressureLevel: 4, swapMbPerSecond: 200),
             room: room,
             sample: BudgetMachineSample(at: t0, physicalMb: 32_768, pressureLevel: 4),
-            signals: BudgetSignals(cpuIdlePercent: 10, swapMbPerSecond: 200),
+            signals: BudgetSignals(cpuIdlePercent: 10, hasRates: true, swapMbPerSecond: 200),
             swapLatch: BudgetSwapLatch(isOn: true, lastOverAt: t0))
         #expect(
             strained
@@ -767,6 +819,34 @@ private let mb = 1_048_576 as UInt64
             queue: [waiter("w", .fast)],
             signals: BudgetSchedulerSignals(roomMb: 0))
         #expect(result.admissions.isEmpty)
+    }
+
+    @Test func aPassOnASampleWithNoRatesAdmitsOnlyTheLoneRun() {
+        let unrated = BudgetSchedulerSignals(hasRates: false, roomMb: 50_000)
+        let queue = [waiter("a", .fast), waiter("b", .fast), waiter("c", .default)]
+
+        let lone = run(liveLeaseCount: 0, queue: queue, signals: unrated)
+        #expect(lone.admissions == [BudgetAdmission(lane: .fast, waiterId: "a")])
+        #expect(
+            lone.waiting == [
+                "b": BudgetWaitReason(reason: .turn),
+                "c": BudgetWaitReason(reason: .turn),
+            ])
+
+        let live = run(liveLeaseCount: 1, queue: queue, signals: unrated)
+        #expect(live.admissions.isEmpty)
+        #expect(live.waiting.keys.sorted() == ["a", "b", "c"])
+        #expect(live.waiting.values.allSatisfy { $0 == BudgetWaitReason(reason: .turn) })
+
+        let rated = run(liveLeaseCount: 1, queue: queue, signals: BudgetSchedulerSignals(roomMb: 50_000))
+        #expect(rated.admissions.map(\.waiterId) == ["a", "b", "c"])
+    }
+
+    @Test func aClosedGateStillNamesItselfOnASampleWithNoRates() {
+        let unrated = BudgetSchedulerSignals(hasRates: false, roomMb: 100)
+        let result = run(liveLeaseCount: 1, queue: [waiter("a", .default)], signals: unrated)
+        #expect(result.admissions.isEmpty)
+        #expect(result.waiting["a"] == BudgetWaitReason(reason: .room, roomMb: 100))
     }
 
     @Test func aDefaultHeadWaitingTheAgingWindowGoesBeforeFast() {
