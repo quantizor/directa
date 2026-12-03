@@ -166,6 +166,7 @@ Method
 - A probe, gate, or script fails loudly: an empty, missing, or unreadable input is an error, never a pass.
 - After deleting or moving code, run make dead-code and also search for what it cannot see: a doc, CI step, comment, or map line whose subject is gone.
 - Before calling work done: hunt the input that breaks it, run make test and scripts/smoke.sh, and separate what you observed (file:line, command output) from what you inferred.
+- A change to the daemon, CLI, or app that passes those gates is installed (make install) and watched in live use against the goal it was built for (budget.log, events.log, telemetry.log, directa status and budget status, scripts/idle-cpu.sh); iterate on what the live record shows, and report the observed effect, never the expected one.
 
 Aesthetic and UX
 - Quiet instrument panel: monochrome SF Symbols glyph, tally-light status dots (subtle breathing animation on starting), dense but calm typography, no chrome. State changes register visibly but never shout.
