@@ -159,6 +159,7 @@ do {
     _ = try AtomicFile.load(RegistryFile.self, from: paths.registryFile)
     _ = try AtomicFile.load(StateFile.self, from: paths.stateFile)
     _ = try AtomicFile.load(LocksFile.self, from: paths.locksFile)
+    _ = try AtomicFile.load(BudgetConfigFile.self, from: paths.budgetConfigFile)
 } catch {
     FileHandle.standardError.write(
         Data(

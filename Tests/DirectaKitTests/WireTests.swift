@@ -875,4 +875,73 @@ import Testing
         #expect(AtomicFile.tempFilePid("registry.json.corrupt-2025-07-18T19-46-40.000Z") == nil)
         #expect(AtomicFile.tempFilePid(".registry.json.tmp-not-a-pid-abc") == nil)
     }
+
+    @Test func budgetWireSchemasGoldenAndRefusals() throws {
+        let t0 = Date(timeIntervalSince1970: 1_752_868_000.000)
+        let acquire = BudgetAcquireParams(
+            checkout: "/Users/me/code/app",
+            kind: "test",
+            label: "pnpm test",
+            memoryMb: 6_000,
+            pid: 4_242,
+            scale: BudgetWorkerScale(extraMb: 1_200, maxWorkers: 6, minWorkers: 2))
+        let acquireJson = String(decoding: try JSONCoding.encoder().encode(acquire), as: UTF8.self)
+        #expect(
+            acquireJson
+                == #"{"checkout":"/Users/me/code/app","kind":"test","label":"pnpm test","memoryMb":6000,"pid":4242,"scale":{"extraMb":1200,"maxWorkers":6,"minWorkers":2}}"#
+        )
+
+        let result = BudgetAcquireResult(
+            backfill: false, budgetMb: 24_576, leaseId: "lease-1", memoryMb: 7_200, workers: 3)
+        let resultJson = String(decoding: try JSONCoding.encoder().encode(result), as: UTF8.self)
+        #expect(
+            resultJson
+                == #"{"backfill":false,"budgetMb":24576,"leaseId":"lease-1","memoryMb":7200,"workers":3}"#
+        )
+
+        let status = BudgetStatusResult(
+            budgetMb: 23_000,
+            devServerRssMb: 1_576,
+            freeDiskMb: 85_000,
+            freeMb: 17_000,
+            leasedMb: 6_000,
+            leases: [
+                BudgetLeaseInfo(
+                    backfill: false,
+                    checkout: "/Users/me/code/app",
+                    kind: "test",
+                    label: "pnpm test",
+                    leaseId: "lease-1",
+                    memoryMb: 6_000,
+                    pid: 4_242,
+                    startedAt: t0,
+                    workers: 3)
+            ],
+            levelPercent: 62,
+            physicalMemoryMb: 32_768,
+            queue: [],
+            usableCores: 9,
+            usablePercent: 75)
+        let statusJson = String(decoding: try JSONCoding.encoder().encode(status), as: UTF8.self)
+        #expect(
+            statusJson
+                == #"{"budgetMb":23000,"devServerRssMb":1576,"freeDiskMb":85000,"freeMb":17000,"leasedMb":6000,"leases":[{"backfill":false,"checkout":"/Users/me/code/app","kind":"test","label":"pnpm test","leaseId":"lease-1","memoryMb":6000,"pid":4242,"startedAt":"2025-07-18T19:46:40.000Z","workers":3}],"levelPercent":62,"physicalMemoryMb":32768,"queue":[],"usableCores":9,"usablePercent":75}"#
+        )
+
+        // Untrusted input validation
+        #expect(
+            BudgetAcquireParams(
+                checkout: "/tmp", kind: "test", label: "x", memoryMb: 1_000, pid: Int(Int32.max) + 1
+            ).refusal()?.code == .usage)
+        #expect(
+            BudgetAcquireParams(
+                checkout: "/tmp", kind: "test", label: "x", memoryMb: 0, pid: 10
+            ).refusal()?.code == .usage)
+        #expect(
+            BudgetWorkerScale(extraMb: 0, maxWorkers: 4, minWorkers: 2).refusal()?.code == .usage)
+        #expect(BudgetConfigureParams(usablePercent: 5).refusal()?.code == .usage)
+        #expect(BudgetConfigureParams(usablePercent: 96).refusal()?.code == .usage)
+        #expect(BudgetConfigureParams(usablePercent: 75).refusal() == nil)
+        #expect(BudgetConfigureParams(usablePercent: nil).refusal() == nil)
+    }
 }

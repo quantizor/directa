@@ -31,6 +31,12 @@ public enum AgentContext {
         it can never end the fence early. */
     public static let defangedClosingTag = "<\u{200B}/directa-servers>"
 
+    /** Machine-wide budget directive injected at session start across every
+        repo whenever `ddirecta` is reachable, even when the repo has no
+        `devservers.json` or is untrusted. Contains zero project-supplied text. */
+    public static let budgetDirective =
+        "Machine budget: wrap heavy local runs (tests, typecheck, builds) with `directa budget run --mb <N> -- <cmd>` (check `directa budget status --json`) so parallel sessions share this Mac's RAM and CPU."
+
     /** Which agent harness is asking, so the monitor-tool line names a tool
         that harness actually has (Claude Code's Monitor, Grok Build's
         monitor); only `.claude` and `.grok` get that line. Every other
@@ -55,11 +61,14 @@ public enum AgentContext {
         return flattened.count > 200 ? String(flattened.prefix(200)) + "…" : flattened
     }
 
-    /** Nil when there is nothing to say: an untrusted project (the hook advertises
-        only trusted ones) or no registered servers. Otherwise the fenced block,
+    /** Minimal machine-wide budget block for an untrusted project or one with
+        no registered servers (never leaking untrusted server names/ports); full
+        server block plus budget directive for trusted projects with servers,
         truncated to `maxLength` with the closing tag preserved. */
     public static func render(list: ServerListResult, harness: Harness) -> String? {
-        guard list.trusted == true, !list.servers.isEmpty else { return nil }
+        guard list.trusted == true, !list.servers.isEmpty else {
+            return "\(openingTag)\n\(budgetDirective)\n\(closingTag)"
+        }
         /** Bad-state servers lead: the block is length-capped and truncates from
             the end, so the servers an agent must act on cannot sit behind the
             healthy ones. Alphabetical within each group for a stable read. */
@@ -71,6 +80,7 @@ public enum AgentContext {
         var lines: [String] = [openingTag]
         lines.append(
             "This project's dev servers are managed by directa (daemon-supervised; they and their logs survive session compaction and restarts). Prefer directa over launching servers directly.")
+        lines.append(budgetDirective)
         /** Placed right after the intro, ahead of every per-server bullet, so
             it survives the length cap even in a many-server project where the
             bullets themselves get truncated from the end. Names the first

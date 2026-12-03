@@ -133,6 +133,15 @@ public struct WireError: Codable, Equatable, Error, Sendable {
     public func isUnknownMethod(_ method: WireMethod) -> Bool {
         code == .usage && message == Self.unknownMethodMessage(method.rawValue)
     }
+
+    /** Exact message `DaemonClient` emits when a socket read hits `SO_RCVTIMEO`
+        (`EAGAIN`/`EWOULDBLOCK`), so callers can tell a wedged-daemon timeout
+        apart from a peer EOF (daemon restart) without substring guessing. */
+    public static let readTimeoutMessage = "the daemon did not answer in time; it may be wedged"
+
+    public var isReadTimeout: Bool {
+        code == .daemonUnreachable && message == Self.readTimeoutMessage
+    }
 }
 
 /** Without this, `localizedDescription` renders a WireError as "The operation
@@ -257,6 +266,10 @@ public struct AwaitChangeResult: Codable, Equatable, Sendable {
 
 /** Method names; string-typed on the wire, enum-checked in code. */
 public enum WireMethod: String, CaseIterable, Sendable {
+    case budgetAcquire = "budget.acquire"
+    case budgetConfigure = "budget.configure"
+    case budgetRelease = "budget.release"
+    case budgetStatus = "budget.status"
     case daemonInfo = "daemon.info"
     case daemonShutdown = "daemon.shutdown"
     case eventsQuery = "events.query"
@@ -1033,6 +1046,311 @@ public struct EventsQueryResult: Codable, Equatable, Sendable {
 
     public init(events: [EventRecord]) {
         self.events = events
+    }
+}
+
+// MARK: - Machine budget payloads
+
+public enum BudgetWireEvent {
+    public static let waiting = "budget.waiting"
+}
+
+public struct BudgetWorkerScale: Codable, Equatable, Sendable {
+    public var extraMb: Int
+    public var maxWorkers: Int
+    public var minWorkers: Int
+
+    public init(extraMb: Int, maxWorkers: Int, minWorkers: Int) {
+        self.extraMb = extraMb
+        self.maxWorkers = maxWorkers
+        self.minWorkers = minWorkers
+    }
+
+    public func refusal() -> WireError? {
+        guard minWorkers >= 1, minWorkers <= BudgetPolicy.maxWorkers else {
+            return WireError(
+                code: .usage,
+                message: "workers-min must be between 1 and \(BudgetPolicy.maxWorkers), got \(minWorkers)")
+        }
+        guard maxWorkers >= minWorkers, maxWorkers <= BudgetPolicy.maxWorkers else {
+            return WireError(
+                code: .usage,
+                message: "workers-max must be between \(minWorkers) and \(BudgetPolicy.maxWorkers), got \(maxWorkers)")
+        }
+        guard extraMb >= 0, extraMb <= BudgetPolicy.maxMemoryMb else {
+            return WireError(
+                code: .usage,
+                message: "extra-mb must be between 0 and \(BudgetPolicy.maxMemoryMb), got \(extraMb)")
+        }
+        if maxWorkers > minWorkers, extraMb <= 0 {
+            return WireError(
+                code: .usage,
+                message: "extra-mb must be greater than 0 when workers-max (\(maxWorkers)) exceeds workers-min (\(minWorkers))")
+        }
+        return nil
+    }
+}
+
+public struct BudgetAcquireParams: Codable, Equatable, Sendable {
+    public var checkout: String
+    public var kind: String
+    public var label: String
+    public var memoryMb: Int
+    public var pid: Int
+    public var scale: BudgetWorkerScale?
+
+    public init(
+        checkout: String,
+        kind: String,
+        label: String,
+        memoryMb: Int,
+        pid: Int,
+        scale: BudgetWorkerScale? = nil
+    ) {
+        self.checkout = checkout
+        self.kind = kind
+        self.label = label
+        self.memoryMb = memoryMb
+        self.pid = pid
+        self.scale = scale
+    }
+
+    public func refusal() -> WireError? {
+        guard memoryMb >= 1, memoryMb <= BudgetPolicy.maxMemoryMb else {
+            return WireError(
+                code: .usage,
+                message: "memoryMb must be between 1 and \(BudgetPolicy.maxMemoryMb), got \(memoryMb)")
+        }
+        guard pid >= 1, pid <= Int(Int32.max) else {
+            return WireError(
+                code: .usage,
+                message: "pid must be between 1 and \(Int32.max), got \(pid)")
+        }
+        guard !kind.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return WireError(code: .usage, message: "kind must not be empty")
+        }
+        guard !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return WireError(code: .usage, message: "label must not be empty")
+        }
+        if let scale, let error = scale.refusal() {
+            return error
+        }
+        return nil
+    }
+}
+
+public struct BudgetAcquireResult: Codable, Equatable, Sendable {
+    public var backfill: Bool
+    public var budgetMb: Int
+    public var joinedAncestorPid: Int?
+    public var leaseId: String
+    public var memoryMb: Int
+    public var workers: Int?
+
+    public init(
+        backfill: Bool,
+        budgetMb: Int,
+        joinedAncestorPid: Int? = nil,
+        leaseId: String,
+        memoryMb: Int,
+        workers: Int? = nil
+    ) {
+        self.backfill = backfill
+        self.budgetMb = budgetMb
+        self.joinedAncestorPid = joinedAncestorPid
+        self.leaseId = leaseId
+        self.memoryMb = memoryMb
+        self.workers = workers
+    }
+}
+
+public struct BudgetReleaseParams: Codable, Equatable, Sendable {
+    public var leaseId: String
+
+    public init(leaseId: String) {
+        self.leaseId = leaseId
+    }
+}
+
+public struct BudgetConfigureParams: Codable, Equatable, Sendable {
+    /** Target usable RAM and CPU share (10..95), or nil to reset to default (75). */
+    public var usablePercent: Int?
+
+    public init(usablePercent: Int? = nil) {
+        self.usablePercent = usablePercent
+    }
+
+    public func refusal() -> WireError? {
+        guard let usablePercent else { return nil }
+        guard usablePercent >= BudgetPolicy.minUsablePercent,
+            usablePercent <= BudgetPolicy.maxUsablePercent
+        else {
+            return WireError(
+                code: .usage,
+                hint: "run: directa budget set --percent 75",
+                message: "usablePercent must be between \(BudgetPolicy.minUsablePercent) and \(BudgetPolicy.maxUsablePercent), got \(usablePercent)")
+        }
+        return nil
+    }
+}
+
+public enum BudgetWaitReasonKind: String, Codable, Equatable, Sendable {
+    case diskLow = "disk-low"
+    case levelCritical = "level-critical"
+    case levelLow = "level-low"
+    case room
+    case turn
+}
+
+public struct BudgetWaitReason: Codable, Equatable, Sendable {
+    public var budgetMb: Int?
+    public var freeDiskMb: Int?
+    public var levelPercent: Int?
+    public var liveMb: Int?
+    public var reason: BudgetWaitReasonKind
+
+    public init(
+        budgetMb: Int? = nil,
+        freeDiskMb: Int? = nil,
+        levelPercent: Int? = nil,
+        liveMb: Int? = nil,
+        reason: BudgetWaitReasonKind
+    ) {
+        self.budgetMb = budgetMb
+        self.freeDiskMb = freeDiskMb
+        self.levelPercent = levelPercent
+        self.liveMb = liveMb
+        self.reason = reason
+    }
+}
+
+public struct BudgetLeaseInfo: Codable, Equatable, Sendable {
+    public var backfill: Bool
+    public var checkout: String
+    public var kind: String
+    public var label: String
+    public var leaseId: String
+    public var memoryMb: Int
+    public var pid: Int
+    public var startedAt: Date
+    public var workers: Int?
+
+    public init(
+        backfill: Bool,
+        checkout: String,
+        kind: String,
+        label: String,
+        leaseId: String,
+        memoryMb: Int,
+        pid: Int,
+        startedAt: Date,
+        workers: Int? = nil
+    ) {
+        self.backfill = backfill
+        self.checkout = checkout
+        self.kind = kind
+        self.label = label
+        self.leaseId = leaseId
+        self.memoryMb = memoryMb
+        self.pid = pid
+        self.startedAt = startedAt
+        self.workers = workers
+    }
+}
+
+public struct BudgetWaiterInfo: Codable, Equatable, Sendable {
+    public var checkout: String
+    public var kind: String
+    public var label: String
+    public var memoryMb: Int
+    public var pid: Int
+    public var queuedAt: Date
+    public var stopped: Bool?
+    public var waiterId: String
+
+    public init(
+        checkout: String,
+        kind: String,
+        label: String,
+        memoryMb: Int,
+        pid: Int,
+        queuedAt: Date,
+        stopped: Bool? = nil,
+        waiterId: String
+    ) {
+        self.checkout = checkout
+        self.kind = kind
+        self.label = label
+        self.memoryMb = memoryMb
+        self.pid = pid
+        self.queuedAt = queuedAt
+        self.stopped = stopped
+        self.waiterId = waiterId
+    }
+}
+
+public struct BudgetWaitingEvent: Codable, Equatable, Sendable {
+    public var head: BudgetWaiterInfo?
+    public var leases: [BudgetLeaseInfo]
+    public var memoryMb: Int
+    public var now: Date
+    public var why: BudgetWaitReason
+
+    public init(
+        head: BudgetWaiterInfo? = nil,
+        leases: [BudgetLeaseInfo],
+        memoryMb: Int,
+        now: Date,
+        why: BudgetWaitReason
+    ) {
+        self.head = head
+        self.leases = leases
+        self.memoryMb = memoryMb
+        self.now = now
+        self.why = why
+    }
+}
+
+public struct BudgetStatusResult: Codable, Equatable, Sendable {
+    public var budgetMb: Int
+    public var budgetOverrideMb: Int?
+    public var devServerRssMb: Int
+    public var freeDiskMb: Int?
+    public var freeMb: Int
+    public var leasedMb: Int
+    public var leases: [BudgetLeaseInfo]
+    public var levelPercent: Int?
+    public var physicalMemoryMb: Int
+    public var queue: [BudgetWaiterInfo]
+    public var usableCores: Int
+    public var usablePercent: Int
+
+    public init(
+        budgetMb: Int,
+        budgetOverrideMb: Int? = nil,
+        devServerRssMb: Int,
+        freeDiskMb: Int? = nil,
+        freeMb: Int,
+        leasedMb: Int,
+        leases: [BudgetLeaseInfo],
+        levelPercent: Int? = nil,
+        physicalMemoryMb: Int,
+        queue: [BudgetWaiterInfo],
+        usableCores: Int,
+        usablePercent: Int
+    ) {
+        self.budgetMb = budgetMb
+        self.budgetOverrideMb = budgetOverrideMb
+        self.devServerRssMb = devServerRssMb
+        self.freeDiskMb = freeDiskMb
+        self.freeMb = freeMb
+        self.leasedMb = leasedMb
+        self.leases = leases
+        self.levelPercent = levelPercent
+        self.physicalMemoryMb = physicalMemoryMb
+        self.queue = queue
+        self.usableCores = usableCores
+        self.usablePercent = usablePercent
     }
 }
 

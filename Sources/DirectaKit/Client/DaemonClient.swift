@@ -34,7 +34,7 @@ public actor DaemonClient {
     }
 
     deinit {
-        if fd >= 0 { close(fd) }
+        if fd >= 0 { Darwin.close(fd) }
     }
 
     /** Connects and consumes the hello frame, enforcing protocol compatibility. */
@@ -54,7 +54,7 @@ public actor DaemonClient {
         addr.sun_family = sa_family_t(AF_UNIX)
         let pathBytes = Array(socketPath.utf8)
         guard DirectaPaths.fitsSunPath(socketPath) else {
-            close(sock)
+            Darwin.close(sock)
             throw WireError(code: .daemonUnreachable, message: DirectaPaths.sunPathLimitMessage(socketPath))
         }
         withUnsafeMutableBytes(of: &addr.sun_path) { raw in
@@ -68,7 +68,7 @@ public actor DaemonClient {
         }
         guard result == 0 else {
             let err = errno
-            close(sock)
+            Darwin.close(sock)
             throw WireError(
                 code: .daemonUnreachable,
                 hint: "run: directa daemon status",
@@ -76,6 +76,11 @@ public actor DaemonClient {
             )
         }
         fd = sock
+        /** Keep the socket owned strictly by this client process: a child
+            spawned by `directa budget run` must never inherit the daemon fd,
+            otherwise SIGKILLing the wrapper would leave the lease open while
+            the child survived. */
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         /** A write to a daemon that died mid-connection must fail with EPIPE
             (which disconnects, so the next request reconnects), not raise
             SIGPIPE, whose default action kills a CLI or app process that
@@ -114,11 +119,17 @@ public actor DaemonClient {
         }
     }
 
+    /** Explicitly closes the underlying socket, releasing any connection-bound
+        daemon state (such as a machine budget lease). */
+    public func close() {
+        disconnect()
+    }
+
     /** Back to the state a freshly constructed client is in. The buffered bytes
         matter as much as the fd: half a frame left over from a failed handshake
         would be read as the head of the next connection's hello. */
     private func disconnect() {
-        if fd >= 0 { close(fd) }
+        if fd >= 0 { Darwin.close(fd) }
         buffer = NDJSONBuffer()
         fd = -1
         hello = nil
@@ -164,13 +175,34 @@ public actor DaemonClient {
         operationTimeoutSeconds: Double? = nil,
         responseTimeoutSeconds: Double? = nil
     ) throws -> R {
-        /** A long operation widens only the wait for its answer; the hello
-            that precedes it is always a prompt reply. */
-        try connect(responseTimeoutSeconds: responseTimeoutSeconds ?? Self.defaultResponseTimeout)
-        setResponseTimeout(
+        let effectiveReadTimeout =
             responseTimeoutSeconds
-                ?? operationTimeoutSeconds.map { max(Self.defaultResponseTimeout, $0 * 2 + 60) }
-                ?? Self.defaultResponseTimeout)
+            ?? operationTimeoutSeconds.map { max(Self.defaultResponseTimeout, $0 * 2 + 60) }
+            ?? Self.defaultResponseTimeout
+        return try requestWithEvents(
+            method,
+            params: params,
+            expecting: expecting,
+            connectTimeoutSeconds: responseTimeoutSeconds ?? Self.defaultResponseTimeout,
+            readTimeoutSeconds: effectiveReadTimeout,
+            onEvent: { _, _ in })
+    }
+
+    /** Sends one request and delivers any interleaved server-push `WireEvent`
+        frames to `onEvent` until the correlated response arrives. Each event
+        resets the socket read timeout, so a parked `budget.acquire` receiving
+        60-second `budget.waiting` pushes can wait indefinitely while still
+        detecting a wedged daemon within `readTimeoutSeconds`. */
+    public func requestWithEvents<P: Codable & Sendable, R: Codable & Sendable>(
+        _ method: WireMethod,
+        params: P,
+        expecting: R.Type,
+        connectTimeoutSeconds: Double? = nil,
+        readTimeoutSeconds: Double,
+        onEvent: @Sendable (String, Data) -> Void
+    ) throws -> R {
+        try connect(responseTimeoutSeconds: connectTimeoutSeconds ?? Self.defaultResponseTimeout)
+        setResponseTimeout(readTimeoutSeconds)
         defer { setResponseTimeout(Self.defaultResponseTimeout) }
         nextID += 1
         let id = "c\(nextID)"
@@ -178,8 +210,10 @@ public actor DaemonClient {
         try writeAll(line)
         while true {
             let frame = try readLine()
-            // Push frames can interleave with responses; skip anything without our id.
-            if (try? JSONCoding.decoder().decode(WireEventHead.self, from: frame)) != nil { continue }
+            if let eventHead = try? JSONCoding.decoder().decode(WireEventHead.self, from: frame) {
+                onEvent(eventHead.event, frame)
+                continue
+            }
             let head = try JSONCoding.decoder().decode(WireResponseHead.self, from: frame)
             guard head.id == id else { continue }
             if head.ok {
@@ -217,7 +251,7 @@ public actor DaemonClient {
                     throw WireError(
                         code: .daemonUnreachable,
                         hint: "run: directa daemon restart",
-                        message: "the daemon did not answer in time; it may be wedged")
+                        message: WireError.readTimeoutMessage)
                 }
                 throw WireError(code: .daemonUnreachable, message: "read failed: \(String(cString: strerror(err)))")
             }
