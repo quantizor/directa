@@ -34,15 +34,17 @@ public struct PersistedBudgetLease: Codable, Equatable, Sendable {
     public var holder: ProcessIdentity?
     public var lane: BudgetLane?
     public var lease: PersistedLeaseDetails
+    public var peakMb: Int?
     public var root: ProcessIdentity?
 
     public init(
         holder: ProcessIdentity?, lane: BudgetLane? = nil, lease: PersistedLeaseDetails,
-        root: ProcessIdentity? = nil
+        peakMb: Int? = nil, root: ProcessIdentity? = nil
     ) {
         self.holder = holder
         self.lane = lane
         self.lease = lease
+        self.peakMb = peakMb
         self.root = root
     }
 }
@@ -83,8 +85,15 @@ public actor BudgetCoordinator {
         var warming: Bool
         var warmupEnd: BudgetWarmupEnd?
         var warmupSeconds: Double?
+        let warmupStartedAt: Date
 
         var chargesPlaceholderOnly: Bool { record.root == nil }
+
+        var persisted: PersistedBudgetLease {
+            var row = record
+            row.peakMb = peakMb
+            return row
+        }
 
         var meter: BudgetLeaseMeter {
             BudgetLeaseMeter(
@@ -237,7 +246,11 @@ public actor BudgetCoordinator {
             let isUnmeasuredLease = row.lane != nil && row.root == nil
             let root = isUnmeasuredLease ? nil : row.root ?? holder
             let record = PersistedBudgetLease(holder: holder, lane: lane, lease: row.lease, root: root)
-            leases.append(LiveLease(lane: lane, record: record, warming: false))
+            let isMeasured = root != nil
+            leases.append(
+                LiveLease(
+                    lane: lane, peakMb: isMeasured ? row.peakMb : nil, record: record, warming: isMeasured,
+                    warmupStartedAt: probes.now()))
             armHolderWatch(leaseId: leaseId, pid: holder.pid)
 
             let holderOutlivedTheWatchArming = probes.processIdentity(holder.pid) == holder
@@ -580,7 +593,7 @@ public actor BudgetCoordinator {
     private func persistLeases() {
         guard !stopped else { return }
         do {
-            let data = try JSONCoding.encoder().encode(BudgetLeasesFile(leases: leases.map(\.record)))
+            let data = try JSONCoding.encoder().encode(BudgetLeasesFile(leases: leases.map(\.persisted)))
             try AtomicFile.write(data, to: leasesFile)
         } catch {
             DirectaLog.daemon.error("budget: failed to persist leases to \(leasesFile.path): \(error)")
@@ -675,7 +688,8 @@ public actor BudgetCoordinator {
                                 pid: leasePid,
                                 startedAt: now),
                             root: rootIdentity),
-                        warming: true))
+                        warming: true,
+                        warmupStartedAt: now))
                 var record = BudgetLogRecord(
                     checkout: waiter.checkout,
                     event: .admitted,
@@ -934,6 +948,7 @@ public actor BudgetCoordinator {
         }
         devServerReadings = devReadings
 
+        var warmupEnded = false
         for index in leases.indices where measuredLeaseIds.contains(leases[index].record.lease.leaseId) {
             let readingMb = leases[index].record.root.flatMap { root in
                 footprints.identities[root.pid] == root ? footprints.megabytes[root.pid] : 0
@@ -945,9 +960,12 @@ public actor BudgetCoordinator {
                     leases[index].readings.append(BudgetFootprintReading(at: sample.at, mb: readingMb))
                 }
             }
-            if leases[index].warming {
-                advanceWarmup(index: index, now: sample.at)
+            if leases[index].warming, advanceWarmup(index: index, now: sample.at) {
+                warmupEnded = true
             }
+        }
+        if warmupEnded {
+            persistLeases()
         }
 
         let signals: BudgetSignals
@@ -977,9 +995,9 @@ public actor BudgetCoordinator {
         return current
     }
 
-    private func advanceWarmup(index: Int, now: Date) {
+    private func advanceWarmup(index: Int, now: Date) -> Bool {
         let lane = leases[index].lane
-        let startedAt = leases[index].record.lease.startedAt
+        let startedAt = leases[index].warmupStartedAt
         if let end = BudgetPolicy.warmupEnd(
             lane: lane, now: now, readings: leases[index].readings, startedAt: startedAt)
         {
@@ -987,10 +1005,11 @@ public actor BudgetCoordinator {
             leases[index].warmupEnd = end
             leases[index].warmupSeconds = BudgetLogRecord.roundedSeconds(now.timeIntervalSince(startedAt))
             leases[index].readings = []
-            return
+            return true
         }
         leases[index].readings = BudgetPolicy.retainedWarmupReadings(
             lane: lane, now: now, readings: leases[index].readings)
+        return false
     }
 
     private func currentRoom(_ observation: Observation) -> BudgetRoom {
@@ -1088,17 +1107,14 @@ public actor BudgetCoordinator {
                 warmupSeconds: warmupSeconds))
     }
 
-    /** How the lease's warm-up ended, nil for a lease restored warmed (its
-        warm-up happened under the previous daemon). A lease that ended while
-        warming is judged on its readings as of now. */
     private func endOfWarmup(_ lease: LiveLease, at now: Date) -> (end: BudgetWarmupEnd?, seconds: Double?) {
         if let end = lease.warmupEnd { return (end, lease.warmupSeconds) }
         guard lease.warming else { return (nil, nil) }
         let end =
             BudgetPolicy.warmupEnd(
                 lane: lease.lane, leaseEnded: true, now: now, readings: lease.readings,
-                startedAt: lease.record.lease.startedAt) ?? .ended
-        return (end, BudgetLogRecord.roundedSeconds(now.timeIntervalSince(lease.record.lease.startedAt)))
+                startedAt: lease.warmupStartedAt) ?? .ended
+        return (end, BudgetLogRecord.roundedSeconds(now.timeIntervalSince(lease.warmupStartedAt)))
     }
 
     private func buildStatus(

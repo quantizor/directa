@@ -545,7 +545,7 @@ import os
         #expect(restored.map(\.leaseId) == held.map(\.leaseId))
         #expect(restored.map(\.label) == held.map(\.label))
         #expect(restored.map(\.pid) == held.map(\.pid))
-        #expect(restored.map(\.warming) == [false])
+        #expect(restored.map(\.warming) == [true])
 
         await next.drainAll()
         kill(holderPid, SIGKILL)

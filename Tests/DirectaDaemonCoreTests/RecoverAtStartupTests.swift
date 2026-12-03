@@ -1706,7 +1706,7 @@ private func logTexts(router: Router, project: String, name: String) async throw
         #expect(restored.checkout == env.projectPath)
         #expect(restored.pid == Int(livePid))
         #expect(restored.startedAt == startedAt)
-        #expect(!restored.warming)
+        #expect(restored.warming)
         #expect(
             try AtomicFile.load(BudgetLeasesFile.self, from: env.paths.budgetLeasesFile)
                 == BudgetLeasesFile(leases: [live]))

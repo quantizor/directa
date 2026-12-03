@@ -307,14 +307,14 @@ extension Trait where Self == BudgetTeardown {
 
     private func restoredRow(
         holder: ProcessIdentity?, label: String? = nil, lane: BudgetLane? = nil, leaseId: String = "restored",
-        pid: pid_t, root: ProcessIdentity? = nil
+        peakMb: Int? = nil, pid: pid_t, root: ProcessIdentity? = nil
     ) -> PersistedBudgetLease {
         PersistedBudgetLease(
             holder: holder, lane: lane,
             lease: PersistedLeaseDetails(
                 checkout: "/tmp/p", kind: "test", label: label ?? leaseId, leaseId: leaseId, pid: Int(pid),
                 startedAt: Self.fixedNow),
-            root: root)
+            peakMb: peakMb, root: root)
     }
 
     private func acquireParams(
@@ -947,7 +947,7 @@ extension Trait where Self == BudgetTeardown {
         let holders = Holders()
         defer { holders.killRemaining() }
         let holder = try holders.spawn()
-        try seed([restoredRow(holder: holder.identity, pid: holder.pid)], in: dir)
+        try seed([restoredRow(holder: holder.identity, lane: .default, pid: holder.pid)], in: dir)
         let probes = MutableProbes()
         let cadence = BudgetCadence(statusReuse: .zero, steady: .milliseconds(400), warming: .milliseconds(20))
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes(cadence: cadence))
@@ -1011,7 +1011,7 @@ extension Trait where Self == BudgetTeardown {
         #expect(rows.map(\.lease.leaseId) == cases.compactMap { results[$0.label]?.leaseId })
     }
 
-    @Test func aRowAnOlderDaemonWroteDecodesAndRestoresWarmedAtTheDefaultLaneRootedAtItsHolder() async throws {
+    @Test func aRowAnOlderDaemonWroteDecodesAndRestoresWarmingAtTheDefaultLaneRootedAtItsHolder() async throws {
         let dir = try TemporaryTree.directory(named: "budget-old-rows")
         let holders = Holders()
         defer { holders.killRemaining() }
@@ -1025,6 +1025,7 @@ extension Trait where Self == BudgetTeardown {
         #expect(decoded.leases.count == 1)
         #expect(decoded.leases[0].lane == nil)
         #expect(decoded.leases[0].root == nil)
+        #expect(decoded.leases[0].peakMb == nil)
         #expect(decoded.leases[0].lease.leaseId == "old-1")
         #expect(decoded.leases[0].lease.pid == 4_242)
 
@@ -1038,7 +1039,7 @@ extension Trait where Self == BudgetTeardown {
 
         let before = try #require(await coordinator.status().leases.first)
         #expect(before.lane == .default)
-        #expect(!before.warming)
+        #expect(before.warming)
         #expect(before.peakMb == 2_500)
         #expect(before.chargeMb == 2_500)
         #expect(before.pid == 4_242)
@@ -1051,8 +1052,8 @@ extension Trait where Self == BudgetTeardown {
         try await holders.end(holder.pid)
     }
 
-    @Test func aRestoredLeaseStartsWarmedAndItsPeakStartsAtItsFirstReading() async throws {
-        let dir = try TemporaryTree.directory(named: "budget-restore-warmed")
+    @Test func aRestoredLeaseWithNoPeakStartsWarmingAndItsPeakStartsAtItsFirstReading() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-restore-warming")
         let holders = Holders()
         defer { holders.killRemaining() }
         let holder = try holders.spawn()
@@ -1072,10 +1073,111 @@ extension Trait where Self == BudgetTeardown {
         let status = await coordinator.status()
         let lease = try #require(status.leases.first)
         #expect(lease.lane == .fast)
-        #expect(!lease.warming)
+        #expect(lease.warming)
         #expect(lease.peakMb == 800)
-        #expect(lease.chargeMb == 800)
+        #expect(lease.chargeMb == BudgetPolicy.tuning(for: .fast).placeholderMb)
         #expect(try onDisk(dir) == BudgetLeasesFile(leases: [row]))
+
+        try await holders.end(holder.pid, root.pid)
+    }
+
+    @Test func aRestoredLeaseResumesItsPeakAndWarmsUpFromTheMomentOfRestore() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-restore-peak")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let holder = try holders.spawn()
+        let root = try holders.spawn()
+        let start = Self.fixedNow
+        let row = restoredRow(
+            holder: holder.identity, label: "restored", lane: .fast, leaseId: "restored-1", peakMb: 900,
+            pid: root.pid, root: root.identity)
+        try seed([row], in: dir)
+        let probes = MutableProbes { $0.now = start }
+        probes.state.withLock {
+            $0.running[root.pid] = root.identity
+            $0.megabytes[root.pid] = 700
+        }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
+        await coordinator.restore()
+
+        probes.advance(to: start.addingTimeInterval(1))
+        let warming = try #require(await coordinator.status().leases.first)
+        #expect(warming.warming)
+        #expect(warming.peakMb == 900)
+        #expect(warming.chargeMb == BudgetPolicy.tuning(for: .fast).placeholderMb)
+        #expect(try onDisk(dir) == BudgetLeasesFile(leases: [row]))
+
+        probes.advance(to: start.addingTimeInterval(3))
+        let warmed = try #require(await coordinator.status().leases.first)
+        #expect(!warmed.warming)
+        #expect(warmed.peakMb == 900)
+        #expect(warmed.chargeMb == 900)
+        #expect(try onDisk(dir)?.leases.map(\.peakMb) == [900])
+
+        try await holders.end(holder.pid, root.pid)
+    }
+
+    @Test func aRestoredLeaseChargesItsPersistedPeakWhenThatPassesThePlaceholder() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-restore-big-peak")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let holder = try holders.spawn()
+        let root = try holders.spawn()
+        try seed(
+            [
+                restoredRow(
+                    holder: holder.identity, lane: .default, leaseId: "big", peakMb: 3_000, pid: root.pid,
+                    root: root.identity)
+            ], in: dir)
+        let probes = MutableProbes()
+        probes.state.withLock {
+            $0.running[root.pid] = root.identity
+            $0.megabytes[root.pid] = 100
+        }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
+        await coordinator.restore()
+
+        let lease = try #require(await coordinator.status().leases.first)
+        #expect(lease.warming)
+        #expect(lease.peakMb == 3_000)
+        #expect(lease.chargeMb == 3_000)
+
+        try await holders.end(holder.pid, root.pid)
+    }
+
+    @Test func aLeaseWhoseWarmupEndedAtAPeakRestoresChargedAtThatPeak() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-peak-round-trip")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let holder = try holders.spawn()
+        let root = try holders.spawn()
+        let start = Self.fixedNow
+        let probes = MutableProbes { $0.now = start }
+        probes.state.withLock {
+            $0.running[root.pid] = root.identity
+            $0.megabytes[root.pid] = 3_000
+        }
+
+        let first = directCoordinator(in: dir, probes: probes.makeProbes())
+        _ = try await admit(
+            first, acquireParams(checkout: dir, holderPid: holder.pid, label: "built", lane: .fast, pid: root.pid))
+        #expect(try onDisk(dir)?.leases.map(\.peakMb) == [nil])
+
+        probes.advance(to: start.addingTimeInterval(1))
+        #expect(try #require(await first.status().leases.first).warming)
+        probes.advance(to: start.addingTimeInterval(3))
+        let warmed = try #require(await first.status().leases.first)
+        #expect(!warmed.warming)
+        #expect(try onDisk(dir)?.leases.map(\.peakMb) == [3_000])
+        await first.stop()
+
+        probes.state.withLock { $0.megabytes[root.pid] = 100 }
+        let second = directCoordinator(in: dir, probes: probes.makeProbes())
+        await second.restore()
+        let restored = try #require(await second.status().leases.first)
+        #expect(restored.warming)
+        #expect(restored.peakMb == 3_000)
+        #expect(restored.chargeMb == 3_000)
 
         try await holders.end(holder.pid, root.pid)
     }
@@ -1127,8 +1229,9 @@ extension Trait where Self == BudgetTeardown {
 
         let restored = try #require(await coordinator.status().leases.first)
         #expect(restored.lane == .default)
+        #expect(restored.warming)
         #expect(restored.peakMb == 800)
-        #expect(restored.chargeMb == 800)
+        #expect(restored.chargeMb == BudgetPolicy.tuning(for: .default).placeholderMb)
 
         let fromHoldersTree = try await admit(
             coordinator, acquireParams(checkout: dir, holderPid: other.pid, label: "fresh", pid: holder.pid))
@@ -1525,13 +1628,14 @@ extension Trait where Self == BudgetTeardown {
         let closedParams = acquireParams(checkout: dir, holderPid: holder.pid, label: "closed", pid: otherRoot.pid)
         let closed = try await admitOnRatedSample(coordinator, closedParams, connectionId: closedConnection)
         func row(
-            _ params: BudgetAcquireParams, _ result: BudgetAcquireResult, root: (pid: pid_t, identity: ProcessIdentity)
+            _ params: BudgetAcquireParams, _ result: BudgetAcquireResult, peakMb: Int? = nil,
+            root: (pid: pid_t, identity: ProcessIdentity)
         ) -> PersistedBudgetLease {
             PersistedBudgetLease(
                 holder: holder.identity, lane: .default, lease: details(params, result, pid: root.pid),
-                root: root.identity)
+                peakMb: peakMb, root: root.identity)
         }
-        let releasedRow = row(releasedParams, released, root: holder)
+        let releasedRow = row(releasedParams, released, peakMb: 0, root: holder)
         let closedRow = row(closedParams, closed, root: otherRoot)
         #expect(try onDisk(dir) == BudgetLeasesFile(leases: [releasedRow, closedRow]))
 
@@ -1900,14 +2004,14 @@ extension Trait where Self == BudgetTeardown {
         let launchd = try await admitOnRatedSample(coordinator, launchdParams)
         let legacyRow = PersistedBudgetLease(
             holder: owner.identity, lane: .fast, lease: details(legacyParams, legacy, pid: owner.pid),
-            root: owner.identity)
+            peakMb: 0, root: owner.identity)
         #expect(
             try onDisk(dir)
                 == BudgetLeasesFile(leases: [
                     legacyRow,
                     PersistedBudgetLease(
                         holder: nil, lane: .fast, lease: details(daemonParams, daemon, pid: daemonOwner.pid),
-                        root: daemonOwner.identity),
+                        peakMb: 0, root: daemonOwner.identity),
                     PersistedBudgetLease(
                         holder: nil, lane: .fast, lease: details(launchdParams, launchd, pid: 1), root: nil),
                 ]))
@@ -2175,7 +2279,8 @@ extension Trait where Self == BudgetTeardown {
         #expect(records[2].leaseId == parent.leaseId)
         #expect(records[3].reason == .holderExit)
         #expect(records[3].holdSeconds == 42)
-        #expect(records[3].warmupEnd == nil)
+        #expect(records[3].warmupEnd == .capped)
+        #expect(records[3].warmupSeconds == 42)
         #expect(records[3].peakMb != nil)
     }
 
