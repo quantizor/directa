@@ -29,12 +29,12 @@ Readout: `CoalitionIDs.read(of:)` via `proc_pidinfo` flavor 20 (`PROC_PIDCOALITI
 
 ## Memory pressure signals
 
-The machine budget (docs/architecture.md) reads memory pressure as occupied memory plus the swap-in and swap-out rate, because the two other candidate figures misreport a swapping Mac:
+The machine budget (docs/architecture.md) holds new starts on measured trouble, the swap-in and swap-out rate and the kernel pressure level, and never on how full RAM looks. It reports occupied memory as a readout only, measured as below because the two other candidate figures misreport a swapping Mac:
 
 - `kern.memorystatus_level` (the "System-wide memory free percentage" `memory_pressure` prints) is `(active + inactive + free + speculative pages) * 100 / total pages` on macOS (xnu `AVAILABLE_NON_COMPRESSED_MEMORY`). It counts active, in-use pages as available and falls only as wired and compressor-held pages grow, so it stays high while the Mac swaps.
 - Uncompressed demand (anonymous memory with compressed pages counted at their original size) counts cold compressed pages at full size, so it exceeds physical RAM on a healthy machine.
 - Occupied memory counts the pages that hold RAM: wired, anonymous (`internal`) minus purgeable, plus the pages the compressor occupies, all from one `host_statistics64(HOST_VM_INFO64)` read. The swap rate comes from the deltas of the same read's `swapins` and `swapouts`.
-- `phys_footprint` (`proc_pid_rusage`, the per-process figure behind each lease's and dev server's reading) includes compressed pages: xnu's ledger sums `internal` and `internal_compressed` (with IOKit mappings, nonvolatile purgeable memory, and page tables), per the definition comment in `osfmk/kern/task.c`. A process tree's footprint can therefore exceed what it holds in RAM.
+- `phys_footprint` (`proc_pid_rusage`, the per-process figure behind each lease's and dev server's reading) includes compressed pages: xnu's ledger sums `internal` and `internal_compressed` (with IOKit mappings, nonvolatile purgeable memory, and page tables), per the definition comment in `osfmk/kern/task.c`. A process tree's footprint can therefore exceed what it holds in RAM. `proc_pid_rusage` refuses (`EPERM`) a process another user owns, such as a root-owned child, which is why a tree's reading is best effort.
 
 ## Daemon telemetry
 
@@ -44,7 +44,7 @@ What and where (all under the daemon's logs dir, `~/Library/Logs/directa` unless
 
 - `daemon/telemetry.log`: NDJSON through JSONCoding, one line per snapshot or mark, `time` clamped monotonic per file. Plain `write(2)` per line, no fsync (a SIGKILL keeps page-cache writes). A failed write never reaches the daemon's work: the first one logs one error-level OSLog line naming the file and the reason, and later ones are only counted.
 - Rotation: 10 MB per file, the current file plus `telemetry.log.1` (newest) to `.4`. Disk bound 50 MB.
-- `daemon/budget.log`: NDJSON `BudgetLogRecord` lines written by `BudgetCoordinator` on lease and queue transitions (events and fields: docs/architecture.md); 5 MB per file, `.1` to `.2` (15 MB disk bound). Zero idle writes; remains active when `DIRECTA_TELEMETRY=off`.
+- `daemon/budget.log`: NDJSON `BudgetLogRecord` lines written by `BudgetCoordinator` on lease and queue transitions (events and fields: docs/architecture.md); 5 MB per file, `.1` to `.2` (15 MB disk bound). Zero idle writes.
 - `daemon/incidents/<boot time>-pid<pid>.ndjson`: one per daemon boot, newest 50 kept. Each holds 180 copied lines (a few KB each), at most 300 unified-log lines of at most 1000 characters, and report excerpts of at most 16 KB each, so under 1 MB; with the telemetry and budget log files, the whole record stays under about 115 MB.
 - `DIRECTA_TELEMETRY=off` in the daemon's environment disables `telemetry.log` and `incidents/` (not `budget.log`). Tests and the smoke gate get it under their temp `--logs-dir`.
 

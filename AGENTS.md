@@ -24,7 +24,7 @@ Identity and stack
 
 Codebase map (depth: docs/architecture.md)
 - Sources/DirectaKit: shared core, the unit-test target of record.
-  - Budget/BudgetPolicy.swift: every budget tunable and per-lane tuning, persisted `BudgetConfigFile`, sample signals with the swap and CPU latches, lease charge and room math, warm-up end, the lane scheduler, wait-line and status formatters. Budget/BudgetLog.swift: `BudgetLogRecord` and `BudgetLogEvent` schema for `<logsDir>/daemon/budget.log`.
+  - Budget/BudgetPolicy.swift: every budget tunable and per-lane tuning, persisted `BudgetConfigFile`, sample signals with the swap, CPU, and critical latches, `thresholdMb`, lease charge and room math, warm-up end and retained readings, the lane scheduler, wait-line and status formatters (constants and rules: docs/architecture.md). Budget/BudgetLog.swift: `BudgetLogRecord` and `BudgetLogEvent` schema for `<logsDir>/daemon/budget.log`.
   - Model/Models.swift: specs, phases, ServerStatus. displayPort is the one home for which port field a human sees; ServerPhase.hasLiveRun(pid:) (surfaced as ServerStatus.hasLiveRun) for whether a process is alive; ServerStatus.heldPorts(claim:) for which ports a server holds. ServerSpec.validationErrors screens a registered spec like a committed one.
   - Protocol/Wire.swift: JSONCoding, typed request/response/event frames, NDJSON framing, stable error codes, ProjectScoped (conformed to by every project-scoped params struct so the Router canonicalizes at decode).
   - Client/DaemonClient.swift: the socket client actor the CLI and app share.
@@ -44,7 +44,7 @@ Codebase map (depth: docs/architecture.md)
   - DeepLink/; Update/: UpdateCheck, DirectaDistribution (the one home for the tap token, releases URL, and brew commands).
   - Logs/: LogFormat, LogQuery, LogScan, OrphanProjectLogs (removalRefusal is the one home for whether an orphan log directory may be deleted, run daemon-side only).
   - Log/DirectaLog.swift (OSLog facade); Events/: DaemonRestartBurstCounter, EventDetailFormats (the one home for event detail strings a reader interprets).
-  - Telemetry/: DaemonActivity, TelemetryRecords, TelemetryCadence, TelemetryLog, DaemonIncident (docs/macos-lifecycle.md "Daemon telemetry").
+  - Telemetry/: DaemonActivity, TelemetryRecords (SystemSample.pressureName, the one home for a pressure level's name), TelemetryCadence, TelemetryLog, DaemonIncident (docs/macos-lifecycle.md "Daemon telemetry").
 - Sources/DirectaDaemonCore: daemon logic as a library.
   - Budget/: BudgetCoordinator (actor owning lease meters, lane scheduling, sample cadence, persisted `budget.json` and `budget-leases.json`, durable `daemon/budget.log`) and BudgetProbes (machine sample, per-root footprints).
   - Supervisor/ServerSupervisor.swift: per-server actor (spawn, spool capture, phase machine, ensure/wait, teardown). RunTeardown owns signalRun, grace waits, and escalation as the one signalling path.
