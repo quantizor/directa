@@ -51,7 +51,7 @@ private let mb = 1_048_576 as UInt64
                 == BudgetLaneTuning(placeholderMb: 2_048, warmupCapSeconds: 30, warmupWindowSeconds: 2))
         #expect(
             BudgetPolicy.tuning(for: .default)
-                == BudgetLaneTuning(placeholderMb: 4_096, warmupCapSeconds: 60, warmupWindowSeconds: 10))
+                == BudgetLaneTuning(placeholderMb: 2_048, warmupCapSeconds: 60, warmupWindowSeconds: 10))
         #expect(
             BudgetPolicy.tuning(for: .idle)
                 == BudgetLaneTuning(placeholderMb: 4_096, warmupCapSeconds: 60, warmupWindowSeconds: 10))
@@ -327,12 +327,17 @@ private let mb = 1_048_576 as UInt64
     @Test func warmupFloorIsAQuarterOfTheLanesPlaceholder() {
         let steady = readings((0...12).map { (Double($0), 700) })
         #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(2), readings: steady, startedAt: t0) == .stable)
-        #expect(BudgetPolicy.warmupEnd(lane: .default, now: at(12), readings: steady, startedAt: t0) == nil)
+        #expect(BudgetPolicy.warmupEnd(lane: .idle, now: at(12), readings: steady, startedAt: t0) == nil)
 
         let atFloor = readings((0...12).map { (Double($0), 1_024) })
-        #expect(BudgetPolicy.warmupEnd(lane: .default, now: at(12), readings: atFloor, startedAt: t0) == .stable)
+        #expect(BudgetPolicy.warmupEnd(lane: .idle, now: at(12), readings: atFloor, startedAt: t0) == .stable)
         let belowFloor = readings((0...12).map { (Double($0), 1_023) })
-        #expect(BudgetPolicy.warmupEnd(lane: .default, now: at(12), readings: belowFloor, startedAt: t0) == nil)
+        #expect(BudgetPolicy.warmupEnd(lane: .idle, now: at(12), readings: belowFloor, startedAt: t0) == nil)
+
+        let defaultAtFloor = readings((0...12).map { (Double($0), 512) })
+        #expect(BudgetPolicy.warmupEnd(lane: .default, now: at(12), readings: defaultAtFloor, startedAt: t0) == .stable)
+        let defaultBelowFloor = readings((0...12).map { (Double($0), 511) })
+        #expect(BudgetPolicy.warmupEnd(lane: .default, now: at(12), readings: defaultBelowFloor, startedAt: t0) == nil)
     }
 
     @Test func warmupEndsCappedWhenTheLanesCapPassesBeforeReadingsSettle() {
@@ -432,7 +437,8 @@ private let mb = 1_048_576 as UInt64
         #expect(BudgetPolicy.chargeMb(lane: .fast, peakMb: nil, warming: true) == 2_048)
         #expect(BudgetPolicy.chargeMb(lane: .fast, peakMb: 1_000, warming: true) == 2_048)
         #expect(BudgetPolicy.chargeMb(lane: .fast, peakMb: 5_000, warming: true) == 5_000)
-        #expect(BudgetPolicy.chargeMb(lane: .default, peakMb: 1_000, warming: true) == 4_096)
+        #expect(BudgetPolicy.chargeMb(lane: .default, peakMb: 1_000, warming: true) == 2_048)
+        #expect(BudgetPolicy.chargeMb(lane: .default, peakMb: 3_000, warming: true) == 3_000)
         #expect(BudgetPolicy.chargeMb(lane: .idle, peakMb: nil, warming: true) == 4_096)
     }
 
@@ -449,7 +455,7 @@ private let mb = 1_048_576 as UInt64
 
     private let roomLeases = [
         BudgetLeaseMeter(lane: .default, peakMb: 6_000, readingMb: 6_000, warming: false),
-        BudgetLeaseMeter(lane: .default, peakMb: 1_000, readingMb: 1_000, warming: true),
+        BudgetLeaseMeter(lane: .idle, peakMb: 1_000, readingMb: 1_000, warming: true),
     ]
 
     @Test func thresholdIsTheClampedSharePercentOfPhysicalMemory() {
@@ -516,8 +522,8 @@ private let mb = 1_048_576 as UInt64
             leases: [BudgetLeaseMeter(lane: .default, warming: true)],
             sample: roomSample(occupiedMb: 10_000),
             sharePercent: 75)
-        #expect(room.pendingMb == 4_096)
-        #expect(room.governedMb == 4_096)
+        #expect(room.pendingMb == 2_048)
+        #expect(room.governedMb == 2_048)
     }
 
     @Test func aReadingAboveTheChargeAddsNoPending() {
@@ -708,9 +714,9 @@ private let mb = 1_048_576 as UInt64
     @Test func aLaneAdmitsInArrivalOrderUntilRoomRunsOut() {
         let result = run(
             queue: [waiter("a", .default), waiter("b", .default), waiter("c", .default)],
-            signals: BudgetSchedulerSignals(roomMb: 9_000))
+            signals: BudgetSchedulerSignals(roomMb: 5_000))
         #expect(result.admissions.map(\.waiterId) == ["a", "b"])
-        #expect(result.waiting == ["c": BudgetWaitReason(reason: .room, roomMb: 808)])
+        #expect(result.waiting == ["c": BudgetWaitReason(reason: .room, roomMb: 904)])
     }
 
     @Test func eachAdmissionSubtractsItsPlaceholderSoOneRoomIsNeverSpentTwice() {
@@ -720,9 +726,9 @@ private let mb = 1_048_576 as UInt64
         #expect(result.waiting == ["b": BudgetWaitReason(reason: .room, roomMb: 952)])
 
         let mixed = run(
-            queue: [waiter("f", .fast), waiter("d", .default)], signals: BudgetSchedulerSignals(roomMb: 6_000))
+            queue: [waiter("f", .fast), waiter("d", .default)], signals: BudgetSchedulerSignals(roomMb: 4_000))
         #expect(mixed.admissions.map(\.waiterId) == ["f"])
-        #expect(mixed.waiting == ["d": BudgetWaitReason(reason: .room, roomMb: 3_952)])
+        #expect(mixed.waiting == ["d": BudgetWaitReason(reason: .room, roomMb: 1_952)])
     }
 
     @Test func aHeadBlockedByItsOwnGateKeepsTheWaitersBehindItWaiting() {
@@ -731,15 +737,6 @@ private let mb = 1_048_576 as UInt64
             signals: BudgetSchedulerSignals(roomMb: 1_000))
         #expect(result.admissions.isEmpty)
         #expect(result.waiting.keys.sorted() == ["d", "f1", "f2"])
-    }
-
-    @Test func aWaiterThatPassesItsOwnGatesBehindABlockedHigherHeadWaitsItsTurn() {
-        let agedDefault = waiter("d", .default, queuedAt: at(-180))
-        let result = run(
-            queue: [waiter("f", .fast), agedDefault], signals: BudgetSchedulerSignals(roomMb: 3_000))
-        #expect(result.admissions.isEmpty)
-        #expect(result.waiting["f"] == BudgetWaitReason(reason: .turn))
-        #expect(result.waiting["d"] == BudgetWaitReason(reason: .room, roomMb: 3_000))
     }
 
     @Test func aLoneRunPassesRoomSwappingSpareCpuAndTheDiskFloor() {
@@ -756,7 +753,7 @@ private let mb = 1_048_576 as UInt64
         let ordered = run(
             liveLeaseCount: 0, queue: [waiter("i", .idle), waiter("d", .default)], signals: strained)
         #expect(ordered.admissions.map(\.waiterId) == ["d"])
-        #expect(ordered.waiting["i"] == BudgetWaitReason(reason: .room, roomMb: -4_096))
+        #expect(ordered.waiting["i"] == BudgetWaitReason(reason: .room, roomMb: -2_048))
 
         let same = run(
             liveLeaseCount: 0, queue: [waiter("a", .fast), waiter("b", .fast)], signals: strained)
@@ -773,7 +770,7 @@ private let mb = 1_048_576 as UInt64
     }
 
     @Test func aDefaultHeadWaitingTheAgingWindowGoesBeforeFast() {
-        let signals = BudgetSchedulerSignals(roomMb: 5_000)
+        let signals = BudgetSchedulerSignals(roomMb: 3_000)
 
         let notYet = run(
             queue: [waiter("f", .fast), waiter("d", .default, queuedAt: at(-179.9))], signals: signals)
@@ -782,7 +779,7 @@ private let mb = 1_048_576 as UInt64
         let aged = run(
             queue: [waiter("f", .fast), waiter("d", .default, queuedAt: at(-180))], signals: signals)
         #expect(aged.admissions.map(\.waiterId) == ["d"])
-        #expect(aged.waiting["f"] == BudgetWaitReason(reason: .room, roomMb: 904))
+        #expect(aged.waiting["f"] == BudgetWaitReason(reason: .room, roomMb: 952))
     }
 
     @Test func agingAppliesToTheDefaultLaneOnly() {
@@ -802,12 +799,13 @@ private let mb = 1_048_576 as UInt64
         #expect(result.waiting["i"] == BudgetWaitReason(reason: .swapping, swapMbPerSecond: 40))
     }
 
-    @Test func anAgedDefaultHeadBlockedBySwappingAndRoomStopsFast() {
+    @Test func anAgedDefaultHeadBlockedBySwappingAndRoomLeavesFastWaitingOnTheSameRoom() {
         let result = run(
             queue: [waiter("d", .default, queuedAt: at(-400)), waiter("f", .fast)],
-            signals: BudgetSchedulerSignals(roomMb: 3_000, swapping: true))
+            signals: BudgetSchedulerSignals(roomMb: 1_000, swapping: true))
         #expect(result.admissions.isEmpty)
-        #expect(result.waiting["f"] == BudgetWaitReason(reason: .turn))
+        #expect(result.waiting["d"] == BudgetWaitReason(reason: .room, roomMb: 1_000))
+        #expect(result.waiting["f"] == BudgetWaitReason(reason: .room, roomMb: 1_000))
     }
 
     @Test func anAgedDefaultHeadStillMeetsTheCriticalGate() {
@@ -929,7 +927,7 @@ private let mb = 1_048_576 as UInt64
             ),
             (
                 .default, BudgetWaitReason(reason: .room, roomMb: -300),
-                #"directa budget: waiting to run test "t" (default lane): 0 MB of room is left for new runs, and the default lane needs 4096 MB."#
+                #"directa budget: waiting to run test "t" (default lane): 0 MB of room is left for new runs, and the default lane needs 2048 MB."#
             ),
             (
                 .idle, BudgetWaitReason(reason: .swapping, swapMbPerSecond: 35.5),
@@ -997,8 +995,8 @@ private let mb = 1_048_576 as UInt64
             headroomMb: 16_396,
             leases: [
                 BudgetLeaseInfo(
-                    chargeMb: 4_096, checkout: "/tmp/app", kind: "test", label: "unit\n", lane: .default,
-                    leaseId: "l1", peakMb: 3_500, pid: 100, startedAt: at(-10), warming: true)
+                    chargeMb: 2_048, checkout: "/tmp/app", kind: "test", label: "unit\n", lane: .default,
+                    leaseId: "l1", peakMb: 1_500, pid: 100, startedAt: at(-10), warming: true)
             ],
             occupiedMb: 21_000,
             pendingMb: 3_096,
@@ -1023,7 +1021,7 @@ private let mb = 1_048_576 as UInt64
                 Load: swap 3.0 MB/s · CPU 75.0% idle · swapping, cpu spare
                 Disk: 8 GB free (low: prune finished worktrees/caches in this project or run directa doctor --fix)
                 Leases (1):
-                  test "unit" · app · default · pid 100 · age 10s · 4096 MB charged, peak 3500 MB [warming]
+                  test "unit" · app · default · pid 100 · age 10s · 2048 MB charged, peak 1500 MB [warming]
                 Queue (1):
                   #1 browser "e2e" · app · fast · pid 200 · waiting 5s [stopped]
                 """)

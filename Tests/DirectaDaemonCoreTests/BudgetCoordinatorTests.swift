@@ -436,9 +436,9 @@ extension Trait where Self == BudgetTeardown {
             maxBytes: BudgetLogRecord.maxBytes)
     }
 
-    @Test func aFastRunTakesTheRoomADefaultRunNeedsAndAFullRoomAdmitsOneAheadOfTheNext() async throws {
+    @Test func aFastWaiterGoesAheadOfAnEarlierDefaultWaiterAndAFullRoomAdmitsOneAheadOfTheNext() async throws {
         let dir = try TemporaryTree.directory(named: "budget-lanes")
-        let probes = MutableProbes { $0.physicalMb = 7_000 }
+        let probes = MutableProbes { $0.physicalMb = 5_000 }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
         let events = WaitingEvents()
 
@@ -453,25 +453,35 @@ extension Trait where Self == BudgetTeardown {
             coordinator, acquireParams(checkout: dir, label: "default-waiter", pid: 70_002),
             sendEvent: events.sink)
         let sawRoom = try await eventually(within: .seconds(3)) {
-            events.sawReason(BudgetWaitReason(reason: .room, roomMb: 3_202))
+            events.sawReason(BudgetWaitReason(reason: .room, roomMb: 1_702))
         }
         #expect(sawRoom)
 
         let fastConnection = UUID()
-        let fast = try await admit(
+        let fastTask = acquiring(
             coordinator, acquireParams(checkout: dir, label: "fast-waiter", lane: .fast, pid: 70_003),
             connectionId: fastConnection)
-        #expect(fast.lane == .fast)
-        #expect(await queuedLabels(coordinator) == ["default-waiter"])
-
         let secondDefaultTask = acquiring(
             coordinator, acquireParams(checkout: dir, label: "second-default", pid: 70_004))
-        let bothQueued = try await eventually(within: .seconds(3)) {
-            await queuedLabels(coordinator) == ["default-waiter", "second-default"]
+        let allQueued = try await eventually(within: .seconds(3)) {
+            await queuedLabels(coordinator) == ["default-waiter", "fast-waiter", "second-default"]
         }
-        #expect(bothQueued)
+        #expect(allQueued)
 
         try await coordinator.release(leaseId: first.leaseId, connectionId: firstConnection)
+        let fastGoesFirst = try await eventually(within: .seconds(3)) {
+            let status = await coordinator.status()
+            return status.leases.map(\.label) == ["fast-waiter"]
+                && status.queue.map(\.label) == ["default-waiter", "second-default"]
+        }
+        #expect(fastGoesFirst)
+
+        guard case .admitted(let fast) = try await answer(of: fastTask) else {
+            Issue.record("expected fast-waiter to be admitted")
+            return
+        }
+        #expect(fast.lane == .fast)
+
         try await coordinator.release(leaseId: fast.leaseId, connectionId: fastConnection)
         let oneFits = try await eventually(within: .seconds(3)) {
             let status = await coordinator.status()
@@ -644,16 +654,16 @@ extension Trait where Self == BudgetTeardown {
         let params = acquireParams(checkout: dir, label: "suite", pid: root)
         let lease = try await admit(
             coordinator, params, connectionId: connection)
-        probes.startRoot(root, mb: 2_500)
+        probes.startRoot(root, mb: 1_500)
 
         probes.advance(to: start.addingTimeInterval(1))
         let opened = try #require(await coordinator.status().leases.first)
         #expect(opened.warming)
-        #expect(opened.peakMb == 2_500)
-        #expect(opened.chargeMb == 4_096)
+        #expect(opened.peakMb == 1_500)
+        #expect(opened.chargeMb == 2_048)
 
         probes.state.withLock {
-            $0.megabytes[root] = 2_000
+            $0.megabytes[root] = 1_200
             $0.now = start.addingTimeInterval(11.5)
         }
         #expect(try #require(await coordinator.status().leases.first).warming)
@@ -661,15 +671,15 @@ extension Trait where Self == BudgetTeardown {
         probes.advance(to: start.addingTimeInterval(12))
         let warmed = try #require(await coordinator.status().leases.first)
         #expect(!warmed.warming)
-        #expect(warmed.peakMb == 2_500)
-        #expect(warmed.chargeMb == 2_500)
+        #expect(warmed.peakMb == 1_500)
+        #expect(warmed.chargeMb == 1_500)
 
         try await coordinator.release(leaseId: lease.leaseId, connectionId: connection)
         let record = try #require(try readBudgetLog(in: logDir).last)
         #expect(record.event == .released)
         #expect(record.warmupEnd == .stable)
         #expect(record.warmupSeconds == 12)
-        #expect(record.peakMb == 2_500)
+        #expect(record.peakMb == 1_500)
         #expect(record.holdSeconds == 12)
     }
 
@@ -770,11 +780,11 @@ extension Trait where Self == BudgetTeardown {
         let root: pid_t = 70_104
         probes.startRoot(root, mb: 0)
         _ = try await admit(coordinator, acquireParams(checkout: dir, label: "tree", pid: root))
-        probes.startRoot(root, mb: 2_000)
+        probes.startRoot(root, mb: 1_000)
         let measured = await coordinator.status()
         #expect(measured.devServerMb == 1_500)
-        #expect(measured.governedMb == 4_096 + 1_500)
-        #expect(measured.pendingMb == 4_096 - 2_000)
+        #expect(measured.governedMb == 2_048 + 1_500)
+        #expect(measured.pendingMb == 2_048 - 1_000)
 
         probes.state.withLock {
             $0.footprintsUnreadable = true
@@ -783,7 +793,7 @@ extension Trait where Self == BudgetTeardown {
         }
         let unreadable = await coordinator.status()
         #expect(unreadable.devServerMb == 1_500)
-        #expect(unreadable.pendingMb == 4_096 - 2_000)
+        #expect(unreadable.pendingMb == 2_048 - 1_000)
 
         probes.state.withLock {
             $0.footprintsUnreadable = false
@@ -791,8 +801,8 @@ extension Trait where Self == BudgetTeardown {
             $0.megabytes[root] = 7_000
         }
         let recycled = await coordinator.status()
-        #expect(recycled.leases.first?.peakMb == 2_000)
-        #expect(recycled.pendingMb == 4_096)
+        #expect(recycled.leases.first?.peakMb == 1_000)
+        #expect(recycled.pendingMb == 2_048)
     }
 
     @Test func pendingMemoryShrinksAsReadingsArriveAndHeadroomFollowsIt() async throws {
@@ -805,11 +815,11 @@ extension Trait where Self == BudgetTeardown {
         _ = try await admit(coordinator, acquireParams(checkout: dir, label: "growing", pid: root))
         probes.startRoot(root, mb: 1_000)
         let early = await coordinator.status()
-        #expect(early.pendingMb == 3_096)
-        #expect(early.headroomMb == 32_768 - 10_000 - 3_096 - 3_276)
+        #expect(early.pendingMb == 1_048)
+        #expect(early.headroomMb == 32_768 - 10_000 - 1_048 - 3_276)
         #expect(early.occupiedMb == 10_000)
         #expect(early.thresholdMb == 24_576)
-        #expect(early.roomMb == 24_576 - 4_096)
+        #expect(early.roomMb == 24_576 - 2_048)
 
         probes.state.withLock { $0.megabytes[root] = 5_000 }
         let grown = await coordinator.status()
@@ -1177,7 +1187,7 @@ extension Trait where Self == BudgetTeardown {
     }
 
     @Test func sigkillOfLeasedProcessImmediatelyReclaimsLeaseAndAdmitsWaiter() async throws {
-        let probes = MutableProbes { $0.physicalMb = 6_000 }
+        let probes = MutableProbes { $0.physicalMb = 4_000 }
         let env = try await startBudgetServer(probes: probes.makeProbes())
 
         let script = """
@@ -1231,7 +1241,7 @@ extension Trait where Self == BudgetTeardown {
     }
 
     @Test func sigkillOfQueuedHeadWaiterRemovesItAndLeavesTheNextWaiterQueued() async throws {
-        let probes = MutableProbes { $0.physicalMb = 6_000 }
+        let probes = MutableProbes { $0.physicalMb = 4_000 }
         let env = try await startBudgetServer(probes: probes.makeProbes(cadence: Self.liveCadence))
 
         let holder = socketClient(env.socketPath)
@@ -1357,7 +1367,7 @@ extension Trait where Self == BudgetTeardown {
     @Test func detectsStoppedHeadWaiterAndEnforcesReleaseOwnershipAndAncestorJoin() async throws {
         let probes = MutableProbes {
             $0.ancestorPids[99_999] = [55_555]
-            $0.physicalMb = 6_000
+            $0.physicalMb = 4_000
         }
         probes.startRoot(55_555, mb: 0)
         let env = try await startBudgetServer(
@@ -1532,7 +1542,7 @@ extension Trait where Self == BudgetTeardown {
         let holders = Holders()
         defer { holders.killRemaining() }
         let holder = try holders.spawn()
-        let probes = MutableProbes { $0.physicalMb = 6_000 }
+        let probes = MutableProbes { $0.physicalMb = 4_000 }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
 
         let holderConnection = UUID()
@@ -1997,8 +2007,8 @@ extension Trait where Self == BudgetTeardown {
                         checkout: canonicalDir,
                         event: .abandoned,
                         freeDiskMb: 64_000,
-                        governedMb: 4_096,
-                        headroomMb: 15_396,
+                        governedMb: 2_048,
+                        headroomMb: 17_444,
                         kind: "test",
                         label: "abandoned-run",
                         lane: .default,
@@ -2007,7 +2017,7 @@ extension Trait where Self == BudgetTeardown {
                         pressureLevel: 4,
                         queueDepth: 1,
                         reason: .disconnect,
-                        roomMb: 20_480,
+                        roomMb: 22_528,
                         swapping: false,
                         time: start.addingTimeInterval(12.5),
                         waitSeconds: 7.5),
@@ -2166,7 +2176,7 @@ extension Trait where Self == BudgetTeardown {
         #expect(second == BudgetAcquireResult(joinedAncestorPid: 70_010, lane: .default, leaseId: first.leaseId))
         let status = await coordinator.status()
         #expect(status.leases.map(\.label) == ["first"])
-        #expect(status.governedMb == 4_096)
+        #expect(status.governedMb == 2_048)
     }
 
     @Test func aHoldNamingADevServerRootOrAProcessUnderOneRootsAtItsHolder() async throws {
@@ -2285,7 +2295,7 @@ extension Trait where Self == BudgetTeardown {
         let unmeasured = try #require(status.leases.first { $0.label == "unmeasured" })
         #expect(!unmeasured.warming)
         #expect(unmeasured.peakMb == nil)
-        #expect(unmeasured.chargeMb == 4_096)
+        #expect(unmeasured.chargeMb == 2_048)
     }
 
     @Test func theDaemonsAncestorsAreReadOnceAndTheDaemonIsTheProcessTheProbesName() async throws {

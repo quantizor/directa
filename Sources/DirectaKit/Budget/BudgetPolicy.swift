@@ -327,7 +327,7 @@ public enum BudgetPolicy {
     public static func tuning(for lane: BudgetLane) -> BudgetLaneTuning {
         switch lane {
         case .default:
-            return BudgetLaneTuning(placeholderMb: 4_096, warmupCapSeconds: 60, warmupWindowSeconds: 10)
+            return BudgetLaneTuning(placeholderMb: 2_048, warmupCapSeconds: 60, warmupWindowSeconds: 10)
         case .fast:
             return BudgetLaneTuning(placeholderMb: 2_048, warmupCapSeconds: 30, warmupWindowSeconds: 2)
         case .idle:
