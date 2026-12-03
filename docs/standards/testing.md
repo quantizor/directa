@@ -2,11 +2,36 @@
 
 Depth behind the testing rules in AGENTS.md.
 
+## Test runners
+
+`make test` and `make test-narrow-pool` remove the user temp dir's day-old `directa-run.*` and `directa-test-*` trees (best effort: a failed removal never fails the run) and run scripts/sweep-swift-temp.sh; `make test` then runs scripts/run-tests.sh, and `make test-narrow-pool` runs scripts/test-narrow-pool.sh, which sources run-tests.sh for its build, bundle, and deadline steps. CI's Test step runs `make test`. Both scripts run only through make, which exports `TEST_PARALLEL_WIDTH`; a direct run of the suites fails saying so.
+
+- Build: `swift build --build-tests`, then each test bundle runs through the toolchain's `swiftpm-testing-helper` directly, never through `swift test`, because `swift test` goes through a SIP-protected /usr/bin shim that strips `DYLD_INSERT_LIBRARIES`, which the narrow-pool watcher loads through. A toolchain with no helper at `<toolchain bin>/../libexec/swift/pm/swiftpm-testing-helper` fails the run with that path.
+- Filter: `make test FILTER=<swift-testing filter>` passes `--filter` to every bundle.
+- Parallel width: each run sets `SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH` to `TEST_PARALLEL_WIDTH` (the Makefile's one value). Unset, Swift Testing starts every test at once, and on a three-core CI runner that opening burst leaves ready work waiting seconds for a cooperative-pool thread, so the suites' wall-clock bounds (a deadline, a "fails fast" check) miss; the cap keeps that wait short without lengthening the run. A toolchain before Swift 6.3 ignores the variable without a word, which is why CI's Toolchain step fails below 6.3.
+- Deadline: `TEST_DEADLINE_SECONDS` (default 240, a whole number above 0, else exit 2). Past it, the runner kills every process tagged with the run, lists the tests still running (reading that list: below), and exits 124.
+- Isolation: `DIRECTA_TEST_RUN_ID` and `DIRECTA_TEST_TEMP_ROOT` name a fresh `directa-run.*` directory in the user temp dir. A run that leaves a process tagged with it fails, listing and killing each one; a run that leaves a tree in it fails and keeps the directory for inspection.
+- No test started: the helper exits 69 when a filter matches no test in a bundle.
+
+  When a bundle starts no test (an empty event stream), `run-tests.sh`:
+  - the helper exited 69 and a filter was given: skips the bundle with a line saying so
+  - otherwise: fails the run, since a bundle that ran nothing proves nothing
+  - unless every bundle was skipped: fails the run, naming the filter as matching nothing
+- Crash: a helper exit of 139 is a crash in the test process, reported as a `swiftpm-testing-helper` entry in ~/Library/Logs/DiagnosticReports.
+
+`make test-narrow-pool [ARGS="<swift-testing args> | --self-test"]` runs the same bundles under that deadline with Swift's cooperative pool narrowed to a CI runner's size, so a test or daemon path that blocks a pool thread (a semaphore, a process wait, a pipe read, a sleep) fails on a many-core laptop as it would stall CI.
+
+- How: it builds scripts/narrow-pool/narrow-pool.c into `.build/narrow-pool` and inserts it into the helper process (`DYLD_INSERT_LIBRARIES`, which the library removes so the processes a test spawns run unmodified). The library parks every default-QoS cooperative thread past `NARROW_POOL_WIDTH` (default 3) and, every 100 ms, reports a pool thread that has waited on an event (a semaphore, a condition, a child process, a pipe read or poll, a sleep, a Mach message) for `NARROW_POOL_BLOCKED_SECONDS` (default 1).
+- Output: the Swift Testing report, one `[narrow-pool] BLOCKED:` line with the waiting thread's stack per episode (repeated demangled at the end), a full `sample` of the process per episode beside the run log, and the run log's path.
+- Fails on every run-tests.sh failure above, and when a pool thread was reported blocked or the pool was not narrowed in a bundle.
+- `--self-test`: runs only the library's own checks (a thread-churning process survives the watcher; a pool thread blocked on a semaphore is reported with its waiting function). Run it after editing narrow-pool.c.
+- Blind spots: a wait under the threshold however often it repeats; a thread spinning in user space or waiting through a call outside the list (a contended `os_unfair_lock`); work at another QoS class, which keeps every core.
+
 ## Measuring coverage
 
 The bar: above 80% of lines on DirectaKit and DirectaDaemonCore.
 
-Measure with `swift test --enable-code-coverage`, which prints nothing itself, then `xcrun llvm-cov report` against `.build/debug/DirectaKitTests.xctest/Contents/MacOS/DirectaKitTests` plus `-object` for the DirectaDaemonCoreTests and DirectaCLITests binaries at the same layout (Swift Build writes one bundle per test target), with `-instr-profile=.build/out/Products/Debug/codecov/default.profdata` and `-ignore-filename-regex='(Tests|checkouts|\.build)/'`; read the Lines column, because the toolchain emits no branch data at all and every Branches row is zero.
+Measure with `SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH=<the Makefile's TEST_PARALLEL_WIDTH> swift test --enable-code-coverage`, the one sanctioned run outside scripts/run-tests.sh: run-tests.sh has no coverage path, and a coverage run measures and gates nothing. It runs without the deadline, so a hung test hangs it (stop it and run `make test`, which names the hung test), and without the leftover-process and leftover-tree checks. It prints nothing itself; then run `xcrun llvm-cov report` against `.build/debug/DirectaKitTests.xctest/Contents/MacOS/DirectaKitTests` plus `-object` for the DirectaDaemonCoreTests and DirectaCLITests binaries at the same layout (Swift Build writes one bundle per test target), with `-instr-profile=.build/out/Products/Debug/codecov/default.profdata` and `-ignore-filename-regex='(Tests|checkouts|\.build)/'`; read the Lines column, because the toolchain emits no branch data at all and every Branches row is zero.
 
 ## Reading a run that hit the deadline
 

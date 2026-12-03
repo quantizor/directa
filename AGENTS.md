@@ -10,7 +10,7 @@ Docs
 - docs/macos-lifecycle.md: macOS process, launchd, SMAppService, jetsam, DMG, and daemon telemetry notes
 - docs/releasing.md: release, signing, notarization, DMG, and the Homebrew cask bump
 - docs/architecture.md: the codebase map in depth, the reasoning behind each command, and the mechanism behind each invariant below
-- docs/standards/testing.md: test targets, the one-home test helpers, fixture-server modes, and how to measure coverage
+- docs/standards/testing.md: the test runners (make test, test-narrow-pool.sh), test targets, the one-home test helpers, fixture-server modes, and how to measure coverage
 - CONTRIBUTING.md: commit and changeset hygiene with examples, adding a harness adapter, release secrets
 - .changeset/README.md: writing a changeset
 - README.md: install, quick start, environment variables
@@ -66,8 +66,8 @@ Codebase map (depth: docs/architecture.md)
 
 Commands
 - make build: release build of the three products (directa, ddirecta, DirectaApp).
-- make test [FILTER=<swift-testing filter>] [TEST_DEADLINE_SECONDS=<n>]: the unit suites, always through make (never a bare swift test; a narrowed run is `make test FILTER=...`), as CI does; budget under 30s, the run prints the live timing. A run past the deadline (default 240s) is killed and names the tests still running (docs/standards/testing.md). Needs Swift 6.3 or later: an older toolchain silently ignores the Makefile's TEST_PARALLEL_WIDTH cap, and the suites' deadlines then flake (CI's Toolchain step fails below 6.3).
-- scripts/test-narrow-pool.sh [swift-testing args | --self-test]: the unit suites on a pool narrowed to a CI runner's size, failing when a pool thread stays blocked. Run after adding a test that waits on a process, semaphore, or timer, or after touching a blocking helper; --self-test after editing scripts/narrow-pool/narrow-pool.c.
+- make test [FILTER=<swift-testing filter>] [TEST_DEADLINE_SECONDS=<n>]: the unit suites, always through make (never a bare swift test; a narrowed run is `make test FILTER=...`), as CI does; budget under 30s, the run prints the live timing; the deadline and the runner's checks: docs/standards/testing.md. Needs Swift 6.3 or later: an older toolchain silently ignores the Makefile's TEST_PARALLEL_WIDTH cap, and the suites' deadlines then flake (CI's Toolchain step fails below 6.3).
+- make test-narrow-pool [ARGS="<swift-testing args> | --self-test"] (scripts/test-narrow-pool.sh, only through make): the unit suites on a pool narrowed to a CI runner's size, failing when a pool thread stays blocked. Run after adding a test that waits on a process, semaphore, or timer, or after touching a blocking helper; --self-test after editing scripts/narrow-pool/narrow-pool.c.
 - make dead-code: the unused-code gate, failing on any finding. Run only through the script (scripts/dead-code.sh), never a bare `periphery scan`. Run after deleting or moving code. CI does not run it; it needs Periphery at the version the script pins, installed locally (https://github.com/peripheryapp/periphery).
 - scripts/smoke.sh: the end-to-end gate, a zsh script run directly, never through bash. Run after touching the supervisor, wire protocol, CLI, or deep links.
 - scripts/smoke-deeplink.sh: Launch Services E2E for directa:// and the only gate covering the launch stand-down. Needs a GUI session; run before merging URL-scheme or app-launch work.
