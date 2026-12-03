@@ -14,6 +14,7 @@ import Testing
             "--kind", "test",
             "--label", "unit suite",
             "--checkout", "/tmp/proj",
+            "--priority", "fast",
             "--workers-min", "2",
             "--workers-max", "6",
             "--extra-mb", "1200",
@@ -24,6 +25,8 @@ import Testing
         #expect(cmd.kind == "test")
         #expect(cmd.label == "unit suite")
         #expect(cmd.checkout == "/tmp/proj")
+        #expect(cmd.priority == .fast)
+        #expect(cmd.priority.wireValue == .fast)
         #expect(cmd.workersMin == 2)
         #expect(cmd.workersMax == 6)
         #expect(cmd.extraMb == 1_200)
@@ -117,6 +120,7 @@ import Testing
             "--kind", "vitest",
             "--label", "unit suite",
             "--pid", "12345",
+            "--priority", "normal",
             "--workers-min", "2",
             "--workers-max", "6",
             "--extra-mb", "800",
@@ -126,6 +130,9 @@ import Testing
         #expect(cmd.kind == "vitest")
         #expect(cmd.label == "unit suite")
         #expect(cmd.ownerPid == 12_345)
+        #expect(cmd.priority == .normal)
+        #expect(cmd.priority.wireValue == .normal)
+        #expect(BudgetPriorityOption.auto.wireValue == nil)
         #expect(cmd.global.json)
         #expect(
             BudgetHold.usageError(

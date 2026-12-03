@@ -132,7 +132,7 @@ import Testing
             cpuCount: 8,
             usablePercent: 75,
             levelPercent: 60,
-            freeDiskMb: 50_000)
+            freeDiskMb: 50_000).admissions
         #expect(admitted.map(\.waiterId) == ["w1", "w2"])
         #expect(admitted.allSatisfy { !$0.backfill })
     }
@@ -145,11 +145,15 @@ import Testing
             BudgetScheduledWaiter(requestMb: 5_000, waiterId: "too-big"),
             BudgetScheduledWaiter(requestMb: 2_000, scale: smallScale, waiterId: "small-1"),
             BudgetScheduledWaiter(requestMb: 3_000, waiterId: "small-2"),
-            BudgetScheduledWaiter(requestMb: 2_000, waiterId: "no-room"),
+            BudgetScheduledWaiter(requestMb: 4_000, waiterId: "burst-1"),
+            BudgetScheduledWaiter(requestMb: 2_000, waiterId: "over-burst"),
         ]
-        // budget = 24000, backfillCap = min(4096, 6000) = 4096
-        // regularLiveMb(18000) + head(10000) = 28000 > 24000 -> backfill allowed
-        let admitted = BudgetPolicy.schedule(
+        // budget = 24000, smallCap = min(4096, 6000) = 4096, burstCeiling = 28096.
+        // regularLiveMb(18000) + head(10000) = 28000 > 24000 -> head blocked by regular work.
+        // small-1 (2000) + small-2 (3000) fit in budget (23000 <= 24000);
+        // burst-1 (4000) fits in burst (27000 <= 28096); over-burst (2000) exceeds burst ceiling.
+        // Because head is blocked by regular work, its bypassCount does not increment.
+        let result = BudgetPolicy.schedule(
             leases: leases,
             queue: queue,
             baseBudgetMb: 24_000,
@@ -158,22 +162,27 @@ import Testing
             usablePercent: 75,
             levelPercent: 60,
             freeDiskMb: 50_000)
-        #expect(admitted.map(\.waiterId) == ["small-1", "small-2"])
-        #expect(admitted.allSatisfy { $0.backfill })
-        #expect(admitted[0].workers == 2)
-        #expect(admitted[0].memoryMb == 2_000)
+        #expect(result.admissions.map(\.waiterId) == ["small-1", "small-2", "burst-1"])
+        #expect(result.admissions.allSatisfy { $0.backfill })
+        #expect(result.admissions[0].workers == 2)
+        #expect(result.admissions[0].memoryMb == 2_000)
+        #expect(result.bypassCounts.isEmpty)
     }
 
-    @Test func backfillFreezesImmediatelyWhenRegularLivePlusHeadFitsBudget() {
+    @Test func fastJobsJumpAheadOfUnblockedHeadUntilAntiStarvationCapFreezesJumps() {
         // Regular work exited; only a 5000 MB backfill job remains.
-        // Head wants 20000 MB (5000 + 20000 > 24000, so head must still wait),
-        // but regularLiveMb(0) + head(20000) <= 24000 -> backfill MUST FREEZE.
+        // Head wants 20000 MB (5000 + 20000 > 24000, so head must wait for backfill to drain),
+        // and regularLiveMb(0) + head(20000) <= 24000 -> jumps count against head's bypass budget.
         let leases = [BudgetScheduledLease(backfill: true, leaseId: "bf1", memoryMb: 5_000)]
         let queue = [
-            BudgetScheduledWaiter(requestMb: 20_000, waiterId: "head"),
-            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "small"),
+            BudgetScheduledWaiter(bypassCount: 0, requestMb: 20_000, waiterId: "head"),
+            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "s1"),
+            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "s2"),
+            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "s3"),
+            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "s4"),
+            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "s5-frozen"),
         ]
-        let admitted = BudgetPolicy.schedule(
+        let firstPass = BudgetPolicy.schedule(
             leases: leases,
             queue: queue,
             baseBudgetMb: 24_000,
@@ -182,7 +191,148 @@ import Testing
             usablePercent: 75,
             levelPercent: 60,
             freeDiskMb: 50_000)
-        #expect(admitted.isEmpty)
+        #expect(firstPass.admissions.map(\.waiterId) == ["s1", "s2", "s3", "s4"])
+        #expect(firstPass.bypassCounts["head"] == BudgetPolicy.maxFastBypasses)
+
+        // Once head hits maxFastBypasses, further small jobs freeze so head never starves.
+        let frozenPass = BudgetPolicy.schedule(
+            leases: leases,
+            queue: [
+                BudgetScheduledWaiter(
+                    bypassCount: BudgetPolicy.maxFastBypasses, requestMb: 20_000, waiterId: "head"),
+                BudgetScheduledWaiter(requestMb: 1_000, waiterId: "s5-frozen"),
+            ],
+            baseBudgetMb: 24_000,
+            budgetMb: 24_000,
+            cpuCount: 12,
+            usablePercent: 75,
+            levelPercent: 60,
+            freeDiskMb: 50_000)
+        #expect(frozenPass.admissions.isEmpty)
+    }
+
+    @Test func smallJobBurstsAboveFullBudgetWhenMemoryAndDiskAreHealthyAndWaitsOtherwise() {
+        let fullLease = [BudgetScheduledLease(backfill: false, leaseId: "huge", memoryMb: 24_000)]
+        let queue = [
+            BudgetScheduledWaiter(requestMb: 2_000, waiterId: "s1"),
+            BudgetScheduledWaiter(requestMb: 2_000, waiterId: "s2"),
+            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "s3-over-cap"),
+        ]
+        // Healthy: burstCeiling = 24000 + 4096 = 28096 -> s1 (26000) and s2 (28000) burst, s3 (29000) waits.
+        let healthy = BudgetPolicy.schedule(
+            leases: fullLease,
+            queue: queue,
+            baseBudgetMb: 24_000,
+            budgetMb: 24_000,
+            cpuCount: 12,
+            usablePercent: 75,
+            levelPercent: 60,
+            freeDiskMb: 50_000)
+        #expect(healthy.admissions.map(\.waiterId) == ["s1", "s2"])
+        #expect(healthy.admissions.allSatisfy { $0.backfill })
+
+        // Unreadable memory probe disables burst above budget (normal budget still works).
+        let nilLevel = BudgetPolicy.schedule(
+            leases: fullLease,
+            queue: queue,
+            baseBudgetMb: 24_000,
+            budgetMb: 24_000,
+            cpuCount: 12,
+            usablePercent: 75,
+            levelPercent: nil,
+            freeDiskMb: 50_000)
+        #expect(nilLevel.admissions.isEmpty)
+
+        // Unreadable disk probe disables burst above budget.
+        let nilDisk = BudgetPolicy.schedule(
+            leases: fullLease,
+            queue: queue,
+            baseBudgetMb: 24_000,
+            budgetMb: 24_000,
+            cpuCount: 12,
+            usablePercent: 75,
+            levelPercent: 60,
+            freeDiskMb: nil)
+        #expect(nilDisk.admissions.isEmpty)
+
+        // Low memory (< 30%) or low disk (< 10 GB) blocks burst.
+        #expect(
+            BudgetPolicy.schedule(
+                leases: fullLease, queue: queue, baseBudgetMb: 24_000, budgetMb: 24_000,
+                cpuCount: 12, usablePercent: 75, levelPercent: 25, freeDiskMb: 50_000
+            ).admissions.isEmpty)
+        #expect(
+            BudgetPolicy.schedule(
+                leases: fullLease, queue: queue, baseBudgetMb: 24_000, budgetMb: 24_000,
+                cpuCount: 12, usablePercent: 75, levelPercent: 60, freeDiskMb: 8_192
+            ).admissions.isEmpty)
+    }
+
+    @Test func explicitPriorityFastPromotesLargerQuickRunAndNormalDemotesSmallLongRun() {
+        let leases = [BudgetScheduledLease(backfill: false, leaseId: "r1", memoryMb: 18_000)]
+        let queue = [
+            BudgetScheduledWaiter(requestMb: 10_000, waiterId: "head"),
+            BudgetScheduledWaiter(priority: .normal, requestMb: 1_000, waiterId: "small-but-long"),
+            BudgetScheduledWaiter(priority: .fast, requestMb: 6_000, waiterId: "big-but-quick"),
+            BudgetScheduledWaiter(priority: .fast, requestMb: 6_000, waiterId: "big-quick-over-burst"),
+        ]
+        // budget = 24000, burstCeiling = 28096.
+        // small-but-long (--priority normal) does NOT jump ahead of head even though 1000 <= 4096.
+        // big-but-quick (--priority fast, 6000) DOES jump ahead (18000 + 6000 = 24000 <= 24000).
+        // big-quick-over-burst (6000) still respects burstCeiling (24000 + 6000 = 30000 > 28096).
+        let result = BudgetPolicy.schedule(
+            leases: leases,
+            queue: queue,
+            baseBudgetMb: 24_000,
+            budgetMb: 24_000,
+            cpuCount: 12,
+            usablePercent: 75,
+            levelPercent: 60,
+            freeDiskMb: 50_000)
+        #expect(result.admissions.map(\.waiterId) == ["big-but-quick"])
+        #expect(result.admissions[0].backfill)
+    }
+
+    @Test func protectedHeadAdmitsFirstAndNextQueuedFastJobBurstsInSamePass() {
+        let queue = [
+            BudgetScheduledWaiter(
+                bypassCount: BudgetPolicy.maxFastBypasses, requestMb: 24_000, waiterId: "protected-head"),
+            BudgetScheduledWaiter(requestMb: 24_000, waiterId: "second-large"),
+            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "small"),
+        ]
+        let result = BudgetPolicy.schedule(
+            leases: [],
+            queue: queue,
+            baseBudgetMb: 24_000,
+            budgetMb: 24_000,
+            cpuCount: 12,
+            usablePercent: 75,
+            levelPercent: 60,
+            freeDiskMb: 50_000)
+        #expect(result.admissions.map(\.waiterId) == ["protected-head", "small"])
+        #expect(!result.admissions[0].backfill)
+        #expect(result.admissions[1].backfill)
+    }
+
+    @Test func smallJobTakesLoneLowMemorySlotAheadOfUnprotectedLargeRun() {
+        // levelPercent 25% (< 30%, >= 15%) allows only one lone run at a time.
+        // Small job runs first so it finishes in seconds instead of waiting behind a huge run.
+        let queue = [
+            BudgetScheduledWaiter(requestMb: 24_000, waiterId: "huge"),
+            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "small-1"),
+            BudgetScheduledWaiter(requestMb: 1_000, waiterId: "small-2"),
+        ]
+        let result = BudgetPolicy.schedule(
+            leases: [],
+            queue: queue,
+            baseBudgetMb: 24_000,
+            budgetMb: 24_000,
+            cpuCount: 12,
+            usablePercent: 75,
+            levelPercent: 25,
+            freeDiskMb: 50_000)
+        #expect(result.admissions.map(\.waiterId) == ["small-1"])
+        #expect(result.bypassCounts["huge"] == 1)
     }
 
     @Test func loneHeadAdmitsEvenWhenDevServerRssTemporarilyDipsBudgetBelowBase() {
@@ -195,7 +345,7 @@ import Testing
             cpuCount: 12,
             usablePercent: 75,
             levelPercent: 60,
-            freeDiskMb: 50_000)
+            freeDiskMb: 50_000).admissions
         #expect(admitted.count == 1)
         // Recorded against baseBudgetMb (10_000), not the momentary dipped budgetMb (4_000).
         #expect(admitted[0].memoryMb == 10_000)
@@ -284,12 +434,13 @@ import Testing
         #expect(unregisteredLine.contains("Nothing to do: this run starts by itself when it can."))
     }
 
-    @Test func backfillFreezesWhenNoRegularLeasesRemainEvenIfDevServersDipBudgetBelowHead() {
+    @Test func backfillFreezesWhenNoRegularLeasesRemainAndHeadReachedBypassCapEvenIfDevServersDipBudgetBelowHead() {
         // Dev servers dipped budgetMb (14576) below headMb (20000); regular work exited (regularLiveMb == 0),
-        // leaving only backfill B1. Backfill MUST freeze so B1 drains and H enters as a lone run.
+        // leaving only backfill B1. Once head hits maxFastBypasses, backfill MUST freeze so B1 drains and H enters alone.
         let leases = [BudgetScheduledLease(backfill: true, leaseId: "bf1", memoryMb: 2_000)]
         let queue = [
-            BudgetScheduledWaiter(requestMb: 20_000, waiterId: "head"),
+            BudgetScheduledWaiter(
+                bypassCount: BudgetPolicy.maxFastBypasses, requestMb: 20_000, waiterId: "head"),
             BudgetScheduledWaiter(requestMb: 1_000, waiterId: "small-2"),
         ]
         let admitted = BudgetPolicy.schedule(
@@ -300,7 +451,7 @@ import Testing
             cpuCount: 12,
             usablePercent: 75,
             levelPercent: 60,
-            freeDiskMb: 50_000)
+            freeDiskMb: 50_000).admissions
         #expect(admitted.isEmpty)
     }
 
@@ -313,7 +464,7 @@ import Testing
             cpuCount: 12,
             usablePercent: 75,
             levelPercent: 60,
-            freeDiskMb: 50_000)
+            freeDiskMb: 50_000).admissions
         #expect(clamped.count == 1)
         #expect(clamped[0].memoryMb == 24_000)
 
@@ -326,12 +477,12 @@ import Testing
             BudgetPolicy.schedule(
                 leases: regular, queue: queue, baseBudgetMb: 24_000, budgetMb: 24_000,
                 cpuCount: 12, usablePercent: 75, levelPercent: 25, freeDiskMb: 50_000
-            ).isEmpty)
+            ).admissions.isEmpty)
         #expect(
             BudgetPolicy.schedule(
                 leases: regular, queue: queue, baseBudgetMb: 24_000, budgetMb: 24_000,
                 cpuCount: 12, usablePercent: 75, levelPercent: 60, freeDiskMb: 8_192
-            ).isEmpty)
+            ).admissions.isEmpty)
     }
 
     @Test func statusFormatterWaitReasonAndLeasedEnvironmentCoverAllBranches() {
@@ -376,7 +527,7 @@ import Testing
             queue: [
                 BudgetWaiterInfo(
                     checkout: "/tmp/app", kind: "browser", label: "e2e", memoryMb: 8_000,
-                    pid: 200, queuedAt: now.addingTimeInterval(-5), stopped: true, waiterId: "w1")
+                    pid: 200, priority: .normal, queuedAt: now.addingTimeInterval(-5), stopped: true, waiterId: "w1")
             ],
             usableCores: 9,
             usablePercent: 75)
@@ -385,6 +536,6 @@ import Testing
         #expect(rendered.contains("memory level unreadable"))
         #expect(rendered.contains("free disk 8 GB (low: prune finished worktrees/caches"))
         #expect(rendered.contains("2w [backfill]"))
-        #expect(rendered.contains("[stopped]"))
+        #expect(rendered.contains("[normal] [stopped]"))
     }
 }

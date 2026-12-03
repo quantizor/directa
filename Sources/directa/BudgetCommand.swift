@@ -5,6 +5,21 @@ import Dispatch
 import Foundation
 import os
 
+/** CLI value for `--priority` on `budget run` and `budget hold`. */
+enum BudgetPriorityOption: String, ExpressibleByArgument, CaseIterable {
+    case auto
+    case fast
+    case normal
+
+    var wireValue: BudgetPriority? {
+        switch self {
+        case .auto: nil
+        case .fast: .fast
+        case .normal: .normal
+        }
+    }
+}
+
 /** Machine-wide memory and CPU budget commands (`directa budget run|hold|status|set`). */
 struct BudgetCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
@@ -35,6 +50,12 @@ struct BudgetRun: AsyncParsableCommand {
 
     @Option(name: .customLong("checkout"), help: "Checkout directory for status and wait lines.")
     var checkout: String?
+
+    @Option(
+        name: .customLong("priority"),
+        help: "Scheduling lane: auto (default, fast when --mb fits the small-job cap), fast, or normal."
+    )
+    var priority: BudgetPriorityOption = .auto
 
     @Option(name: .customLong("workers-min"), help: "Minimum workers when scaling.")
     var workersMin: Int?
@@ -128,6 +149,7 @@ struct BudgetRun: AsyncParsableCommand {
         kind: String,
         label: String?,
         memoryMb: Int,
+        priority: BudgetPriority? = nil,
         scale: BudgetWorkerScale?
     ) -> BudgetAcquireParams {
         BudgetAcquireParams(
@@ -137,6 +159,7 @@ struct BudgetRun: AsyncParsableCommand {
             label: resolvedLabel(explicit: label, command: command),
             memoryMb: memoryMb,
             pid: Int(getpid()),
+            priority: priority,
             scale: scale)
     }
 
@@ -173,6 +196,7 @@ struct BudgetRun: AsyncParsableCommand {
             kind: kind,
             label: label,
             memoryMb: memoryMb,
+            priority: priority.wireValue,
             scale: scale)
 
         let outcome = await Self.acquireWithFallback(
@@ -360,6 +384,12 @@ struct BudgetHold: AsyncParsableCommand {
     @Option(name: .customLong("pid"), help: "Owner PID to record on the lease (defaults to this process).")
     var ownerPid: Int?
 
+    @Option(
+        name: .customLong("priority"),
+        help: "Scheduling lane: auto (default, fast when --mb fits the small-job cap), fast, or normal."
+    )
+    var priority: BudgetPriorityOption = .auto
+
     @Option(name: .customLong("workers-min"), help: "Minimum workers when scaling.")
     var workersMin: Int?
 
@@ -427,6 +457,7 @@ struct BudgetHold: AsyncParsableCommand {
         label: String,
         memoryMb: Int,
         ownerPid: Int?,
+        priority: BudgetPriority? = nil,
         scale: BudgetWorkerScale?
     ) -> BudgetAcquireParams {
         BudgetAcquireParams(
@@ -436,6 +467,7 @@ struct BudgetHold: AsyncParsableCommand {
             label: label,
             memoryMb: memoryMb,
             pid: ownerPid ?? Int(getpid()),
+            priority: priority,
             scale: scale)
     }
 
@@ -481,6 +513,7 @@ struct BudgetHold: AsyncParsableCommand {
             label: label,
             memoryMb: memoryMb,
             ownerPid: ownerPid,
+            priority: priority.wireValue,
             scale: scale)
 
         let outcome = await BudgetRun.acquireWithFallback(

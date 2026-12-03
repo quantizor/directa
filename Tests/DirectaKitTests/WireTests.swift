@@ -913,6 +913,24 @@ import Testing
                 == acquireWithHolder)
         #expect(try JSONCoding.decoder().decode(BudgetAcquireParams.self, from: Data(acquireJson.utf8)) == acquire)
 
+        let acquireWithPriority = BudgetAcquireParams(
+            checkout: "/Users/me/code/app",
+            kind: "test",
+            label: "quick",
+            memoryMb: 6_000,
+            pid: 4_242,
+            priority: .fast)
+        let acquireWithPriorityJson = String(
+            decoding: try JSONCoding.encoder().encode(acquireWithPriority), as: UTF8.self)
+        #expect(
+            acquireWithPriorityJson
+                == #"{"checkout":"/Users/me/code/app","kind":"test","label":"quick","memoryMb":6000,"pid":4242,"priority":"fast"}"#
+        )
+        #expect(
+            try JSONCoding.decoder().decode(
+                BudgetAcquireParams.self, from: Data(acquireWithPriorityJson.utf8))
+                == acquireWithPriority)
+
         let result = BudgetAcquireResult(
             backfill: false, budgetMb: 24_576, leaseId: "lease-1", memoryMb: 7_200, workers: 3)
         let resultJson = String(decoding: try JSONCoding.encoder().encode(result), as: UTF8.self)

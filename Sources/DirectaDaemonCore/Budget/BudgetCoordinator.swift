@@ -53,6 +53,7 @@ public actor BudgetCoordinator {
     }
 
     private struct QueuedWaiter {
+        var bypassCount: Int
         let checkout: String
         let connectionId: UUID
         let continuation: CheckedContinuation<BudgetAcquireOutcome, Never>
@@ -62,6 +63,7 @@ public actor BudgetCoordinator {
         let label: String
         var lastNotifiedAt: Date?
         let pid: Int
+        let priority: BudgetPriority?
         let queuedAt: Date
         let requestMb: Int
         let scale: BudgetWorkerScale?
@@ -70,7 +72,12 @@ public actor BudgetCoordinator {
         let waiterId: String
 
         var scheduled: BudgetScheduledWaiter {
-            BudgetScheduledWaiter(requestMb: requestMb, scale: scale, waiterId: waiterId)
+            BudgetScheduledWaiter(
+                bypassCount: bypassCount,
+                priority: priority,
+                requestMb: requestMb,
+                scale: scale,
+                waiterId: waiterId)
         }
 
         func info(stopped: Bool? = nil) -> BudgetWaiterInfo {
@@ -80,6 +87,7 @@ public actor BudgetCoordinator {
                 label: label,
                 memoryMb: requestMb,
                 pid: pid,
+                priority: priority,
                 queuedAt: queuedAt,
                 stopped: stopped,
                 waiterId: waiterId)
@@ -272,6 +280,7 @@ public actor BudgetCoordinator {
                 return
             }
             let waiter = QueuedWaiter(
+                bypassCount: 0,
                 checkout: canonicalCheckout,
                 connectionId: connectionId,
                 continuation: continuation,
@@ -281,6 +290,7 @@ public actor BudgetCoordinator {
                 label: params.label,
                 lastNotifiedAt: now,
                 pid: params.pid,
+                priority: params.priority,
                 queuedAt: now,
                 requestMb: params.memoryMb,
                 scale: params.scale,
@@ -517,7 +527,7 @@ public actor BudgetCoordinator {
 
         let baseMb = baseBudgetMb(snapshot)
         let budgetMb = effectiveBudgetMb(snapshot)
-        let admissions = BudgetPolicy.schedule(
+        let scheduleResult = BudgetPolicy.schedule(
             leases: leases.map(\.scheduled),
             queue: queue.map(\.scheduled),
             baseBudgetMb: baseMb,
@@ -527,9 +537,15 @@ public actor BudgetCoordinator {
             levelPercent: snapshot.levelPercent,
             freeDiskMb: snapshot.freeDiskMb)
 
+        for (waiterId, count) in scheduleResult.bypassCounts {
+            if let index = queue.firstIndex(where: { $0.waiterId == waiterId }) {
+                queue[index].bypassCount = count
+            }
+        }
+
         let now = probes.now()
         var granted: [(continuation: CheckedContinuation<BudgetAcquireOutcome, Never>, result: BudgetAcquireResult)] = []
-        for admission in admissions {
+        for admission in scheduleResult.admissions {
             guard let index = queue.firstIndex(where: { $0.waiterId == admission.waiterId }) else {
                 continue
             }

@@ -1055,6 +1055,13 @@ public enum BudgetWireEvent {
     public static let waiting = "budget.waiting"
 }
 
+/** Optional scheduling lane override on `budget.acquire`. Absent means
+    automatic classification by requested memory against the small-job cap. */
+public enum BudgetPriority: String, Codable, Equatable, Sendable, CaseIterable {
+    case fast
+    case normal
+}
+
 public struct BudgetWorkerScale: Codable, Equatable, Sendable {
     public var extraMb: Int
     public var maxWorkers: Int
@@ -1100,6 +1107,7 @@ public struct BudgetAcquireParams: Codable, Equatable, Sendable {
     public var label: String
     public var memoryMb: Int
     public var pid: Int
+    public var priority: BudgetPriority?
     public var scale: BudgetWorkerScale?
 
     public init(
@@ -1109,6 +1117,7 @@ public struct BudgetAcquireParams: Codable, Equatable, Sendable {
         label: String,
         memoryMb: Int,
         pid: Int,
+        priority: BudgetPriority? = nil,
         scale: BudgetWorkerScale? = nil
     ) {
         self.checkout = checkout
@@ -1117,6 +1126,7 @@ public struct BudgetAcquireParams: Codable, Equatable, Sendable {
         self.label = label
         self.memoryMb = memoryMb
         self.pid = pid
+        self.priority = priority
         self.scale = scale
     }
 
@@ -1274,6 +1284,7 @@ public struct BudgetWaiterInfo: Codable, Equatable, Sendable {
     public var label: String
     public var memoryMb: Int
     public var pid: Int
+    public var priority: BudgetPriority?
     public var queuedAt: Date
     public var stopped: Bool?
     public var waiterId: String
@@ -1284,6 +1295,7 @@ public struct BudgetWaiterInfo: Codable, Equatable, Sendable {
         label: String,
         memoryMb: Int,
         pid: Int,
+        priority: BudgetPriority? = nil,
         queuedAt: Date,
         stopped: Bool? = nil,
         waiterId: String
@@ -1293,6 +1305,7 @@ public struct BudgetWaiterInfo: Codable, Equatable, Sendable {
         self.label = label
         self.memoryMb = memoryMb
         self.pid = pid
+        self.priority = priority
         self.queuedAt = queuedAt
         self.stopped = stopped
         self.waiterId = waiterId

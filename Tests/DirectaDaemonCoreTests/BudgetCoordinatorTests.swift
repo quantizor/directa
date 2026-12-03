@@ -146,39 +146,127 @@ import Testing
         #expect(bfResult.memoryMb == 2_500)
 
         // 4. Release regular lease r1: regularLiveMb drops to 0 while bf1 (2500 MB) is still live.
-        //    2500 + 8000 = 10500 > 10000 so H must still wait, AND regularLiveMb (0) + 8000 <= 10000
-        //    so backfill MUST FREEZE: a second small job bf2 (1000 MB) must queue behind H!
+        //    2500 + 8000 = 10500 > 10000 so H must still wait. Up to maxFastBypasses (4) small jobs
+        //    may jump ahead of H; the 5th small job MUST freeze behind H so H never starves.
         _ = try await holder.request(
             .budgetRelease, params: BudgetReleaseParams(leaseId: r1.leaseId), expecting: WireEmpty.self)
-        let bf2 = DaemonClient(socketPath: env.socketPath)
-        defer { Task { await bf2.close() } }
-        let bf2Task = Task {
-            try await bf2.requestWithEvents(
+        var bypassClients: [DaemonClient] = []
+        var bypassLeaseIds: [String] = []
+        defer {
+            let toClose = bypassClients
+            Task {
+                for client in toClose { await client.close() }
+            }
+        }
+        for i in 1...BudgetPolicy.maxFastBypasses {
+            let client = DaemonClient(socketPath: env.socketPath)
+            bypassClients.append(client)
+            let granted = try await client.request(
                 .budgetAcquire,
                 params: BudgetAcquireParams(
-                    checkout: "/tmp/p", kind: "typecheck", label: "small-2", memoryMb: 1_000, pid: Int(getpid())),
+                    checkout: "/tmp/p", kind: "typecheck", label: "jump-\(i)", memoryMb: 500, pid: Int(getpid())),
+                expecting: BudgetAcquireResult.self)
+            #expect(granted.backfill)
+            bypassLeaseIds.append(granted.leaseId)
+        }
+
+        let frozen = DaemonClient(socketPath: env.socketPath)
+        defer { Task { await frozen.close() } }
+        let frozenTask = Task {
+            try await frozen.requestWithEvents(
+                .budgetAcquire,
+                params: BudgetAcquireParams(
+                    checkout: "/tmp/p", kind: "typecheck", label: "small-frozen", memoryMb: 500, pid: Int(getpid())),
                 expecting: BudgetAcquireResult.self,
                 readTimeoutSeconds: 10,
                 onEvent: { _, _ in })
         }
-        let bf2QueuedBehindHead = try await eventually(within: .seconds(3)) {
-            await env.coordinator.status().queue.map(\.label) == ["head", "small-2"]
+        let frozenQueuedBehindHead = try await eventually(within: .seconds(3)) {
+            await env.coordinator.status().queue.map(\.label) == ["head", "small-frozen"]
         }
-        #expect(bf2QueuedBehindHead)
+        #expect(frozenQueuedBehindHead)
 
-        // 5. Release bf1 -> head admits first, and small-2 (1000 MB) fits beside head (8000 + 1000 <= 10000).
+        // 5. Release bf1 and the 4 jump leases -> protected head admits first, and small-frozen (500 MB) fits beside it.
+        for (client, leaseId) in zip(bypassClients, bypassLeaseIds) {
+            _ = try await client.request(
+                .budgetRelease, params: BudgetReleaseParams(leaseId: leaseId), expecting: WireEmpty.self)
+        }
         _ = try await bf1.request(
             .budgetRelease, params: BudgetReleaseParams(leaseId: bfResult.leaseId), expecting: WireEmpty.self)
         let headResult = try await headTask.value
         #expect(!headResult.backfill)
         #expect(headResult.memoryMb == 8_000)
-        let bf2Result = try await bf2Task.value
-        #expect(!bf2Result.backfill)
+        let frozenResult = try await frozenTask.value
+        #expect(!frozenResult.backfill)
 
-        await bf2.close()
+        for client in bypassClients {
+            await client.close()
+        }
+        await frozen.close()
         await bf1.close()
         await headClient.close()
         await holder.close()
+    }
+
+    @Test func smallJobBurstsAboveFullBudgetWhileHealthyAndExplicitNormalWaits() async throws {
+        let probes = MutableProbes()
+        let env = try await startBudgetServer(probes: probes.makeProbes(), overrideMb: 10_000)
+        defer { Task { await env.cleanup() } }
+
+        // Large lease consumes 100% of the 10000 MB budget.
+        let large = DaemonClient(socketPath: env.socketPath)
+        defer { Task { await large.close() } }
+        let largeGrant = try await large.request(
+            .budgetAcquire,
+            params: BudgetAcquireParams(
+                checkout: "/tmp/p", kind: "browser", label: "e2e", memoryMb: 10_000, pid: Int(getpid())),
+            expecting: BudgetAcquireResult.self)
+        #expect(!largeGrant.backfill)
+
+        // Small job (1000 MB <= smallCap 2500 MB) bursts right through while probes are healthy.
+        let small = DaemonClient(socketPath: env.socketPath)
+        defer { Task { await small.close() } }
+        let smallGrant = try await small.request(
+            .budgetAcquire,
+            params: BudgetAcquireParams(
+                checkout: "/tmp/p", kind: "typecheck", label: "tsc", memoryMb: 1_000, pid: Int(getpid())),
+            expecting: BudgetAcquireResult.self)
+        #expect(smallGrant.backfill)
+        #expect(smallGrant.memoryMb == 1_000)
+
+        // Same-sized job explicitly marked --priority normal must wait instead of bursting.
+        let demoted = DaemonClient(socketPath: env.socketPath)
+        defer { Task { await demoted.close() } }
+        let demotedTask = Task {
+            try await demoted.requestWithEvents(
+                .budgetAcquire,
+                params: BudgetAcquireParams(
+                    checkout: "/tmp/p",
+                    kind: "bench",
+                    label: "long-small",
+                    memoryMb: 1_000,
+                    pid: Int(getpid()),
+                    priority: .normal),
+                expecting: BudgetAcquireResult.self,
+                readTimeoutSeconds: 10,
+                onEvent: { _, _ in })
+        }
+        let demotedQueued = try await eventually(within: .seconds(3)) {
+            let queue = await env.coordinator.status().queue
+            return queue.map(\.label) == ["long-small"] && queue.first?.priority == .normal
+        }
+        #expect(demotedQueued)
+
+        _ = try await small.request(
+            .budgetRelease, params: BudgetReleaseParams(leaseId: smallGrant.leaseId), expecting: WireEmpty.self)
+        _ = try await large.request(
+            .budgetRelease, params: BudgetReleaseParams(leaseId: largeGrant.leaseId), expecting: WireEmpty.self)
+        let demotedGrant = try await demotedTask.value
+        #expect(!demotedGrant.backfill)
+
+        await demoted.close()
+        await small.close()
+        await large.close()
     }
 
     @Test func sigkillOfLeasedProcessImmediatelyReclaimsLeaseAndAdmitsWaiter() async throws {

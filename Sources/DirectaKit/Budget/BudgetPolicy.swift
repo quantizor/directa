@@ -25,11 +25,21 @@ public struct BudgetScheduledLease: Equatable, Sendable {
 
 /** Minimal queued waiter view `BudgetPolicy` schedules against. */
 public struct BudgetScheduledWaiter: Equatable, Sendable {
+    public var bypassCount: Int
+    public var priority: BudgetPriority?
     public var requestMb: Int
     public var scale: BudgetWorkerScale?
     public var waiterId: String
 
-    public init(requestMb: Int, scale: BudgetWorkerScale? = nil, waiterId: String) {
+    public init(
+        bypassCount: Int = 0,
+        priority: BudgetPriority? = nil,
+        requestMb: Int,
+        scale: BudgetWorkerScale? = nil,
+        waiterId: String
+    ) {
+        self.bypassCount = bypassCount
+        self.priority = priority
         self.requestMb = requestMb
         self.scale = scale
         self.waiterId = waiterId
@@ -51,6 +61,18 @@ public struct BudgetAdmission: Equatable, Sendable {
     }
 }
 
+/** Output of `BudgetPolicy.schedule`: ordered admissions plus updated
+    anti-starvation bypass counts for still-queued regular waiters. */
+public struct BudgetScheduleResult: Equatable, Sendable {
+    public var admissions: [BudgetAdmission]
+    public var bypassCounts: [String: Int]
+
+    public init(admissions: [BudgetAdmission], bypassCounts: [String: Int] = [:]) {
+        self.admissions = admissions
+        self.bypassCounts = bypassCounts
+    }
+}
+
 /** Pure machine-wide memory/CPU budget policy, scheduling state machine, and
     human-readable formatters. All I/O and clocks stay in `DirectaDaemonCore`
     and the CLI so every invariant is exhaustively unit-testable. */
@@ -64,6 +86,7 @@ public enum BudgetPolicy {
     public static let leaseEnvironmentKey = "DIRECTA_BUDGET_LEASE"
     public static let levelAlwaysWaitBelowPercent = 15
     public static let levelWaitBelowPercent = 30
+    public static let maxFastBypasses = 4
     public static let maxMemoryMb = 1_048_576
     public static let maxUsablePercent = 95
     public static let maxWorkers = 1_024
@@ -112,6 +135,31 @@ public enum BudgetPolicy {
         min(backfillMaxMb, max(0, Int((Double(budgetMb) * backfillBudgetFraction).rounded(.down))))
     }
 
+    /** True when a run qualifies for the fast lane: explicit `.fast`, or
+        automatic (`nil`) when its requested memory fits within the small-job
+        cap. Explicit `.normal` opts out regardless of size. */
+    public static func isFastJob(
+        requestMb: Int, priority: BudgetPriority?, budgetMb: Int
+    ) -> Bool {
+        switch priority {
+        case .fast:
+            return true
+        case .normal:
+            return false
+        case nil:
+            return requestMb <= backfillCapMb(budgetMb: budgetMb)
+        }
+    }
+
+    /** Bursting above `budgetMb` requires positive proof that live free memory
+        and free disk are both above their healthy floors. */
+    public static func canBurst(levelPercent: Int?, freeDiskMb: Int?) -> Bool {
+        guard let levelPercent, levelPercent >= levelWaitBelowPercent,
+            let freeDiskMb, freeDiskMb >= diskWaitBelowMb
+        else { return false }
+        return true
+    }
+
     /** Health floor gate shared by admission and wait-reason reporting. Nil
         probes disable their own floor so a failing probe never bricks runs. */
     public static func healthWaitReason(
@@ -154,15 +202,21 @@ public enum BudgetPolicy {
         return (memoryMb: memoryMb + extra * scale.extraMb, workers: scale.minWorkers + extra)
     }
 
-    /** FIFO + non-starving backfill scheduler.
-        1. Admit head waiters in FIFO order while health floors pass and the
-           head fits (a lone run admits even if dev-server RSS temporarily
-           pushed `budgetMb` below `baseBudgetMb`).
-        2. When head `H` cannot admit and `regularLiveMb + hMb > budgetMb`,
-           scan behind `H` in FIFO order and backfill small jobs
-           (`requestMb <= min(4096, floor(budgetMb * 0.25))`) at `minWorkers`.
-        3. The instant `regularLiveMb + hMb <= budgetMb`, freeze new backfill
-           so `H` enters as soon as in-flight short backfill jobs exit. */
+    /** Fast-lane priority + pressure-gated burst scheduler with anti-starvation.
+        Repeats until a pass admits nothing:
+        1. Drain fast waiters already at the head of the queue (normal admission
+           within `budgetMb`, or burst up to `budgetMb + smallCap` at
+           `minWorkers` while memory and disk probes are healthy).
+        2. When a regular waiter `H` sits at the head, admit queued fast waiters
+           behind `H` at `minWorkers` (`backfill: true`) within `budgetMb` or
+           the pressure-gated burst ceiling. While `H` is blocked by running
+           regular work, fast jobs pass freely; once `H` is unblocked by
+           regular work, each fast jump increments `H.bypassCount` until
+           `maxFastBypasses`, after which `H` is protected and freezes further
+           jumps so it never starves.
+        3. Admit regular head waiters in FIFO order while health floors pass
+           and the head fits (a lone run admits even if dev-server RSS
+           temporarily pushed `budgetMb` below `baseBudgetMb`). */
     public static func schedule(
         leases: [BudgetScheduledLease],
         queue: [BudgetScheduledWaiter],
@@ -172,89 +226,145 @@ public enum BudgetPolicy {
         usablePercent: Int,
         levelPercent: Int?,
         freeDiskMb: Int?
-    ) -> [BudgetAdmission] {
+    ) -> BudgetScheduleResult {
         var liveLeases = leases
         var remaining = queue
         var admitted: [BudgetAdmission] = []
+        var bypassCounts: [String: Int] = [:]
 
         var liveMb = liveLeases.reduce(0) { $0 + $1.memoryMb }
         var regularLiveMb = liveLeases.reduce(0) { $0 + ($1.backfill ? 0 : $1.memoryMb) }
 
-        while let head = remaining.first {
-            if healthWaitReason(levelPercent: levelPercent, freeDiskMb: freeDiskMb, liveCount: liveLeases.count) != nil {
-                break
-            }
-            let headMb = min(head.requestMb, baseBudgetMb)
-            let fits = liveLeases.isEmpty || (liveMb + headMb <= budgetMb)
-            guard fits else { break }
+        let smallCap = backfillCapMb(budgetMb: budgetMb)
+        let burstCeilingMb = budgetMb + smallCap
+        let burstAllowed = canBurst(levelPercent: levelPercent, freeDiskMb: freeDiskMb)
 
+        func healthBlocked() -> Bool {
+            healthWaitReason(
+                levelPercent: levelPercent, freeDiskMb: freeDiskMb, liveCount: liveLeases.count) != nil
+        }
+
+        func admitRegular(_ waiter: BudgetScheduledWaiter, effectiveMb: Int) {
             let grantedMemoryMb: Int
             let grantedWorkers: Int?
-            if let scale = head.scale {
+            if let scale = waiter.scale {
                 let granted = grantWorkers(
                     budgetMb: budgetMb,
                     cpuCount: cpuCount,
                     usablePercent: usablePercent,
                     levelPercent: levelPercent,
                     liveMb: liveMb,
-                    memoryMb: headMb,
+                    memoryMb: effectiveMb,
                     scale: scale,
                     allowGrowth: true)
                 grantedMemoryMb = granted.memoryMb
                 grantedWorkers = granted.workers
             } else {
-                grantedMemoryMb = headMb
+                grantedMemoryMb = effectiveMb
                 grantedWorkers = nil
             }
-
             admitted.append(
                 BudgetAdmission(
                     backfill: false,
                     memoryMb: grantedMemoryMb,
-                    waiterId: head.waiterId,
+                    waiterId: waiter.waiterId,
                     workers: grantedWorkers))
             liveLeases.append(
-                BudgetScheduledLease(backfill: false, leaseId: head.waiterId, memoryMb: grantedMemoryMb))
+                BudgetScheduledLease(backfill: false, leaseId: waiter.waiterId, memoryMb: grantedMemoryMb))
             liveMb += grantedMemoryMb
             regularLiveMb += grantedMemoryMb
-            remaining.removeFirst()
         }
 
-        guard remaining.count > 1, let head = remaining.first else {
-            return admitted
+        func admitFastLane(_ waiter: BudgetScheduledWaiter, effectiveMb: Int) {
+            let grantedWorkers = waiter.scale?.minWorkers
+            admitted.append(
+                BudgetAdmission(
+                    backfill: true,
+                    memoryMb: effectiveMb,
+                    waiterId: waiter.waiterId,
+                    workers: grantedWorkers))
+            liveLeases.append(
+                BudgetScheduledLease(backfill: true, leaseId: waiter.waiterId, memoryMb: effectiveMb))
+            liveMb += effectiveMb
         }
 
-        let headMb = min(head.requestMb, baseBudgetMb)
-        guard regularLiveMb > 0, regularLiveMb + headMb > budgetMb else {
-            return admitted
-        }
+        while !remaining.isEmpty {
+            let admittedBeforePass = admitted.count
 
-        if healthWaitReason(levelPercent: levelPercent, freeDiskMb: freeDiskMb, liveCount: liveLeases.count) != nil {
-            return admitted
-        }
+            while let head = remaining.first,
+                isFastJob(requestMb: head.requestMb, priority: head.priority, budgetMb: budgetMb)
+            {
+                if healthBlocked() { break }
+                let headMb = min(head.requestMb, baseBudgetMb)
+                if liveLeases.isEmpty || (liveMb + headMb <= budgetMb) {
+                    admitRegular(head, effectiveMb: headMb)
+                    remaining.removeFirst()
+                } else if burstAllowed, liveMb + headMb <= burstCeilingMb {
+                    admitFastLane(head, effectiveMb: headMb)
+                    remaining.removeFirst()
+                } else {
+                    break
+                }
+            }
 
-        let cap = backfillCapMb(budgetMb: budgetMb)
-        var index = 1
-        while index < remaining.count {
-            let candidate = remaining[index]
-            if candidate.requestMb <= cap, liveMb + candidate.requestMb <= budgetMb {
-                let grantedWorkers = candidate.scale?.minWorkers
-                admitted.append(
-                    BudgetAdmission(
-                        backfill: true,
-                        memoryMb: candidate.requestMb,
-                        waiterId: candidate.waiterId,
-                        workers: grantedWorkers))
-                liveLeases.append(
-                    BudgetScheduledLease(backfill: true, leaseId: candidate.waiterId, memoryMb: candidate.requestMb))
-                liveMb += candidate.requestMb
-                remaining.remove(at: index)
-            } else {
-                index += 1
+            if remaining.count > 1,
+                let head = remaining.first,
+                !isFastJob(requestMb: head.requestMb, priority: head.priority, budgetMb: budgetMb),
+                !healthBlocked()
+            {
+                let headMb = min(head.requestMb, baseBudgetMb)
+                let headBlockedByRegular = regularLiveMb > 0 && (regularLiveMb + headMb > budgetMb)
+                let headProtected = !headBlockedByRegular && head.bypassCount >= maxFastBypasses
+
+                if !headProtected {
+                    var index = 1
+                    while index < remaining.count {
+                        if healthBlocked() { break }
+                        let candidate = remaining[index]
+                        guard isFastJob(
+                            requestMb: candidate.requestMb, priority: candidate.priority, budgetMb: budgetMb)
+                        else {
+                            index += 1
+                            continue
+                        }
+                        let candidateMb = min(candidate.requestMb, baseBudgetMb)
+                        let fitsBudget = liveLeases.isEmpty || (liveMb + candidateMb <= budgetMb)
+                        let fitsBurst = burstAllowed && (liveMb + candidateMb <= burstCeilingMb)
+                        if fitsBudget || fitsBurst {
+                            admitFastLane(candidate, effectiveMb: candidateMb)
+                            remaining.remove(at: index)
+                            if !headBlockedByRegular {
+                                remaining[0].bypassCount += 1
+                                bypassCounts[remaining[0].waiterId] = remaining[0].bypassCount
+                                if remaining[0].bypassCount >= maxFastBypasses {
+                                    break
+                                }
+                            }
+                        } else {
+                            index += 1
+                        }
+                    }
+                }
+            }
+
+            while let head = remaining.first,
+                !isFastJob(requestMb: head.requestMb, priority: head.priority, budgetMb: budgetMb)
+            {
+                if healthBlocked() { break }
+                let headMb = min(head.requestMb, baseBudgetMb)
+                let fits = liveLeases.isEmpty || (liveMb + headMb <= budgetMb)
+                guard fits else { break }
+                admitRegular(head, effectiveMb: headMb)
+                bypassCounts.removeValue(forKey: head.waiterId)
+                remaining.removeFirst()
+            }
+
+            if admitted.count == admittedBeforePass {
+                break
             }
         }
 
-        return admitted
+        return BudgetScheduleResult(admissions: admitted, bypassCounts: bypassCounts)
     }
 
     /** Explains why a queued waiter cannot admit right now. Priority for a
@@ -449,9 +559,10 @@ public enum BudgetStatusFormatter {
             for (index, waiter) in status.queue.enumerated() {
                 let checkout = MonitorSanitizer.sanitize((waiter.checkout as NSString).lastPathComponent)
                 let age = BudgetPolicy.formatAge(seconds: now.timeIntervalSince(waiter.queuedAt))
+                let priorityPart = waiter.priority.map { " [\($0.rawValue)]" } ?? ""
                 let stoppedPart = waiter.stopped == true ? " [stopped]" : ""
                 lines.append(
-                    "  #\(index + 1) \(MonitorSanitizer.sanitize(waiter.kind)) \"\(MonitorSanitizer.sanitize(waiter.label))\" · \(checkout) · pid \(waiter.pid) · waiting \(age) · \(waiter.memoryMb) MB\(stoppedPart)"
+                    "  #\(index + 1) \(MonitorSanitizer.sanitize(waiter.kind)) \"\(MonitorSanitizer.sanitize(waiter.label))\" · \(checkout) · pid \(waiter.pid) · waiting \(age) · \(waiter.memoryMb) MB\(priorityPart)\(stoppedPart)"
                 )
             }
         }
