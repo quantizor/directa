@@ -7,7 +7,60 @@ import Testing
 
 @testable import DirectaDaemonCore
 
-@Suite(.serialized, .temporaryTree) struct BudgetCoordinatorTests {
+private final class Teardowns: Sendable {
+    @TaskLocal static var current: Teardowns?
+
+    private let pending = OSAllocatedUnfairLock(initialState: [@Sendable () async -> Void]())
+
+    func add(_ work: @escaping @Sendable () async -> Void) {
+        pending.withLock { $0.append(work) }
+    }
+
+    func runNewestFirst() async {
+        let works = pending.withLock { state in
+            defer { state = [] }
+            return state
+        }
+        for work in works.reversed() { await work() }
+    }
+}
+
+private func onTeardown(_ work: @escaping @Sendable () async -> Void) {
+    guard let teardowns = Teardowns.current else {
+        Issue.record("onTeardown was called outside a budget test scope; add .budgetTeardown to the suite")
+        return
+    }
+    teardowns.add(work)
+}
+
+private struct BudgetTeardown: SuiteTrait, TestScoping, TestTrait {
+    var isRecursive: Bool { true }
+
+    func scopeProvider(for test: Test, testCase: Test.Case?) -> Self? {
+        testCase == nil ? nil : self
+    }
+
+    func provideScope(
+        for test: Test, testCase: Test.Case?, performing function: @Sendable () async throws -> Void
+    ) async throws {
+        try await TemporaryTree.withScope(label: test.name) { _ in
+            let teardowns = Teardowns()
+            do {
+                try await Teardowns.$current.withValue(teardowns) { try await function() }
+            } catch {
+                await teardowns.runNewestFirst()
+                throw error
+            }
+            await teardowns.runNewestFirst()
+        }
+    }
+}
+
+extension Trait where Self == BudgetTeardown {
+    fileprivate static var budgetTeardown: Self { BudgetTeardown() }
+}
+
+@Suite(.serialized, .budgetTeardown) struct BudgetCoordinatorTests {
     /** A wall-clock instant with whole milliseconds, so a lease's `startedAt`
         survives the file's millisecond timestamps unchanged. */
     private static let fixedNow = Date(timeIntervalSince1970: 1_752_868_000)
@@ -188,8 +241,7 @@ import Testing
         socketPath: String,
         coordinator: BudgetCoordinator,
         configFile: URL,
-        leasesFile: URL,
-        cleanup: @Sendable () async -> Void
+        leasesFile: URL
     ) {
         let base = try TemporaryTree.directory(named: "budget")
         let paths = DirectaPaths(
@@ -209,27 +261,37 @@ import Testing
         let socketPath = "/tmp/directa-bgt-\(UUID().uuidString.prefix(8)).sock"
         let server = try ControlServer(router: router, socketPath: socketPath)
         try await server.startAccepting()
-        return (
-            socketPath,
-            coordinator,
-            paths.budgetConfigFile,
-            paths.budgetLeasesFile,
-            {
-                await coordinator.stop()
-                _ = server
-                try? FileManager.default.removeItem(atPath: socketPath)
+        onTeardown {
+            let reclaimed = try? await eventually(within: .seconds(3)) {
+                let status = await coordinator.status()
+                return status.leases.isEmpty && status.queue.isEmpty
             }
-        )
+            if reclaimed != true {
+                Issue.record("the budget server still held a lease or a waiter after every client closed")
+            }
+            await coordinator.stop()
+            _ = server
+            try? FileManager.default.removeItem(atPath: socketPath)
+        }
+        return (socketPath, coordinator, paths.budgetConfigFile, paths.budgetLeasesFile)
+    }
+
+    private func socketClient(_ socketPath: String) -> DaemonClient {
+        let client = DaemonClient(socketPath: socketPath)
+        onTeardown { await client.close() }
+        return client
     }
 
     private func directCoordinator(
         in dir: URL, probes: BudgetProbes, log: TelemetryLog? = nil
     ) -> BudgetCoordinator {
-        BudgetCoordinator(
+        let coordinator = BudgetCoordinator(
             configFile: dir.appending(path: "budget.json"),
             leasesFile: leasesFile(in: dir),
             log: log,
             probes: probes)
+        onTeardown { await coordinator.stop() }
+        return coordinator
     }
 
     private func leasesFile(in dir: URL) -> URL {
@@ -378,7 +440,6 @@ import Testing
         let dir = try TemporaryTree.directory(named: "budget-lanes")
         let probes = MutableProbes { $0.physicalMb = 7_000 }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
         let events = WaitingEvents()
 
         let firstConnection = UUID()
@@ -431,7 +492,6 @@ import Testing
             $0.now = start
         }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
         let events = WaitingEvents()
 
         _ = try await admit(coordinator, acquireParams(checkout: dir, label: "running", pid: 70_001))
@@ -497,7 +557,6 @@ import Testing
             $0.swapTrafficBytes = 0
         }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
         let events = WaitingEvents()
 
         _ = try await admit(coordinator, acquireParams(checkout: dir, label: "running", pid: 70_001))
@@ -542,7 +601,6 @@ import Testing
         let dir = try TemporaryTree.directory(named: "budget-critical")
         let probes = MutableProbes { $0.pressureLevel = 4 }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
         let events = WaitingEvents()
         #expect(probes.machineReads == 0)
 
@@ -579,7 +637,6 @@ import Testing
         let start = Self.fixedNow
         let probes = MutableProbes { $0.now = start }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes(), log: makeLog(in: logDir))
-        defer { Task { await coordinator.stop() } }
 
         let root: pid_t = 70_100
         probes.startRoot(root, mb: 0)
@@ -622,7 +679,6 @@ import Testing
         let start = Self.fixedNow
         let probes = MutableProbes { $0.now = start }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes(), log: makeLog(in: logDir))
-        defer { Task { await coordinator.stop() } }
 
         let root: pid_t = 70_101
         probes.startRoot(root, mb: 0)
@@ -655,7 +711,6 @@ import Testing
         let start = Self.fixedNow
         let probes = MutableProbes { $0.now = start }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes(), log: makeLog(in: logDir))
-        defer { Task { await coordinator.stop() } }
 
         let warmingRoot: pid_t = 70_102
         probes.startRoot(warmingRoot, mb: 0)
@@ -711,7 +766,6 @@ import Testing
             $0.megabytes[9_001] = 1_500
         }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
 
         let root: pid_t = 70_104
         probes.startRoot(root, mb: 0)
@@ -745,7 +799,6 @@ import Testing
         let dir = try TemporaryTree.directory(named: "budget-pending")
         let probes = MutableProbes()
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
 
         let root: pid_t = 70_105
         probes.startRoot(root, mb: 0)
@@ -774,7 +827,6 @@ import Testing
             $0.pressureLevel = nil
         }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
 
         let status = await coordinator.status()
         #expect(status.occupiedMb == nil)
@@ -795,7 +847,6 @@ import Testing
         }
         let cadence = BudgetCadence(statusReuse: .seconds(3_600), steady: .seconds(3_600), warming: .seconds(3_600))
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes(cadence: cadence))
-        defer { Task { await coordinator.stop() } }
 
         #expect(await coordinator.status().devServerMb == 1_500)
         probes.state.withLock {
@@ -814,7 +865,6 @@ import Testing
         let dir = try TemporaryTree.directory(named: "budget-dev-change")
         let probes = MutableProbes()
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
 
         _ = try await admit(coordinator, acquireParams(checkout: dir, label: "live", pid: 70_001))
         let before = probes.machineReads
@@ -828,7 +878,6 @@ import Testing
         let probes = MutableProbes()
         let coordinator = directCoordinator(
             in: dir, probes: probes.makeProbes(cadence: Self.liveCadence))
-        defer { Task { await coordinator.stop() } }
 
         _ = await coordinator.status()
         let idleReads = probes.machineReads
@@ -863,7 +912,6 @@ import Testing
         try seed([restoredRow(holder: holder.identity, pid: holder.pid)], in: dir)
         let probes = MutableProbes()
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes(cadence: Self.liveCadence))
-        defer { Task { await coordinator.stop() } }
         await coordinator.restore()
         #expect(try await eventually(within: .seconds(3)) { probes.machineReads >= 2 })
 
@@ -888,7 +936,6 @@ import Testing
         let probes = MutableProbes()
         let cadence = BudgetCadence(statusReuse: .zero, steady: .milliseconds(400), warming: .milliseconds(20))
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes(cadence: cadence))
-        defer { Task { await coordinator.stop() } }
         await coordinator.restore()
 
         let firstSample = try await eventually(within: .seconds(3)) { probes.machineReads >= 1 }
@@ -924,7 +971,6 @@ import Testing
         }
         let coordinator = directCoordinator(
             in: dir, probes: probes.makeProbes(processIdentity: { Self.fakeIdentity($0) }))
-        defer { Task { await coordinator.stop() } }
 
         let cases: [(label: String, pid: pid_t, holder: pid_t?, root: pid_t, measured: Bool)] = [
             ("normal", 700, 70_002, 700, true),
@@ -972,7 +1018,6 @@ import Testing
             $0.megabytes[holder.pid] = 2_500
         }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
         await coordinator.restore()
 
         let before = try #require(await coordinator.status().leases.first)
@@ -1006,7 +1051,6 @@ import Testing
             $0.megabytes[root.pid] = 800
         }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
         await coordinator.restore()
 
         let status = await coordinator.status()
@@ -1034,7 +1078,6 @@ import Testing
             $0.megabytes[holder.pid] = 800
         }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
         await coordinator.restore()
 
         let restored = try #require(await coordinator.status().leases.first)
@@ -1064,7 +1107,6 @@ import Testing
             $0.megabytes[holder.pid] = 800
         }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
         await coordinator.restore()
 
         let restored = try #require(await coordinator.status().leases.first)
@@ -1089,14 +1131,11 @@ import Testing
         }
         let env = try await startBudgetServer(
             probes: probes.makeProbes(cadence: Self.liveCadence), log: makeLog(in: logDir))
-        defer { Task { await env.cleanup() } }
 
         let labels: [(String, BudgetLane)] = [("idle-run", .idle), ("default-run", .default), ("fast-run", .fast)]
-        var clients: [DaemonClient] = []
         var tasks: [Task<BudgetAcquireResult, Error>] = []
         for (label, lane) in labels {
-            let client = DaemonClient(socketPath: env.socketPath)
-            clients.append(client)
+            let client = socketClient(env.socketPath)
             tasks.append(
                 acquireOverSocket(
                     client,
@@ -1119,15 +1158,27 @@ import Testing
         let admitted = try readBudgetLog(in: logDir).filter { $0.event == .admitted }
         #expect(admitted.map(\.label) == ["fast-run", "default-run", "idle-run"])
         #expect(admitted.map(\.queueDepth) == [0, 0, 0])
-        for client in clients { await client.close() }
-        let reclaimed = try await eventually(within: .seconds(3)) { await env.coordinator.status().leases.isEmpty }
-        #expect(reclaimed)
+    }
+
+    @Test func aBudgetServersCleanupReclaimsEveryClosedClientsLeaseBeforeTheScopeEnds() async throws {
+        let served = OSAllocatedUnfairLock<BudgetCoordinator?>(initialState: nil)
+        onTeardown {
+            guard let coordinator = served.withLock({ $0 }) else { return }
+            #expect(await coordinator.status().leases.map(\.label) == [])
+        }
+
+        let env = try await startBudgetServer(probes: MutableProbes().makeProbes())
+        served.withLock { $0 = env.coordinator }
+        let client = socketClient(env.socketPath)
+        let lease = acquireOverSocket(
+            client, BudgetAcquireParams(checkout: "/tmp/p", kind: "test", label: "held", pid: Int(getpid())))
+        _ = try await lease.value
+        #expect(await leaseLabels(env.coordinator) == ["held"])
     }
 
     @Test func sigkillOfLeasedProcessImmediatelyReclaimsLeaseAndAdmitsWaiter() async throws {
         let probes = MutableProbes { $0.physicalMb = 6_000 }
         let env = try await startBudgetServer(probes: probes.makeProbes())
-        defer { Task { await env.cleanup() } }
 
         let script = """
         import json, os, socket, sys, time
@@ -1159,8 +1210,7 @@ import Testing
         }
         #expect(acquired)
 
-        let waiter = DaemonClient(socketPath: env.socketPath)
-        defer { Task { await waiter.close() } }
+        let waiter = socketClient(env.socketPath)
         let waiterTask = acquireOverSocket(
             waiter, BudgetAcquireParams(checkout: "/tmp/p", kind: "test", label: "after-kill", pid: Int(getpid())))
         let queued = try await eventually(within: .seconds(3)) {
@@ -1183,10 +1233,8 @@ import Testing
     @Test func sigkillOfQueuedHeadWaiterRemovesItAndLeavesTheNextWaiterQueued() async throws {
         let probes = MutableProbes { $0.physicalMb = 6_000 }
         let env = try await startBudgetServer(probes: probes.makeProbes(cadence: Self.liveCadence))
-        defer { Task { await env.cleanup() } }
 
-        let holder = DaemonClient(socketPath: env.socketPath)
-        defer { Task { await holder.close() } }
+        let holder = socketClient(env.socketPath)
         let held = try await holder.request(
             .budgetAcquire,
             params: BudgetAcquireParams(
@@ -1217,8 +1265,7 @@ import Testing
         }
         #expect(victimQueued)
 
-        let waiter2 = DaemonClient(socketPath: env.socketPath)
-        defer { Task { await waiter2.close() } }
+        let waiter2 = socketClient(env.socketPath)
         let waiter2Task = acquireOverSocket(
             waiter2, BudgetAcquireParams(checkout: "/tmp/p", kind: "test", label: "second", pid: 70_602))
         let bothQueued = try await eventually(within: .seconds(3)) {
@@ -1247,10 +1294,8 @@ import Testing
     @Test func configureWakesAWaiterThePercentHeldAndRefusesAPercentOutOfRange() async throws {
         let probes = MutableProbes()
         let env = try await startBudgetServer(probes: probes.makeProbes(cadence: Self.liveCadence))
-        defer { Task { await env.cleanup() } }
 
-        let client = DaemonClient(socketPath: env.socketPath)
-        defer { Task { await client.close() } }
+        let client = socketClient(env.socketPath)
         let admitted = try await client.request(
             .budgetAcquire,
             params: BudgetAcquireParams(checkout: "/tmp/p", kind: "test", label: "first", pid: 70_701),
@@ -1264,8 +1309,7 @@ import Testing
         #expect(cfg10.thresholdMb == 3_276)
         #expect(try AtomicFile.load(BudgetConfigFile.self, from: env.configFile)?.sharePercent == 10)
 
-        let bigWaiter = DaemonClient(socketPath: env.socketPath)
-        defer { Task { await bigWaiter.close() } }
+        let bigWaiter = socketClient(env.socketPath)
         let bigTask = acquireOverSocket(
             bigWaiter, BudgetAcquireParams(checkout: "/tmp/p", kind: "build", label: "big", pid: 70_702))
         let bigQueued = try await eventually(within: .seconds(3)) {
@@ -1307,7 +1351,6 @@ import Testing
         let dir = try TemporaryTree.directory(named: "budget-old-config")
         try Data(#"{"usablePercent":55}"#.utf8).write(to: dir.appending(path: "budget.json"))
         let coordinator = directCoordinator(in: dir, probes: MutableProbes().makeProbes())
-        defer { Task { await coordinator.stop() } }
         #expect(await coordinator.status().sharePercent == 55)
     }
 
@@ -1319,17 +1362,14 @@ import Testing
         probes.startRoot(55_555, mb: 0)
         let env = try await startBudgetServer(
             probes: probes.makeProbes(cadence: Self.liveCadence, useLiveStoppedCheck: true))
-        defer { Task { await env.cleanup() } }
 
-        let holder = DaemonClient(socketPath: env.socketPath)
-        defer { Task { await holder.close() } }
+        let holder = socketClient(env.socketPath)
         let lease = try await holder.request(
             .budgetAcquire,
             params: BudgetAcquireParams(checkout: "/tmp/p", kind: "test", label: "parent", pid: 55_555),
             expecting: BudgetAcquireResult.self)
 
-        let intruder = DaemonClient(socketPath: env.socketPath)
-        defer { Task { await intruder.close() } }
+        let intruder = socketClient(env.socketPath)
         await #expect(throws: WireError.self) {
             _ = try await intruder.request(
                 .budgetRelease,
@@ -1337,8 +1377,7 @@ import Testing
                 expecting: WireEmpty.self)
         }
 
-        let child = DaemonClient(socketPath: env.socketPath)
-        defer { Task { await child.close() } }
+        let child = socketClient(env.socketPath)
         let joined = try await child.request(
             .budgetAcquire,
             params: BudgetAcquireParams(checkout: "/tmp/p", kind: "test", label: "child", pid: 99_999),
@@ -1360,8 +1399,7 @@ import Testing
         }
         #expect(confirmedStopped)
 
-        let stoppedWaiter = DaemonClient(socketPath: env.socketPath)
-        defer { Task { await stoppedWaiter.close() } }
+        let stoppedWaiter = socketClient(env.socketPath)
         let waitTask = acquireOverSocket(
             stoppedWaiter,
             BudgetAcquireParams(checkout: "/tmp/p", kind: "browser", label: "stopped-head", pid: Int(sleeperPid)))
@@ -1387,18 +1425,15 @@ import Testing
             state.registeredProjects = [projectPath]
         }
         let env = try await startBudgetServer(probes: probes.makeProbes(cadence: Self.liveCadence))
-        defer { Task { await env.cleanup() } }
 
-        let holder = DaemonClient(socketPath: env.socketPath)
-        defer { Task { await holder.close() } }
+        let holder = socketClient(env.socketPath)
         let first = try await holder.request(
             .budgetAcquire,
             params: BudgetAcquireParams(checkout: projectPath, kind: "test", label: "first", pid: Int(getpid())),
             expecting: BudgetAcquireResult.self)
 
         let events = WaitingEvents()
-        let waiter = DaemonClient(socketPath: env.socketPath)
-        defer { Task { await waiter.close() } }
+        let waiter = socketClient(env.socketPath)
         let waitTask = acquireOverSocket(
             waiter, BudgetAcquireParams(checkout: projectPath, kind: "guardrails", label: "second", pid: 70_801)
         ) { name, frame in
@@ -1426,7 +1461,6 @@ import Testing
         let holder = try holders.spawn()
         let probes = MutableProbes()
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
 
         let firstParams = acquireParams(checkout: dir, holderPid: holder.pid, label: "first", pid: owner.pid)
         let first = try await admit(coordinator, firstParams)
@@ -1465,7 +1499,6 @@ import Testing
         let holder = try holders.spawn()
         let otherRoot = try holders.spawn()
         let coordinator = directCoordinator(in: dir, probes: MutableProbes().makeProbes())
-        defer { Task { await coordinator.stop() } }
 
         let releasedConnection = UUID()
         let closedConnection = UUID()
@@ -1574,7 +1607,6 @@ import Testing
             root: holder.identity)
         try seed([row], in: dir)
         let coordinator = directCoordinator(in: dir, probes: MutableProbes().makeProbes())
-        defer { Task { await coordinator.stop() } }
         await coordinator.restore()
 
         let connection = UUID()
@@ -1639,7 +1671,6 @@ import Testing
 
         let probes = MutableProbes { $0.daemonPid = getpid() }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
         await coordinator.restore()
         #expect(await leaseLabels(coordinator) == ["live"])
         let upgraded = PersistedBudgetLease(holder: id, lane: .default, lease: kept.lease, root: id)
@@ -1817,7 +1848,6 @@ import Testing
         let row = restoredRow(holder: holder.identity, lane: .default, pid: holder.pid, root: holder.identity)
         try seed([row], in: dir)
         let coordinator = directCoordinator(in: dir, probes: MutableProbes().makeProbes())
-        defer { Task { await coordinator.stop() } }
         await coordinator.restore()
 
         try await coordinator.release(leaseId: "restored", connectionId: UUID())
@@ -1896,7 +1926,6 @@ import Testing
         }
         let coordinator = directCoordinator(
             in: dir, probes: probes.makeProbes(processIdentity: { _ in nil }), log: makeLog(in: logDir))
-        defer { Task { await coordinator.stop() } }
 
         let firstConnection = UUID()
         let first = try await admit(
@@ -2128,7 +2157,6 @@ import Testing
         let probes = MutableProbes()
         probes.startRoot(70_010, mb: 1_000)
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
 
         let first = try await admit(
             coordinator, acquireParams(checkout: dir, holderPid: 70_011, label: "first", pid: 70_010))
@@ -2149,7 +2177,6 @@ import Testing
         }
         for pid: pid_t in [9_001, 9_050, 70_010, 70_011] { probes.startRoot(pid, mb: 100) }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
 
         _ = try await admit(
             coordinator, acquireParams(checkout: dir, holderPid: 70_010, label: "dev-root", pid: 9_001))
@@ -2168,7 +2195,6 @@ import Testing
         for pid: pid_t in [70_020, 70_021, 70_022, 70_040, 70_041, 70_042] { probes.startRoot(pid, mb: 100) }
         probes.state.withLock { $0.ancestorPids[70_030] = [70_020] }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
         let reused = ProcessIdentity(pid: 70_020, startMicroseconds: 9, startSeconds: 9, uniqueID: 9)
 
         _ = try await admit(
@@ -2196,7 +2222,6 @@ import Testing
         }
         let cadence = BudgetCadence(statusReuse: .milliseconds(20), steady: .seconds(3_600), warming: .seconds(3_600))
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes(cadence: cadence))
-        defer { Task { await coordinator.stop() } }
 
         _ = try await admit(coordinator, acquireParams(checkout: dir, label: "lone", pid: 70_001))
         #expect(probes.machineReads == 1)
@@ -2224,7 +2249,6 @@ import Testing
             $0.megabytes[9_001] = 1_500
         }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
         defer { gate.open() }
 
         let stale = Task { await coordinator.status() }
@@ -2246,7 +2270,6 @@ import Testing
         let probes = MutableProbes { $0.now = start }
         probes.startRoot(70_051, mb: 900)
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
 
         _ = try await admit(
             coordinator, acquireParams(checkout: dir, holderPid: 70_051, label: "fallback", pid: 70_050))
@@ -2273,7 +2296,6 @@ import Testing
         }
         for pid: pid_t in [4_242, 70_070, 70_071, 70_072, 70_073] { probes.startRoot(pid, mb: 100) }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
 
         for pid: pid_t in [70_070, 70_071, 70_072] {
             _ = try await admit(coordinator, acquireParams(checkout: dir, label: "run-\(pid)", pid: pid))
@@ -2291,7 +2313,6 @@ import Testing
         let dir = try TemporaryTree.directory(named: "budget-next-in-line")
         let probes = MutableProbes { $0.pressureLevel = 4 }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes(cadence: Self.liveCadence))
-        defer { Task { await coordinator.stop() } }
         let idleEvents = WaitingEvents()
 
         let idle = acquiring(
@@ -2324,7 +2345,6 @@ import Testing
         let holder = try holders.spawn()
         let probes = MutableProbes { $0.ancestorPids[holder.pid] = [500] }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
         _ = try await admit(coordinator, acquireParams(checkout: dir, label: "kept", pid: holder.pid))
         let leasesBefore = try Data(contentsOf: leasesFile(in: dir))
         let readsBefore = probes.state.withLock { $0.ancestorReads }
@@ -2364,7 +2384,6 @@ import Testing
         let dir = try TemporaryTree.directory(named: "budget-sampled-at")
         let probes = MutableProbes { $0.now = Self.fixedNow }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-        defer { Task { await coordinator.stop() } }
 
         #expect(await coordinator.status().sampledAt == Self.fixedNow)
 
