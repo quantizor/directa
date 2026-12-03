@@ -2,15 +2,9 @@ import Darwin
 import DirectaKit
 import Foundation
 
-/** How often `BudgetCoordinator` samples the Mac and how long a sample stays
-    fresh. */
 public struct BudgetCadence: Equatable, Sendable {
-    /** How old a sample may be before `budget.status` and an idle acquire
-        take a new one. */
     public var statusReuse: Duration
-    /** Between samples while only warmed leases are live. */
     public var steady: Duration
-    /** Between samples while a lease warms up or a waiter is queued. */
     public var warming: Duration
 
     public init(
@@ -24,10 +18,6 @@ public struct BudgetCadence: Equatable, Sendable {
     }
 }
 
-/** What one footprint pass saw of the processes under the roots it was asked
-    about. A root with no entry in `identities` was not running. A running root
-    with no entry in `megabytes` could not be measured (the process table was
-    unreadable), which is not the same as measuring zero. */
 public struct BudgetFootprints: Equatable, Sendable {
     public var identities: [pid_t: ProcessIdentity]
     public var megabytes: [pid_t: Int]
@@ -38,8 +28,6 @@ public struct BudgetFootprints: Equatable, Sendable {
     }
 }
 
-/** Cumulative virtual memory counters from one `host_statistics64` read, in
-    pages of `pageBytes`. */
 struct BudgetVirtualMemory: Equatable, Sendable {
     var compressorPages: UInt64
     var internalPages: UInt64
@@ -49,21 +37,17 @@ struct BudgetVirtualMemory: Equatable, Sendable {
     var swapouts: UInt64
     var wiredPages: UInt64
 
-    /** (wired + internal - purgeable + compressor) pages in MB. */
     var occupiedMb: Int {
         let pages = wiredPages &+ internalPages &+ compressorPages
         let occupiedPages = pages > purgeablePages ? pages - purgeablePages : 0
         return Int(occupiedPages &* pageBytes / 1_048_576)
     }
 
-    /** Cumulative bytes swapped in and out. */
     var swapTrafficBytes: UInt64 {
         (swapins &+ swapouts) &* pageBytes
     }
 }
 
-/** Injectable platform probes for `BudgetCoordinator`. Production uses Darwin
-    syscalls on `BlockingLane.system`; tests inject deterministic values. */
 public struct BudgetProbes: Sendable {
     public var ancestorPids: @Sendable (pid_t) async -> [pid_t]
     public var cadence: BudgetCadence
@@ -74,10 +58,6 @@ public struct BudgetProbes: Sendable {
     public var isRegisteredProject: @Sendable (String) async -> Bool
     public var machineSample: @Sendable () async -> BudgetMachineSample
     public var now: @Sendable () -> Date
-    /** Synchronous because admission records a holder and a root inside the
-        actor's scheduling pass, which must not suspend between choosing a
-        lease and granting it; the live read is one `sysctl` and one
-        `proc_pidinfo`. */
     public var processIdentity: @Sendable (pid_t) -> ProcessIdentity?
     public var waitLineInterval: TimeInterval
 
@@ -107,9 +87,6 @@ public struct BudgetProbes: Sendable {
         self.waitLineInterval = waitLineInterval
     }
 
-    /** Live macOS probes using Darwin syscalls (`host_statistics64`,
-        `host_statistics`, `statfs`, `proc_pid_rusage`) with blocking work
-        dispatched onto `BlockingLane.system`. */
     public static func live(
         dataDir: URL,
         devServerRootPids: @escaping @Sendable () async -> [pid_t],
@@ -141,9 +118,6 @@ public struct BudgetProbes: Sendable {
             })
     }
 
-    /** One read of the whole Mac: memory counters, CPU ticks, the pressure
-        level, and free space on `diskPath`'s volume. A read that fails leaves
-        its fields nil. */
     static func readMachineSample(at now: Date, diskPath: String) -> BudgetMachineSample {
         let memory = readVirtualMemory()
         return BudgetMachineSample(
@@ -201,7 +175,6 @@ public struct BudgetProbes: Sendable {
             user: info.cpu_ticks.0)
     }
 
-    /** Reads available disk space in MB for `path` via `statfs`. */
     public static func readFreeDiskMb(at path: String) -> Int? {
         var stats = statfs()
         guard statfs(path, &stats) == 0 else { return nil }

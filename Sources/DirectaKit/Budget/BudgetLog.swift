@@ -1,6 +1,5 @@
 import Foundation
 
-/** Lifecycle events written to `<logsDir>/daemon/budget.log`. */
 public enum BudgetLogEvent: String, Codable, Equatable, Sendable {
     case abandoned
     case admitted
@@ -10,7 +9,6 @@ public enum BudgetLogEvent: String, Codable, Equatable, Sendable {
     case released
 }
 
-/** Structured reason for a reclaim or abandoned wait in `budget.log`. */
 public enum BudgetLogReason: String, Codable, Equatable, Sendable {
     case daemonStop = "daemon-stop"
     case disconnect
@@ -18,19 +16,12 @@ public enum BudgetLogReason: String, Codable, Equatable, Sendable {
     case restorePrune = "restore-prune"
 }
 
-/** How a lease's warm-up ended: readings held steady (`stable`), the lane's
-    warm-up cap passed first (`capped`), or the lease ended while warming
-    (`ended`). */
 public enum BudgetWarmupEnd: String, Codable, Equatable, Sendable {
     case capped
     case ended
     case stable
 }
 
-/** One NDJSON line in `<logsDir>/daemon/budget.log`. Carries wait and hold
-    durations, the machine sample's readings, and queue depth so stalls and
-    lane tuning can be audited directly. A reading the sample lacks is absent,
-    never zero. */
 public struct BudgetLogRecord: TelemetryLine, Codable, Equatable, Sendable {
     public static let fileName = "budget.log"
     public static let keepRotated = 2
@@ -122,7 +113,6 @@ public struct BudgetLogRecord: TelemetryLine, Codable, Equatable, Sendable {
         self.warmupSeconds = warmupSeconds
     }
 
-    /** Rounds a non-negative duration to milliseconds for clean JSON output. */
     public static func roundedSeconds(_ interval: TimeInterval) -> Double {
         max(0, (interval * 1_000).rounded() / 1_000)
     }

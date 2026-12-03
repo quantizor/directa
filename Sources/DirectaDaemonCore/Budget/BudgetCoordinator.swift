@@ -2,9 +2,6 @@ import DirectaKit
 import Dispatch
 import Foundation
 
-/** What `budget-leases.json` keeps of a lease besides its holder, lane, and
-    root. A row an older daemon wrote carries more keys here (a size, a worker
-    count) than this reads; they are ignored. */
 public struct PersistedLeaseDetails: Codable, Equatable, Sendable {
     public var checkout: String
     public var kind: String
@@ -23,13 +20,6 @@ public struct PersistedLeaseDetails: Codable, Equatable, Sendable {
     }
 }
 
-/** One row of `budget-leases.json`: the lease as `budget status` reports it,
-    plus the identity of the process whose life bounds it once no socket does.
-    `holder` is nil when that identity could not be recorded at admission, and
-    the next daemon drops such a row rather than guess. `root` is the process
-    whose tree the lease is charged for, nil when it could not be recorded
-    (the next daemon roots such a lease at its holder). `lane` is nil in a row
-    an older daemon wrote, which reads as the default lane. */
 public struct PersistedBudgetLease: Codable, Equatable, Sendable {
     public var holder: ProcessIdentity?
     public var lane: BudgetLane?
@@ -49,8 +39,6 @@ public struct PersistedBudgetLease: Codable, Equatable, Sendable {
     }
 }
 
-/** The persisted lease table the next daemon restores after a restart,
-    reinstall, or handoff. */
 public struct BudgetLeasesFile: Codable, Equatable, Sendable {
     public var leases: [PersistedBudgetLease]
 
@@ -59,21 +47,11 @@ public struct BudgetLeasesFile: Codable, Equatable, Sendable {
     }
 }
 
-/** Outcome of `BudgetCoordinator.acquire`. `.disconnected` signals that the
-    client socket closed while waiting so `ControlServer` skips sending a frame
-    onto a cancelled connection rather than synthesizing an `internal-error`. */
 public enum BudgetAcquireOutcome: Sendable, Equatable {
     case admitted(BudgetAcquireResult)
     case disconnected
 }
 
-/** Daemon-side machine budget governor. Owns all live leases, the wait queue,
-    the persisted `sharePercent` (`budget.json`), the persisted lease table
-    (`budget-leases.json`), and the measurements both rest on: one machine
-    sample plus one footprint pass per tick, taken every second while a lease
-    warms or a waiter is queued, every five seconds while only warmed leases
-    live, and not at all while neither exists. Admission order and gates are
-    `BudgetPolicy.schedule`; this actor feeds it measured readings. */
 public actor BudgetCoordinator {
     private struct LiveLease {
         var connections: Set<UUID> = []
@@ -197,12 +175,6 @@ public actor BudgetCoordinator {
         self.sharePercent = BudgetPolicy.clampedSharePercent(saved?.sharePercent)
     }
 
-    /** Seals the coordinator: stops the sampling timer and the holder
-        watches, and releases any pending waiters as disconnected (their
-        clients requeue on the next daemon). Every mutation after this is a
-        no-op, so the connection teardown that follows a drain or handoff never
-        rewrites `budget-leases.json`, which keeps the table the next daemon
-        restores. Called on daemon drain/shutdown/handoff and test teardown. */
     public func stop() {
         stopped = true
         cancelTimer()
@@ -274,10 +246,6 @@ public actor BudgetCoordinator {
         ensureTimer()
     }
 
-    /** Starts a new sample now: the dev servers the daemon supervises changed,
-        so the footprint behind the last sample is stale. With a lease live or a
-        waiter queued the next sample is immediate; otherwise the next status
-        or acquire takes it. */
     public func devServersChanged() {
         guard !stopped else { return }
         devServerGeneration &+= 1
@@ -429,8 +397,6 @@ public actor BudgetCoordinator {
         return await status(using: current)
     }
 
-    /** Persists a new `sharePercent` (or resets to the default when nil),
-        immediately re-runs the scheduler, and returns the updated status. */
     public func configure(sharePercent requested: Int?) async throws -> BudgetStatusResult {
         let params = BudgetConfigureParams(sharePercent: requested)
         if let error = params.refusal() {
@@ -587,9 +553,6 @@ public actor BudgetCoordinator {
         holderWatches.removeAll()
     }
 
-    /** A failed write is logged rather than thrown: the in-memory table stays
-        authoritative for this daemon, and only a restart would read the stale
-        file. */
     private func persistLeases() {
         guard !stopped else { return }
         do {
@@ -819,9 +782,6 @@ public actor BudgetCoordinator {
         }
     }
 
-    /** What the sampling timer should wait between samples: a second while a
-        lease warms or a waiter is queued, five seconds while only warmed
-        leases live, nothing (so no timer) while neither exists. */
     private func cadence() -> Duration? {
         guard !stopped else { return nil }
         if !queue.isEmpty || leases.contains(where: \.warming) { return probes.cadence.warming }
@@ -849,12 +809,6 @@ public actor BudgetCoordinator {
         timerInterval = nil
     }
 
-    /** Samples when `interval` has passed since the last sample (any sample,
-        a status read's included), sleeping to a clock deadline between ticks.
-        A tick that changes the interval replaces this loop through
-        `ensureTimer`. A loop that ends on its own (nothing left to sample)
-        clears its slot, unless a newer loop already took it, so the next
-        `ensureTimer` starts a timer instead of trusting a finished one. */
     private func runTimer(interval: Duration, generation: UInt64) async {
         let clock = ContinuousClock()
         while !Task.isCancelled, !stopped, cadence() != nil {
@@ -1079,8 +1033,6 @@ public actor BudgetCoordinator {
             warmupSeconds: end.seconds, at: now)
     }
 
-    /** `restore-prune` omits `holdSeconds`: the exit happened during the
-        outage and its time is unobserved. */
     private func logLeaseEnded(
         _ row: PersistedBudgetLease,
         event: BudgetLogEvent,
