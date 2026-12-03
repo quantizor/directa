@@ -35,6 +35,8 @@ The machine budget (docs/architecture.md) holds new starts on measured trouble, 
 - Uncompressed demand (anonymous memory with compressed pages counted at their original size) counts cold compressed pages at full size, so it exceeds physical RAM on a healthy machine.
 - `phys_footprint` (`proc_pid_rusage`, the per-process figure behind each lease's and dev server's reading) includes compressed pages: xnu's ledger sums `internal` and `internal_compressed` (with IOKit mappings, nonvolatile purgeable memory, and page tables), per the definition comment in `osfmk/kern/task.c`. A process tree's footprint can therefore exceed what it holds in RAM. `proc_pid_rusage` refuses (`EPERM`) a process another user owns, such as a root-owned child, which is why a tree's reading is best effort.
 
+The pressure level is `kern.memorystatus_vm_pressure_level` (1 normal, 2 warning, 4 critical), read through `MemoryPressure.level()` by both the telemetry snapshot and the budget's machine sample; a failed sysctl read never reads as a level: the budget sample leaves `pressureLevel` absent, and the telemetry snapshot records `unreadable`.
+
 ## Daemon telemetry
 
 The daemon records its own threads, memory, and in-flight work so a death can be diagnosed afterward: the agent runs under `jetsam thread limit = 32` and dies with `OS_REASON_JETSAM`, OSLog info and debug are not persisted, and no JetsamEvent report has been written for those deaths.
