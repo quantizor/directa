@@ -98,11 +98,12 @@ pass "brew style clean"
 echo "=== brew audit ==="
 # The strict --new-cask audit runs `gktool scan`, which requires a NOTARIZED
 # image (Developer ID signing alone does not satisfy Gatekeeper). Local builds
-# use SKIP_NOTARIZE for speed, so --new-cask runs in CI on the release DMG, not
-# here. The plain audit still catches token, URL, and stanza problems.
+# use SKIP_NOTARIZE for speed, so --new-cask runs nowhere automatically: run it
+# by hand against a notarized DMG. The plain audit still catches token, URL, and
+# stanza problems.
 brew audit --cask "$TOKEN" >/dev/null 2>&1 \
   || note "brew audit reported issues (some are expected for a file:// local build)"
-note "skipped --new-cask audit here; it runs in CI against the notarized release DMG"
+note "skipped --new-cask audit; nothing runs it automatically, so run it by hand against a notarized DMG"
 
 echo "=== brew info / dry-run / fetch ==="
 brew info --cask "$TOKEN" >/dev/null 2>&1 || fail "brew info"
