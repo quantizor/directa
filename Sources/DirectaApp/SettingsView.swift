@@ -33,6 +33,13 @@ struct SettingsView: View {
     @State private var launchAtLoginError: String?
     @State private var checkForUpdates = UpdatePreference.enabled
     @State private var confirmingUninstall = false
+    @State private var budgetStatus: BudgetStatusResult?
+    @State private var budgetPercent = Double(BudgetPolicy.defaultUsablePercent)
+    @State private var budgetActualPercent: Int?
+    @State private var budgetEditing = false
+    @State private var budgetSaving = false
+    @State private var budgetSyncing = false
+    @State private var budgetError: String?
 
     private var owner: CLIOwner { SetupPlanner.cliOwner() }
 
@@ -40,6 +47,8 @@ struct SettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 hooksSection
+                Divider()
+                budgetSection
                 Divider()
                 generalSection
                 Divider()
@@ -51,6 +60,7 @@ struct SettingsView: View {
         .onAppear {
             AppFocus.promote()
             refreshOffers()
+            refreshBudget()
         }
         .task {
             let actual = await BlockingLane.system.run { AppAgentService.startsAtLogin }
@@ -94,6 +104,92 @@ struct SettingsView: View {
             }
             if let hookError {
                 Text(hookError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    // MARK: Machine budget
+
+    private var budgetSection: some View {
+        let displayedPercent = Int(budgetPercent.rounded())
+        let physicalBytes = ProcessInfo.processInfo.physicalMemory
+        let physicalMb = budgetStatus?.physicalMemoryMb ?? BudgetPolicy.physicalMemoryMb(physicalMemoryBytes: physicalBytes)
+        let previewBaseMb = Int((Double(physicalMb) * Double(displayedPercent) / 100.0).rounded(.down))
+        let previewCores = BudgetPolicy.usableCores(
+            cpuCount: ProcessInfo.processInfo.activeProcessorCount, usablePercent: displayedPercent)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                sectionTitle("Machine budget")
+                Spacer(minLength: 8)
+                Text("\(displayedPercent)% · \(BudgetPolicy.formatGb(mb: previewBaseMb)) GB of \(BudgetPolicy.formatGb(mb: physicalMb)) GB")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                if displayedPercent != BudgetPolicy.defaultUsablePercent {
+                    Button("Reset") {
+                        commitBudgetPercent(nil)
+                    }
+                    .controlSize(.small)
+                    .disabled(budgetActualPercent == nil || budgetSaving)
+                }
+            }
+            Text(
+                "Share of this Mac's RAM and CPU cores available to heavy agent runs (`directa budget run`), minus memory held by running dev servers."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            Slider(
+                value: $budgetPercent,
+                in: Double(BudgetPolicy.minUsablePercent)...Double(BudgetPolicy.maxUsablePercent),
+                step: Double(BudgetPolicy.sliderStepPercent)
+            ) {
+                Text("Machine run budget")
+            } onEditingChanged: { editing in
+                budgetEditing = editing
+                if !editing {
+                    let chosen = Int(budgetPercent.rounded())
+                    if let actual = budgetActualPercent, chosen != actual {
+                        commitBudgetPercent(chosen)
+                    }
+                }
+            }
+            .labelsHidden()
+            .accessibilityLabel("Machine run budget")
+            .accessibilityValue("\(displayedPercent) percent")
+            .disabled(budgetActualPercent == nil || budgetSaving)
+            .onChange(of: budgetPercent) { _, next in
+                guard !budgetSyncing, !budgetEditing, let actual = budgetActualPercent else { return }
+                let chosen = Int(next.rounded())
+                if chosen != actual {
+                    commitBudgetPercent(chosen)
+                }
+            }
+
+            if let status = budgetStatus {
+                let detail: String = {
+                    if let overrideMb = status.budgetOverrideMb {
+                        return "Pinned to \(BudgetPolicy.formatGb(mb: overrideMb)) GB by DIRECTA_BUDGET_MB · \(status.leases.count) active, \(status.queue.count) waiting"
+                    }
+                    let availableMb = max(1, previewBaseMb - status.devServerRssMb)
+                    return "\(BudgetPolicy.formatGb(mb: availableMb)) GB available (\(status.devServerRssMb) MB dev servers) · \(previewCores) cores · \(status.leases.count) active, \(status.queue.count) waiting"
+                }()
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if budgetError == nil {
+                Text("Loading machine budget from daemon…")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+
+            if let budgetError {
+                Text(budgetError)
                     .font(.caption)
                     .foregroundStyle(.red)
                     .textSelection(.enabled)
@@ -195,6 +291,64 @@ struct SettingsView: View {
     private func showLaunchAtLogin(_ actual: Bool) {
         launchAtLoginActual = actual
         launchAtLogin = actual
+    }
+
+    private func showBudgetStatus(_ status: BudgetStatusResult) {
+        budgetSyncing = true
+        budgetStatus = status
+        budgetActualPercent = status.usablePercent
+        budgetPercent = Double(BudgetPolicy.clampedUsablePercent(status.usablePercent))
+        budgetSyncing = false
+    }
+
+    private func restoreBudgetPercent() {
+        guard let actual = budgetActualPercent else { return }
+        budgetSyncing = true
+        budgetPercent = Double(BudgetPolicy.clampedUsablePercent(actual))
+        budgetSyncing = false
+    }
+
+    private func refreshBudget() {
+        Task { @MainActor in
+            let client = AppDaemon.makeClient()
+            do {
+                let status = try await client.request(
+                    .budgetStatus, params: WireEmpty(), expecting: BudgetStatusResult.self,
+                    responseTimeoutSeconds: 5)
+                budgetError = nil
+                showBudgetStatus(status)
+            } catch let error as WireError where error.isUnknownMethod(.budgetStatus) {
+                budgetError = "Restart the daemon to configure the machine run budget."
+            } catch {
+                budgetError = "Start the daemon to configure the machine run budget."
+            }
+            await client.close()
+        }
+    }
+
+    private func commitBudgetPercent(_ requested: Int?) {
+        guard !budgetSaving else { return }
+        budgetSaving = true
+        budgetError = nil
+        Task { @MainActor in
+            let client = AppDaemon.makeClient()
+            do {
+                let status = try await client.request(
+                    .budgetConfigure,
+                    params: BudgetConfigureParams(usablePercent: requested),
+                    expecting: BudgetStatusResult.self,
+                    responseTimeoutSeconds: 5)
+                showBudgetStatus(status)
+            } catch let error as WireError where error.isUnknownMethod(.budgetConfigure) {
+                budgetError = "Restart the daemon to save machine budget changes."
+                restoreBudgetPercent()
+            } catch {
+                budgetError = error.localizedDescription
+                restoreBudgetPercent()
+            }
+            await client.close()
+            budgetSaving = false
+        }
     }
 
     private func refreshOffers() {

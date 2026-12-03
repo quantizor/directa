@@ -13,7 +13,7 @@ struct Directa: AsyncParsableCommand {
         abstract: "Command center for local dev servers.",
         version: DirectaVersion.version,
         subcommands: [
-            ConfigCommand.self, Context.self, Doctor.self, Down.self, Ensure.self, Events.self,
+            BudgetCommand.self, ConfigCommand.self, Context.self, Doctor.self, Down.self, Ensure.self, Events.self,
             HookCommand.self, Link.self, Logs.self, Mark.self, Monitor.self, Open.self, Register.self,
             Restart.self, Start.self,
             Lock.self, Statusline.self, Status.self, Stop.self, Switch.self, Trust.self,

@@ -461,6 +461,77 @@ public enum ProcessTree {
 
     private static let awaitExitPollInterval = Duration.milliseconds(25)
 
+    /** Single-pass PID union for dev-server footprint sampling: one
+        `KERN_PROC_ALL` read for all live server roots, collecting each root,
+        its parent-chain descendants, and its session members while skipping
+        the per-process `ProcessUniqueIDs` sweep that teardown alone needs. */
+    public static func descendantAndSessionPids(of roots: [pid_t]) -> Set<pid_t> {
+        let validRoots = roots.filter { $0 > 0 }
+        guard !validRoots.isEmpty else { return [] }
+        var result = Set(validRoots)
+        guard case .ok(let table) = fetchProcessTable() else { return result }
+
+        var childrenByParent: [pid_t: [pid_t]] = [:]
+        childrenByParent.reserveCapacity(table.count)
+        for row in table where row.pid != row.parent {
+            childrenByParent[row.parent, default: []].append(row.pid)
+        }
+
+        var queue = validRoots
+        while let parent = queue.popLast() {
+            for child in childrenByParent[parent] ?? [] where result.insert(child).inserted {
+                queue.append(child)
+            }
+        }
+
+        let mine = getpid()
+        let daemonSession = getsid(mine)
+        let sessionRoots = Set(validRoots.filter { $0 != daemonSession })
+        if !sessionRoots.isEmpty {
+            for row in table where row.pid != mine && !result.contains(row.pid) {
+                if sessionRoots.contains(getsid(row.pid)) {
+                    result.insert(row.pid)
+                }
+            }
+        }
+        return result
+    }
+
+    /** Lightweight parent-chain walk using `PROC_PIDTBSDINFO` (`pbi_ppid`):
+        O(depth) syscalls with no `KERN_PROC_ALL` sweep, bounded to `maxDepth`
+        and stopping at pid <= 1 or a cycle. Nearest parent first. */
+    public static func ancestorPids(of pid: pid_t, maxDepth: Int = 64) -> [pid_t] {
+        guard pid > 1 else { return [] }
+        var chain: [pid_t] = []
+        var seen: Set<pid_t> = [pid]
+        var current = pid
+        for _ in 0..<max(1, maxDepth) {
+            guard let info = bsdInfo(of: current) else { break }
+            let parent = pid_t(info.pbi_ppid)
+            guard parent > 1, !seen.contains(parent) else { break }
+            chain.append(parent)
+            seen.insert(parent)
+            current = parent
+        }
+        return chain
+    }
+
+    /** Whether the kernel currently shows `pid` stopped (`SSTOP`, e.g. Ctrl-Z). */
+    public static func isStopped(_ pid: pid_t) -> Bool {
+        guard pid > 0, let info = bsdInfo(of: pid) else { return false }
+        return Int32(info.pbi_status) == SSTOP
+    }
+
+    private static func bsdInfo(of pid: pid_t) -> proc_bsdinfo? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let filled = withUnsafeMutableBytes(of: &info) { buffer -> Int32 in
+            guard let base = buffer.baseAddress else { return 0 }
+            return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, base, size)
+        }
+        return filled == size ? info : nil
+    }
+
     private static func processInfo(of pid: pid_t) -> kinfo_proc? {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
         var length = MemoryLayout<kinfo_proc>.stride

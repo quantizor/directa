@@ -13,6 +13,8 @@ public actor Router {
         launchd side effects, no matter what it injects, because there is
         nothing to call. See `AgentJobs`. */
     private let agentJobs: AgentJobs?
+    private let budgetOverride: BudgetCoordinator?
+    private var budgetStorage: BudgetCoordinator?
     private let deferredSurvivorRetry: DeferredSurvivorRetry
     private let events: EventStore
     /** How a `daemon.shutdown` ends the process, given the reason to record.
@@ -109,6 +111,7 @@ public actor Router {
 
     public init(
         agentJobs: AgentJobs? = LaunchdJobLauncher.runningAsAgent ? .live : nil,
+        budget: BudgetCoordinator? = nil,
         deferredSurvivorRetry: DeferredSurvivorRetry = .standard,
         exitProcess: @escaping @Sendable (String) -> Void = { reason in
             DaemonTelemetry.exit(code: 0, reason: reason)
@@ -120,6 +123,7 @@ public actor Router {
         watchEnabled: Bool = ProcessInfo.processInfo.environment[WatchPolicy.disableEnvironmentKey] != "1"
     ) {
         self.agentJobs = agentJobs
+        self.budgetOverride = budget
         self.deferredSurvivorRetry = deferredSurvivorRetry
         self.exitProcess = exitProcess
         self.watchEnabled = watchEnabled
@@ -216,6 +220,21 @@ public actor Router {
     /** `head` is `line`'s already-decoded `{id, method}`, nil when it did not
         decode, for a caller that read it first. */
     public func handle(line: Data, head: WireRequestHead?) async -> Data {
+        await handle(
+            line: line, head: head, connectionId: nil, isClosed: { false }, sendEvent: { _ in })
+            ?? Data()
+    }
+
+    /** Connection-aware dispatch used by `ControlServer`. Returns `nil` when a
+        parked request (such as `budget.acquire`) ended because the client
+        disconnected, so the server skips writing onto a cancelled socket. */
+    public func handle(
+        line: Data,
+        head: WireRequestHead?,
+        connectionId: UUID?,
+        isClosed: @escaping @Sendable () -> Bool,
+        sendEvent: @escaping @Sendable (Data) -> Void
+    ) async -> Data? {
         if powerState.isAsleep {
             powerState.recordWake()
         }
@@ -237,6 +256,33 @@ public actor Router {
                     message: "the daemon is still restoring supervised servers and is not serving requests yet")
             }
             switch method {
+            case .budgetAcquire:
+                let request = try decoder.decode(WireRequest<BudgetAcquireParams>.self, from: line)
+                let ownerId = connectionId ?? UUID()
+                let outcome = try await resolvedBudget().acquire(
+                    params: request.params,
+                    connectionId: ownerId,
+                    isClosed: isClosed,
+                    sendEvent: sendEvent)
+                switch outcome {
+                case .admitted(let result):
+                    return try respond(id: head.id, result: result)
+                case .disconnected:
+                    return nil
+                }
+            case .budgetConfigure:
+                let request = try decoder.decode(WireRequest<BudgetConfigureParams>.self, from: line)
+                let result = try await resolvedBudget().configure(usablePercent: request.params.usablePercent)
+                events.changes.bump()
+                return try respond(id: head.id, result: result)
+            case .budgetRelease:
+                let request = try decoder.decode(WireRequest<BudgetReleaseParams>.self, from: line)
+                let ownerId = connectionId ?? UUID()
+                try await resolvedBudget().release(
+                    leaseId: request.params.leaseId, connectionId: ownerId)
+                return try respond(id: head.id, result: WireEmpty())
+            case .budgetStatus:
+                return try respond(id: head.id, result: await resolvedBudget().status())
             case .daemonInfo:
                 return try respond(id: head.id, result: await daemonInfo())
             case .daemonShutdown:
@@ -455,13 +501,16 @@ public actor Router {
                 return try respond(id: head.id, result: try await groupUp(params))
             case .groupDown:
                 let params = try Self.decodeProjectScoped(GroupParams.self, from: line, using: decoder)
-                return try respond(id: head.id, result: try await groupDown(params))
+                let result = try await groupDown(params)
+                await budgetForInvalidation()?.invalidateDevServerRssCache()
+                return try respond(id: head.id, result: result)
             case .serverStop:
                 let target = try Self.decodeProjectScoped(
                     ServerTargetParams.self, from: line, using: decoder)
                 try await refuseWhileDeferred(project: target.project, name: target.name)
                 let supervisor = try await resolvedSupervisor(target)
                 let stopped = await supervisor.stop(reason: "requested by stop")
+                await budgetForInvalidation()?.invalidateDevServerRssCache()
                 DirectaLog.daemon.info("stop \(target.name)@\(target.project)")
                 return try respond(id: head.id, result: ServerResult(server: stopped))
             case .serverRestart:
@@ -715,7 +764,48 @@ public actor Router {
         boot restores what was running. A deferred survivor no supervisor owns
         is stopped too (`drainDeferredSurvivor`), so a shutdown or uninstall
         leaves no server running unsupervised. */
+    /** Called by `ControlServer` when a client socket closes, reclaiming any
+        machine budget leases or queued waiters bound to that connection. */
+    public func connectionClosed(_ connectionId: UUID) async {
+        await budgetForInvalidation()?.connectionClosed(connectionId)
+    }
+
+    private func budgetForInvalidation() -> BudgetCoordinator? {
+        budgetOverride ?? budgetStorage
+    }
+
+    private func resolvedBudget() -> BudgetCoordinator {
+        if let existing = budgetOverride ?? budgetStorage {
+            return existing
+        }
+        let registry = self.registry
+        let coordinator = BudgetCoordinator(
+            configFile: paths.budgetConfigFile,
+            probes: BudgetProbes.live(
+                dataDir: paths.dataDir,
+                devServerRootPids: { [weak self] in
+                    await self?.liveServerRootPids() ?? []
+                },
+                isRegisteredProject: { path in
+                    await registry.project(path) != nil
+                }))
+        budgetStorage = coordinator
+        return coordinator
+    }
+
+    private func liveServerRootPids() async -> [pid_t] {
+        var pids: [pid_t] = []
+        for supervisor in supervisors.values {
+            let status = await supervisor.status()
+            if status.hasLiveRun, let rawPid = status.pid, let pid = ProcessTree.narrowed(rawPid) {
+                pids.append(pid)
+            }
+        }
+        return pids
+    }
+
     public func drainAll(initiator: String = "daemon.shutdown") async {
+        await budgetForInvalidation()?.stop()
         drainingDeferredSurvivors = true
         let reason = "daemon shutting down: \(initiator)"
         let deferredIDs = Array(deferredSurvivors.keys)
@@ -3534,6 +3624,19 @@ public final class ControlServer: Sendable {
         label: "directa.connection", qos: .userInitiated)
 
     private static func serve(connection: NWConnection, router: Router) {
+        let connectionId = UUID()
+        let closed = OSAllocatedUnfairLock(initialState: false)
+        let isClosed: @Sendable () -> Bool = { closed.withLock { $0 } }
+        let markClosed: @Sendable () -> Void = {
+            let alreadyClosed = closed.withLock { state -> Bool in
+                if state { return true }
+                state = true
+                return false
+            }
+            if !alreadyClosed {
+                Task { await router.connectionClosed(connectionId) }
+            }
+        }
         connection.stateUpdateHandler = { state in
             switch state {
             case .failed(let error):
@@ -3542,8 +3645,10 @@ public final class ControlServer: Sendable {
                 } else {
                     DirectaLog.daemon.error("control connection failed: \(String(describing: error))")
                 }
+                markClosed()
                 connection.cancel()
             case .cancelled:
+                markClosed()
                 DaemonActivity.shared.clientDisconnected()
             default:
                 break
@@ -3558,10 +3663,23 @@ public final class ControlServer: Sendable {
         if let hello {
             connection.send(content: hello, completion: .contentProcessed { _ in })
         }
-        receiveLoop(connection: connection, router: router, buffer: NDJSONBuffer())
+        receiveLoop(
+            connection: connection,
+            connectionId: connectionId,
+            isClosed: isClosed,
+            markClosed: markClosed,
+            router: router,
+            buffer: NDJSONBuffer())
     }
 
-    private static func receiveLoop(connection: NWConnection, router: Router, buffer: NDJSONBuffer) {
+    private static func receiveLoop(
+        connection: NWConnection,
+        connectionId: UUID,
+        isClosed: @escaping @Sendable () -> Bool,
+        markClosed: @escaping @Sendable () -> Void,
+        router: Router,
+        buffer: NDJSONBuffer
+    ) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { data, _, isComplete, error in
             /** Receive callbacks are serial per connection, so the buffer moves
                 through the recursion by value rather than shared mutation. */
@@ -3571,14 +3689,28 @@ public final class ControlServer: Sendable {
                     /** Begun here, on the connection queue, so a request still
                         waiting for a pool thread is counted with its age. */
                     let head = try? JSONCoding.decoder().decode(WireRequestHead.self, from: line)
-                    /** A parked `server.awaitChange` is held on purpose for up to
-                        its cap, so counting it would top `longestRunning`. */
-                    let activity =
+                    /** Parked `server.awaitChange` and `budget.acquire` requests
+                        are held on purpose, so counting them would top
+                        `longestRunning`. */
+                    let isLongParked =
                         head?.method == WireMethod.serverAwaitChange.rawValue
+                        || head?.method == WireMethod.budgetAcquire.rawValue
+                    let activity =
+                        isLongParked
                         ? nil : DaemonActivity.shared.begin(.request, label: head?.method ?? "unparseable")
                     Task {
-                        let response = await router.handle(line: line, head: head)
-                        connection.send(content: response, completion: .contentProcessed { _ in })
+                        let response = await router.handle(
+                            line: line,
+                            head: head,
+                            connectionId: connectionId,
+                            isClosed: isClosed,
+                            sendEvent: { frame in
+                                guard !isClosed() else { return }
+                                connection.send(content: frame, completion: .contentProcessed { _ in })
+                            })
+                        if let response, !isClosed() {
+                            connection.send(content: response, completion: .contentProcessed { _ in })
+                        }
                         if let activity { DaemonActivity.shared.end(activity) }
                     }
                 }
@@ -3608,10 +3740,17 @@ public final class ControlServer: Sendable {
                 return
             }
             if isComplete || error != nil {
+                markClosed()
                 connection.cancel()
                 return
             }
-            receiveLoop(connection: connection, router: router, buffer: advanced)
+            receiveLoop(
+                connection: connection,
+                connectionId: connectionId,
+                isClosed: isClosed,
+                markClosed: markClosed,
+                router: router,
+                buffer: advanced)
         }
     }
 }

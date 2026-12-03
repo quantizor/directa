@@ -72,6 +72,11 @@ None are needed for everyday use. They point the CLI at a daemon other than the 
 
 With any of them set, the CLI never installs or starts the background daemon on its own, and the commands that manage the background daemon (`directa daemon install`, `start`, `restart`, `uninstall`, and `directa uninstall`) refuse to run, so a test script can never remove or purge your real setup. `directa daemon stop` stops the daemon those variables point at. Details: [docs/cli-contract.md](./docs/cli-contract.md#environment).
 
+Machine budget variables (these do not affect daemon layout or auto-bootstrap):
+
+- `DIRECTA_BUDGET_LEASE` and `DIRECTA_BUDGET_WORKERS`: exported to child commands by `directa budget run` so nested commands bypass re-acquiring a lease and read their granted worker count.
+- `DIRECTA_BUDGET_MB`: optional daemon override pinning the machine run budget to an exact MB value instead of a percentage of physical RAM minus dev-server memory.
+
 ## Building
 
 `make build` and `make test`; `make app` / `make dmg` assemble the menu bar app (and a double-click-to-install disk image) without Xcode, and `make release-dmg` builds the signed, notarized release image maintainers ship. `scripts/smoke.sh` is the end-to-end gate. See `AGENTS.md` for the codebase map and `CONTRIBUTING.md` for adding an agent-harness adapter and for release DMG signing secrets.

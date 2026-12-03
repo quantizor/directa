@@ -241,7 +241,7 @@ import Testing
 
     @Test func anEmptyProjectStillRecordsTheConversation() {
         let result = outcome(from: nil, to: [])
-        #expect(result.text == nil)
+        #expect(result.text == fenced(AgentContext.budgetDirective))
         #expect(result.record == record([]))
     }
 
@@ -475,7 +475,7 @@ import Testing
             directory: directory, fileKey: key, harness: .neutral, project: "/a")
         let untrusted = await HookSpeaker.speak(
             request, reads: ScriptedReads(servers: [server()], trusted: false), boundary: { _ in false })
-        #expect(untrusted.text == nil)
+        #expect(untrusted.text == fenced(AgentContext.budgetDirective))
         #expect(HookSnapshotStore.load(fileKey: key, directory: directory) == record([], project: "/a"))
         let trusted = await HookSpeaker.speak(
             request, reads: ScriptedReads(servers: [server()]), boundary: { _ in false })
