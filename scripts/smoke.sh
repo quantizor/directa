@@ -1066,36 +1066,30 @@ CHANGED="$(printf '{"conversationId":"smoke","invocationNum":0,"initialNumSteps"
 grep -q '"ephemeralMessage"' <<<"$CHANGED" || fail "antigravity hook was silent after a server was added: $CHANGED"
 pass "antigravity hook injects context once per conversation, again after compaction, and again when the servers change"
 
-# Machine budget lanes, against the smoke daemon's own socket (DIRECTA_SOCKET).
-# A non-empty CI or DIRECTA_BUDGET_LEASE makes the CLI bypass the daemon, which
-# would turn every check below into a no-op, so both are unset for these calls.
-# A run that fell back to running directly prints a warning on stderr, so an
-# empty stderr is what proves the lease went through the daemon.
-budget_cli() { env -u CI -u DIRECTA_BUDGET_LEASE "$DIRECTA" budget "$@" }
-budget_leases() {
-  budget_cli status --json | /usr/bin/python3 -c 'import json,sys; print(",".join(l["lane"] for l in json.load(sys.stdin)["leases"]))'
+budget_cli_through_daemon() { env -u CI -u DIRECTA_BUDGET_LEASE "$DIRECTA" budget "$@" }
+budget_lease_field() {
+  budget_cli_through_daemon status --json | /usr/bin/python3 -c 'import json,sys; print(",".join(str(l[sys.argv[1]]) for l in json.load(sys.stdin)["leases"]))' "$1"
 }
-budget_lease_pids() {
-  budget_cli status --json | /usr/bin/python3 -c 'import json,sys; print(",".join(str(l["pid"]) for l in json.load(sys.stdin)["leases"]))'
+budget_run_leases_through_daemon_without_warning() {
+  local budget_err
+  budget_err="$(budget_cli_through_daemon run "$@" -- true 2>&1 >/dev/null)" || fail "budget run $* -- true failed: $budget_err"
+  [[ -z "$budget_err" ]] || fail "budget run $* -- true fell back to running directly instead of leasing: $budget_err"
 }
 
-BUDGET_ERR="$(budget_cli run -- true 2>&1 >/dev/null)" || fail "budget run -- true failed: $BUDGET_ERR"
-[[ -z "$BUDGET_ERR" ]] || fail "budget run -- true fell back instead of leasing: $BUDGET_ERR"
-BUDGET_ERR="$(budget_cli run --fast -- true 2>&1 >/dev/null)" || fail "budget run --fast -- true failed: $BUDGET_ERR"
-[[ -z "$BUDGET_ERR" ]] || fail "budget run --fast -- true fell back instead of leasing: $BUDGET_ERR"
-BUDGET_ERR="$(budget_cli run --mb 100 -- true 2>&1 >/dev/null)" || fail "legacy --mb was rejected: $BUDGET_ERR"
-[[ -z "$BUDGET_ERR" ]] || fail "budget run --mb 100 -- true fell back instead of leasing: $BUDGET_ERR"
+budget_run_leases_through_daemon_without_warning
+budget_run_leases_through_daemon_without_warning --fast
+budget_run_leases_through_daemon_without_warning --idle
 BUDGET_RC=0
-budget_cli run --fast --idle -- true >/dev/null 2>&1 || BUDGET_RC=$?
+budget_cli_through_daemon run --fast --idle -- true >/dev/null 2>&1 || BUDGET_RC=$?
 [[ "$BUDGET_RC" -eq 2 ]] || fail "--fast with --idle exited $BUDGET_RC, expected the usage exit 2"
-[[ -z "$(budget_leases)" ]] || fail "leases outlived their budget runs: $(budget_leases)"
-pass "budget run leases through the daemon in the default and fast lanes, accepts legacy --mb, refuses --fast with --idle, and leaves no lease"
+[[ -z "$(budget_lease_field lane)" ]] || fail "leases outlived their budget runs: $(budget_lease_field lane)"
+pass "budget run leases through the daemon in the default, fast, and idle lanes, refuses --fast with --idle, and leaves no lease"
 
 BUDGET_HOLD_IN="$WORK/budget-hold.in"
 BUDGET_HOLD_OUT="$WORK/budget-hold.out"
 BUDGET_HOLD_ERR="$WORK/budget-hold.err"
 mkfifo "$BUDGET_HOLD_IN"
-env -u CI -u DIRECTA_BUDGET_LEASE "$DIRECTA" budget hold --fast --json --label smoke-hold <"$BUDGET_HOLD_IN" >"$BUDGET_HOLD_OUT" 2>"$BUDGET_HOLD_ERR" &
+budget_cli_through_daemon hold --fast --json --label smoke-hold <"$BUDGET_HOLD_IN" >"$BUDGET_HOLD_OUT" 2>"$BUDGET_HOLD_ERR" &
 BUDGET_HOLD_PID=$!
 CLIENT_PIDS+=("$BUDGET_HOLD_PID")
 exec 9>"$BUDGET_HOLD_IN"
@@ -1107,9 +1101,9 @@ done
 [[ ! -s "$BUDGET_HOLD_ERR" ]] || fail "budget hold fell back instead of leasing: $(cat "$BUDGET_HOLD_ERR")"
 BUDGET_GRANT_LANE="$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["lane"])' "$BUDGET_HOLD_OUT")"
 [[ "$BUDGET_GRANT_LANE" == "fast" ]] || fail "budget hold granted lane '$BUDGET_GRANT_LANE', expected fast"
-[[ "$(budget_leases)" == "fast" ]] || fail "status did not report exactly one fast lease while held: '$(budget_leases)'"
-[[ "$(budget_lease_pids)" == "$BUDGET_HOLD_PID" ]] \
-  || fail "status roots the held lease at pid '$(budget_lease_pids)', expected the hold's own pid $BUDGET_HOLD_PID (this shell is the daemon's ancestor, so the root falls back to the holder)"
+[[ "$(budget_lease_field lane)" == "fast" ]] || fail "status did not report exactly one fast lease while held: '$(budget_lease_field lane)'"
+[[ "$(budget_lease_field pid)" == "$BUDGET_HOLD_PID" ]] \
+  || fail "status roots the held lease at pid '$(budget_lease_field pid)', expected the hold's own pid $BUDGET_HOLD_PID (this shell is the daemon's ancestor, so the root falls back to the holder)"
 exec 9>&-
 BUDGET_DEADLINE=$((SECONDS + 30))
 while kill -0 "$BUDGET_HOLD_PID" 2>/dev/null; do
@@ -1118,8 +1112,8 @@ while kill -0 "$BUDGET_HOLD_PID" 2>/dev/null; do
 done
 wait "$BUDGET_HOLD_PID" || fail "budget hold exited nonzero after its input closed: $(cat "$BUDGET_HOLD_ERR")"
 BUDGET_DEADLINE=$((SECONDS + 30))
-until [[ -z "$(budget_leases)" ]]; do
-  (( SECONDS < BUDGET_DEADLINE )) || fail "status still reports a lease after budget hold released: '$(budget_leases)'"
+until [[ -z "$(budget_lease_field lane)" ]]; do
+  (( SECONDS < BUDGET_DEADLINE )) || fail "status still reports a lease after budget hold released: '$(budget_lease_field lane)'"
   sleep 0.1
 done
 pass "budget hold holds a fast-lane lease rooted at its own pid that status reports until stdin closes, then releases it"
