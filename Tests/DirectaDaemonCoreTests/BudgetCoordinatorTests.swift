@@ -1427,9 +1427,10 @@ extension Trait where Self == BudgetTeardown {
 
         _ = try await holder.request(
             .budgetRelease, params: BudgetReleaseParams(leaseId: lease.leaseId), expecting: WireEmpty.self)
+        #expect(await queuedLabels(env.coordinator) == ["stopped-head"])
+        await child.close()
         _ = try await answer(of: waitTask)
         await stoppedWaiter.close()
-        await child.close()
         await intruder.close()
         await holder.close()
     }
@@ -2586,6 +2587,109 @@ extension Trait where Self == BudgetTeardown {
         #expect(rated.queue.isEmpty)
         #expect(rated.leases.map(\.label) == ["lone", "second"])
         _ = try await answer(of: second)
+    }
+
+    @Test func aJoinedLeaseOutlivesItsOwnersReleaseAndEndsReclaimedWhenItsLastBoundConnectionCloses() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-joined-close")
+        let logDir = dir.appending(path: "logs/daemon")
+        let probes = MutableProbes()
+        probes.startRoot(70_001, mb: 100)
+        probes.state.withLock { $0.ancestorPids[70_002] = [70_001] }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes(), log: makeLog(in: logDir))
+
+        let ownerConnection = UUID()
+        let joinerConnection = UUID()
+        let owned = try await admit(
+            coordinator, acquireParams(checkout: dir, label: "owner", pid: 70_001), connectionId: ownerConnection)
+        let joined = try await admit(
+            coordinator, acquireParams(checkout: dir, label: "joiner", pid: 70_002), connectionId: joinerConnection)
+        #expect(joined == BudgetAcquireResult(joinedAncestorPid: 70_001, lane: .default, leaseId: owned.leaseId))
+
+        await #expect(throws: WireError.self) {
+            try await coordinator.release(leaseId: owned.leaseId, connectionId: UUID())
+        }
+        try await coordinator.release(leaseId: owned.leaseId, connectionId: ownerConnection)
+        #expect(await leaseLabels(coordinator) == ["owner"])
+        #expect(try onDisk(dir)?.leases.map(\.lease.leaseId) == [owned.leaseId])
+
+        await coordinator.connectionClosed(joinerConnection)
+        #expect(await leaseLabels(coordinator) == [])
+        #expect(try onDisk(dir) == BudgetLeasesFile(leases: []))
+        let records = try readBudgetLog(in: logDir)
+        #expect(records.map(\.event) == [.admitted, .joinedAncestor, .reclaimed])
+        #expect(records.last?.reason == .disconnect)
+    }
+
+    @Test func aJoinedLeaseOutlivesItsOwnersCloseAndEndsReleasedWhenItsLastBoundConnectionReleases() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-joined-release")
+        let logDir = dir.appending(path: "logs/daemon")
+        let probes = MutableProbes()
+        probes.startRoot(70_001, mb: 100)
+        probes.state.withLock { $0.ancestorPids[70_002] = [70_001] }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes(), log: makeLog(in: logDir))
+
+        let ownerConnection = UUID()
+        let joinerConnection = UUID()
+        let owned = try await admit(
+            coordinator, acquireParams(checkout: dir, label: "owner", pid: 70_001), connectionId: ownerConnection)
+        _ = try await admit(
+            coordinator, acquireParams(checkout: dir, label: "joiner", pid: 70_002), connectionId: joinerConnection)
+
+        await coordinator.connectionClosed(ownerConnection)
+        #expect(await leaseLabels(coordinator) == ["owner"])
+        #expect(try onDisk(dir)?.leases.map(\.lease.leaseId) == [owned.leaseId])
+
+        try await coordinator.release(leaseId: owned.leaseId, connectionId: joinerConnection)
+        #expect(await leaseLabels(coordinator) == [])
+        #expect(try onDisk(dir) == BudgetLeasesFile(leases: []))
+        let records = try readBudgetLog(in: logDir)
+        #expect(records.map(\.event) == [.admitted, .joinedAncestor, .released])
+        #expect(records.last?.reason == nil)
+    }
+
+    @Test func aRestoredLeaseJoinedByAnotherConnectionOutlivesItsHolderAndEndsWithItsLastJoiner() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-restored-joined")
+        let logDir = dir.appending(path: "logs/daemon")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let holder = try holders.spawn()
+        let root = try holders.spawn()
+        let row = restoredRow(
+            holder: holder.identity, lane: .fast, leaseId: "restored", pid: root.pid, root: root.identity)
+        try seed([row], in: dir)
+        let probes = MutableProbes()
+        probes.state.withLock {
+            $0.ancestorPids[70_002] = [root.pid]
+            $0.running[root.pid] = root.identity
+        }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes(), log: makeLog(in: logDir))
+        await coordinator.restore()
+
+        let firstJoiner = UUID()
+        let joined = try await admit(
+            coordinator, acquireParams(checkout: dir, label: "joiner", pid: 70_002), connectionId: firstJoiner)
+        #expect(joined == BudgetAcquireResult(joinedAncestorPid: Int(root.pid), lane: .fast, leaseId: "restored"))
+
+        let fileBeforeAnyEnd = try Data(contentsOf: leasesFile(in: dir))
+        await coordinator.connectionClosed(firstJoiner)
+        #expect(await leaseLabels(coordinator) == ["restored"])
+        #expect(try Data(contentsOf: leasesFile(in: dir)) == fileBeforeAnyEnd)
+
+        let secondJoiner = UUID()
+        _ = try await admit(
+            coordinator, acquireParams(checkout: dir, label: "again", pid: 70_002), connectionId: secondJoiner)
+        try await holders.end(holder.pid)
+        let leftWhileJoined = try await eventually(within: .milliseconds(300)) {
+            await leaseLabels(coordinator) == []
+        }
+        #expect(!leftWhileJoined)
+
+        await coordinator.connectionClosed(secondJoiner)
+        #expect(await leaseLabels(coordinator) == [])
+        #expect(try onDisk(dir) == BudgetLeasesFile(leases: []))
+        let records = try readBudgetLog(in: logDir)
+        #expect(records.map(\.event) == [.joinedAncestor, .joinedAncestor, .reclaimed])
+        #expect(records.last?.reason == .disconnect)
     }
 
     @Test func statusReportsTheTimeOfTheSampleItWasBuiltFrom() async throws {

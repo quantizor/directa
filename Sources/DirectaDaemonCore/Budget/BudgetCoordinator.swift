@@ -74,7 +74,7 @@ public enum BudgetAcquireOutcome: Sendable, Equatable {
     `BudgetPolicy.schedule`; this actor feeds it measured readings. */
 public actor BudgetCoordinator {
     private struct LiveLease {
-        var connectionId: UUID?
+        var connections: Set<UUID> = []
         let lane: BudgetLane
         var peakMb: Int?
         var readingMb: Int?
@@ -237,7 +237,7 @@ public actor BudgetCoordinator {
             let isUnmeasuredLease = row.lane != nil && row.root == nil
             let root = isUnmeasuredLease ? nil : row.root ?? holder
             let record = PersistedBudgetLease(holder: holder, lane: lane, lease: row.lease, root: root)
-            leases.append(LiveLease(connectionId: nil, lane: lane, record: record, warming: false))
+            leases.append(LiveLease(lane: lane, record: record, warming: false))
             armHolderWatch(leaseId: leaseId, pid: holder.pid)
 
             let holderOutlivedTheWatchArming = probes.processIdentity(holder.pid) == holder
@@ -301,7 +301,10 @@ public actor BudgetCoordinator {
 
         let joinable = await joinableLease(rootPids: root.rootPids)
         guard !stopped, !isClosed() else { return .disconnected }
-        if let joinable {
+        if let joinable,
+            let joinedIndex = leases.firstIndex(where: { $0.record.lease.leaseId == joinable.record.lease.leaseId })
+        {
+            leases[joinedIndex].connections.insert(connectionId)
             log?.append(
                 BudgetLogRecord(
                     checkout: canonicalCheckout,
@@ -358,29 +361,25 @@ public actor BudgetCoordinator {
         }
     }
 
-    /** Releases `leaseId` if owned by `connectionId`. Idempotent when the
-        lease is already gone, and a no-op for a restored lease no connection
-        owns (its holder's exit reclaims it); refuses attempts to release
-        another connection's live lease. */
     public func release(leaseId: String, connectionId: UUID) throws {
         guard !stopped, let index = leases.firstIndex(where: { $0.record.lease.leaseId == leaseId }) else {
             return
         }
-        guard let ownerId = leases[index].connectionId else { return }
-        guard ownerId == connectionId else {
+        guard !leases[index].connections.isEmpty else { return }
+        guard leases[index].connections.contains(connectionId) else {
             throw WireError(
                 code: .usage,
                 message: "cannot release budget lease \(leaseId): owned by another connection")
         }
+        leases[index].connections.remove(connectionId)
+        guard hasNoHolder(leases[index]) else { return }
+
         let removed = leases.remove(at: index)
         persistLeases()
         logLeaseEnded(removed, event: .released, reason: nil, at: probes.now())
         rescheduleAfterReclaim()
     }
 
-    /** Reclaims every live lease and queued waiter bound to `connectionId`.
-        Once sealed, only that connection's waiters are released: its leases
-        stay in the table the next daemon restores. */
     public func connectionClosed(_ connectionId: UUID) {
         let now = probes.now()
         let removedWaiters = queue.filter { $0.connectionId == connectionId }
@@ -391,8 +390,16 @@ public actor BudgetCoordinator {
         }
         guard !stopped else { return }
 
-        let removedLeases = leases.filter { $0.connectionId == connectionId }
-        leases.removeAll { $0.connectionId == connectionId }
+        var keptLeases: [LiveLease] = []
+        var removedLeases: [LiveLease] = []
+        for var lease in leases {
+            guard lease.connections.remove(connectionId) != nil, hasNoHolder(lease) else {
+                keptLeases.append(lease)
+                continue
+            }
+            removedLeases.append(lease)
+        }
+        leases = keptLeases
         if !removedLeases.isEmpty {
             persistLeases()
             for lease in removedLeases {
@@ -432,18 +439,14 @@ public actor BudgetCoordinator {
         return await status(using: current)
     }
 
-    /** A retried acquire from the holder of a restored lease takes that lease
-        over instead of charging the budget twice: the previous daemon
-        persisted the admission and then died before its answer reached the
-        client, which reconnected and asked again. */
     private func adoptRestoredLease(holderPid: Int, connectionId: UUID) -> BudgetAcquireOutcome? {
-        guard leases.contains(where: { $0.connectionId == nil }),
+        guard leases.contains(where: { $0.connections.isEmpty }),
             let identity = recordableHolderIdentity(holderPid),
             let index = leases.firstIndex(where: {
-                $0.connectionId == nil && $0.record.holder == identity
+                $0.connections.isEmpty && $0.record.holder == identity
             })
         else { return nil }
-        leases[index].connectionId = connectionId
+        leases[index].connections.insert(connectionId)
         let adopted = leases[index]
         holderWatches.removeValue(forKey: adopted.record.lease.leaseId)?.cancel()
         persistLeases()
@@ -536,10 +539,14 @@ public actor BudgetCoordinator {
         source.resume()
     }
 
+    private func hasNoHolder(_ lease: LiveLease) -> Bool {
+        lease.connections.isEmpty && holderWatches[lease.record.lease.leaseId] == nil
+    }
+
     private func holderExited(leaseId: String) {
         holderWatches.removeValue(forKey: leaseId)?.cancel()
         guard !stopped,
-            let index = leases.firstIndex(where: { $0.record.lease.leaseId == leaseId && $0.connectionId == nil })
+            let index = leases.firstIndex(where: { $0.record.lease.leaseId == leaseId && $0.connections.isEmpty })
         else { return }
         let removed = leases.remove(at: index)
         persistLeases()
@@ -655,7 +662,7 @@ public actor BudgetCoordinator {
                 let leasePid = rootIdentity.map { Int($0.pid) } ?? waiter.rootPid
                 leases.append(
                     LiveLease(
-                        connectionId: waiter.connectionId,
+                        connections: [waiter.connectionId],
                         lane: waiter.lane,
                         record: PersistedBudgetLease(
                             holder: recordableHolderIdentity(waiter.holderPid),
