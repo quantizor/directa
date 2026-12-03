@@ -864,14 +864,10 @@ public actor BudgetCoordinator {
         let leaseRoots = leases.compactMap(\.record.root?.pid)
         let devRoots = await probes.devServerRootPids()
 
-        var roots: [pid_t] = []
-        var seen = Set<pid_t>()
-        for root in devRoots + leaseRoots where root > 0 && seen.insert(root).inserted {
-            roots.append(root)
-        }
-
         async let machine = probes.machineSample()
-        let footprints = roots.isEmpty ? BudgetFootprints() : await probes.footprints(roots)
+        let footprints =
+            devRoots.isEmpty && leaseRoots.isEmpty
+            ? BudgetFootprints() : await probes.footprints(devRoots, leaseRoots)
         let sample = await machine
 
         inFlight = nil

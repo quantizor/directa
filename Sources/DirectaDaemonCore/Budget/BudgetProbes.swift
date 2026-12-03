@@ -69,7 +69,7 @@ public struct BudgetProbes: Sendable {
     public var cadence: BudgetCadence
     public var daemonPid: pid_t
     public var devServerRootPids: @Sendable () async -> [pid_t]
-    public var footprints: @Sendable ([pid_t]) async -> BudgetFootprints
+    public var footprints: @Sendable (_ devServerRoots: [pid_t], _ leaseRoots: [pid_t]) async -> BudgetFootprints
     public var isProcessStopped: @Sendable (pid_t) async -> Bool
     public var isRegisteredProject: @Sendable (String) async -> Bool
     public var machineSample: @Sendable () async -> BudgetMachineSample
@@ -86,7 +86,7 @@ public struct BudgetProbes: Sendable {
         cadence: BudgetCadence = BudgetCadence(),
         daemonPid: pid_t = getpid(),
         devServerRootPids: @escaping @Sendable () async -> [pid_t] = { [] },
-        footprints: @escaping @Sendable ([pid_t]) async -> BudgetFootprints,
+        footprints: @escaping @Sendable (_ devServerRoots: [pid_t], _ leaseRoots: [pid_t]) async -> BudgetFootprints,
         isProcessStopped: @escaping @Sendable (pid_t) async -> Bool,
         isRegisteredProject: @escaping @Sendable (String) async -> Bool = { _ in false },
         machineSample: @escaping @Sendable () async -> BudgetMachineSample,
@@ -123,9 +123,9 @@ public struct BudgetProbes: Sendable {
                 }
             },
             devServerRootPids: devServerRootPids,
-            footprints: { roots in
+            footprints: { devServerRoots, leaseRoots in
                 await BlockingLane.system.run {
-                    readFootprints(roots: roots)
+                    readFootprints(devServerRoots: devServerRoots, leaseRoots: leaseRoots)
                 }
             },
             isProcessStopped: { pid in
@@ -190,10 +190,10 @@ public struct BudgetProbes: Sendable {
         }
         guard result == KERN_SUCCESS else { return nil }
         return BudgetCpuTicks(
-            idle: UInt64(info.cpu_ticks.2),
-            nice: UInt64(info.cpu_ticks.3),
-            system: UInt64(info.cpu_ticks.1),
-            user: UInt64(info.cpu_ticks.0))
+            idle: info.cpu_ticks.2,
+            nice: info.cpu_ticks.3,
+            system: info.cpu_ticks.1,
+            user: info.cpu_ticks.0)
     }
 
     /** Reads available disk space in MB for `path` via `statfs`. */
@@ -204,15 +204,16 @@ public struct BudgetProbes: Sendable {
         return Int(bytes / 1_048_576)
     }
 
-    /** One pass over the process table: the identity of each running root, and
-        the `phys_footprint` of every process charged to it (`ProcessTree.partition`),
-        summed per root. */
-    static func readFootprints(roots: [pid_t]) -> BudgetFootprints {
+    /** One pass over the process table: the `phys_footprint` of every process
+        charged to a dev server root or a lease root (`ProcessTree.partition`),
+        summed per root, and the identity of each running lease root (a dev
+        server root's identity is the supervisor's, so it is not read here). */
+    static func readFootprints(devServerRoots: [pid_t], leaseRoots: [pid_t]) -> BudgetFootprints {
         var identities: [pid_t: ProcessIdentity] = [:]
-        for root in roots where root > 0 && identities[root] == nil {
+        for root in leaseRoots where root > 0 {
             identities[root] = ProcessTree.identity(of: root)
         }
-        guard let rootByPid = ProcessTree.partitionByRoot(of: roots) else {
+        guard let rootByPid = ProcessTree.partitionByRoot(of: devServerRoots + leaseRoots) else {
             return BudgetFootprints(identities: identities)
         }
         var bytesByRoot: [pid_t: UInt64] = [:]
