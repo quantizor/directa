@@ -131,7 +131,7 @@ public actor BudgetCoordinator {
         let sendEvent: @Sendable (Data) -> Void
         let sequence: UInt64
         let waiterId: String
-        var why = BudgetWaitReason(reason: .turn)
+        var why: BudgetWaitReason?
 
         var scheduled: BudgetScheduledWaiter {
             BudgetScheduledWaiter(lane: lane, queuedAt: queuedAt, waiterId: waiterId)
@@ -700,6 +700,7 @@ public actor BudgetCoordinator {
                     pid: leasePid,
                     queueDepth: queue.count,
                     time: now,
+                    waitReason: waiter.why,
                     waitSeconds: BudgetLogRecord.roundedSeconds(now.timeIntervalSince(waiter.queuedAt)))
                 applyReadings(to: &record, observation: observation, room: room)
                 stagedLogs.append(record)
@@ -784,7 +785,7 @@ public actor BudgetCoordinator {
         checkedNext: (waiterId: String?, stopped: Bool)
     ) async {
         guard let waiter = queue.first(where: { $0.waiterId == waiterId }) else { return }
-        let why = waiter.why
+        let why = waiter.why ?? BudgetWaitReason(reason: .turn)
         let registered = why.reason == .diskLow ? await probes.isRegisteredProject(waiter.checkout) : false
 
         guard let index = queue.firstIndex(where: { $0.waiterId == waiterId }) else { return }
@@ -1028,6 +1029,7 @@ public actor BudgetCoordinator {
         to record: inout BudgetLogRecord, observation: Observation, room: BudgetRoom
     ) {
         record.cpuIdlePercent = observation.signals.cpuIdlePercent
+        record.critical = observation.criticalLatch.isOn
         record.freeDiskMb = observation.sample.freeDiskMb
         record.governedMb = room.governedMb
         record.headroomMb = room.headroomMb
@@ -1053,6 +1055,7 @@ public actor BudgetCoordinator {
             queueDepth: queue.count,
             reason: reason,
             time: now,
+            waitReason: waiter.why,
             waitSeconds: BudgetLogRecord.roundedSeconds(now.timeIntervalSince(waiter.queuedAt)))
         if let observation {
             applyReadings(to: &record, observation: observation, room: currentRoom(observation))

@@ -2108,6 +2108,7 @@ extension Trait where Self == BudgetTeardown {
                 == [
                     BudgetLogRecord(
                         checkout: canonicalDir,
+                        critical: false,
                         event: .admitted,
                         freeDiskMb: 64_000,
                         governedMb: 0,
@@ -2126,6 +2127,7 @@ extension Trait where Self == BudgetTeardown {
                         waitSeconds: 0),
                     BudgetLogRecord(
                         checkout: canonicalDir,
+                        critical: true,
                         event: .abandoned,
                         freeDiskMb: 64_000,
                         governedMb: 2_048,
@@ -2141,6 +2143,7 @@ extension Trait where Self == BudgetTeardown {
                         roomMb: 22_528,
                         swapping: false,
                         time: start.addingTimeInterval(12.5),
+                        waitReason: BudgetWaitReason(pressureLevel: 4, reason: .critical),
                         waitSeconds: 7.5),
                     BudgetLogRecord(
                         checkout: canonicalDir,
@@ -2158,6 +2161,7 @@ extension Trait where Self == BudgetTeardown {
                         warmupSeconds: 20.25),
                     BudgetLogRecord(
                         checkout: canonicalDir,
+                        critical: false,
                         event: .admitted,
                         freeDiskMb: 64_000,
                         governedMb: 0,
@@ -2173,6 +2177,7 @@ extension Trait where Self == BudgetTeardown {
                         roomMb: 24_576,
                         swapping: false,
                         time: start.addingTimeInterval(20.25),
+                        waitReason: BudgetWaitReason(pressureLevel: 4, reason: .critical),
                         waitSeconds: 15.25),
                     BudgetLogRecord(
                         checkout: canonicalDir,

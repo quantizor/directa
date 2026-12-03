@@ -38,6 +38,7 @@ public struct BudgetLogRecord: TelemetryLine, Codable, Equatable, Sendable {
 
     public var checkout: String
     public var cpuIdlePercent: Double?
+    public var critical: Bool?
     public var event: BudgetLogEvent
     public var freeDiskMb: Int?
     public var governedMb: Int?
@@ -58,6 +59,7 @@ public struct BudgetLogRecord: TelemetryLine, Codable, Equatable, Sendable {
     public var swapMbPerSecond: Double?
     public var swapping: Bool?
     public var time: Date
+    public var waitReason: BudgetWaitReason?
     public var waitSeconds: Double?
     public var warmupEnd: BudgetWarmupEnd?
     public var warmupSeconds: Double?
@@ -65,6 +67,7 @@ public struct BudgetLogRecord: TelemetryLine, Codable, Equatable, Sendable {
     public init(
         checkout: String,
         cpuIdlePercent: Double? = nil,
+        critical: Bool? = nil,
         event: BudgetLogEvent,
         freeDiskMb: Int? = nil,
         governedMb: Int? = nil,
@@ -85,12 +88,14 @@ public struct BudgetLogRecord: TelemetryLine, Codable, Equatable, Sendable {
         swapMbPerSecond: Double? = nil,
         swapping: Bool? = nil,
         time: Date,
+        waitReason: BudgetWaitReason? = nil,
         waitSeconds: Double? = nil,
         warmupEnd: BudgetWarmupEnd? = nil,
         warmupSeconds: Double? = nil
     ) {
         self.checkout = checkout
         self.cpuIdlePercent = cpuIdlePercent
+        self.critical = critical
         self.event = event
         self.freeDiskMb = freeDiskMb
         self.governedMb = governedMb
@@ -111,6 +116,7 @@ public struct BudgetLogRecord: TelemetryLine, Codable, Equatable, Sendable {
         self.swapMbPerSecond = swapMbPerSecond
         self.swapping = swapping
         self.time = time
+        self.waitReason = waitReason
         self.waitSeconds = waitSeconds
         self.warmupEnd = warmupEnd
         self.warmupSeconds = warmupSeconds
