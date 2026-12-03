@@ -53,12 +53,25 @@ The codebase map in depth, the reasoning behind each command, and the mechanism 
 ## Commands
 
 - make build: one `--product` per invocation since swift build keeps only the last; test-only targets stay out of release.
-- scripts/sweep-swift-temp.sh [--dry-run | --list]: removes the Swift compiler driver's leftover TemporaryDirectory.* folders (the ones it never deletes) from the user temp dir; which folders qualify and the blind spots live in its header. The opt-in .githooks/pre-commit runs it on commit (enabling: CONTRIBUTING.md). Do not contain the leak by pointing TMPDIR at a per-run directory: SwiftPM keeps its build-directory lock files in the temp dir, so two builds with different TMPDIR values share one .build without waiting on each other.
-- make test: sweeps day-old test temp trees first (sweep-test-temp), then runs swift test with DIRECTA_TEST_TEMP_ROOT set to a fresh per-run directory and fails, naming what is left, if that directory is not empty afterward. It also caps how many tests Swift Testing runs at once (TEST_PARALLEL_WIDTH in the Makefile, which says why).
-- scripts/test-narrow-pool.sh [swift-testing args | --self-test]: --self-test checks only the watcher library itself (it survives thread churn and still names a blocked pool thread). Otherwise the unit suites with the cooperative pool narrowed to a CI runner's size, failing with a sampled stack when any pool thread stays blocked past the threshold (the defaults, how, and the blind spots: its header and scripts/narrow-pool/narrow-pool.c).
-- make dead-code (scripts/dead-code.sh [periphery scan flags]): Periphery over every target's index including tests. Run only through the script, never a bare `periphery scan`: the script pins the Periphery version and blocks the scan's report of the project's line count to its vendor (the why, and the index location it depends on: its header). Settings: .periphery.yml. A finding is a candidate to check against what the code does, and a declaration the index cannot see a use for carries its reason in its doc comment plus a plain `/* periphery:ignore - <short reason> */` block comment of its own (plain, not `/**`, so it never replaces the hover docs; Periphery reads the command only at the start of a comment, and an ignore on a type covers all its members).
+- scripts/sweep-swift-temp.sh [--dry-run | --list]: removes the Swift compiler driver's leftover TemporaryDirectory.* folders, which every driver run (each `swift build`, `swift test`, and SourceKit-LSP compile) creates and never deletes (swiftlang/swift-driver#1720). The opt-in .githooks/pre-commit runs it on commit (enabling: CONTRIBUTING.md). Do not contain the leak by pointing TMPDIR at a per-run directory: SwiftPM keeps its build-directory lock files in the temp dir, so two builds with different TMPDIR values share one .build without waiting on each other.
+  - Swept directory: `getconf DARWIN_USER_TEMP_DIR`, never `$TMPDIR`; `DIRECTA_SWIFT_TEMP_DIR` overrides it for testing the script.
+  - A folder is removed only when it sits directly in the swept directory, is a real directory (not a symlink), was last modified more than 60 minutes ago, and holds at least one entry, every entry a regular file named `.keep-directory` or `supplementaryOutputs-*`. Every other TemporaryDirectory.* stays, empty ones included, since other tools share the name.
+  - `--dry-run` prints the removable count and why the rest stay; `--list` prints each removable path. Neither removes anything.
+  - Output: nothing when nothing was removed, else one line with the count. Exit 1 when the swept directory is missing or a folder in scope cannot be removed; a folder that gains an entry during the sweep stays and is no failure.
+  - Blind spots: the 60-minute window reads the folder's own modification time, so a long-lived driver that writes into a folder it created over an hour earlier can lose it; files go before the folder, so a folder that gains an entry mid-removal keeps the new entry and loses the old ones.
+- make test: removes day-old test temp trees, sweeps Swift temp folders, then runs scripts/run-tests.sh (the build, filter, parallel width, deadline, leftover checks, and exit codes: docs/standards/testing.md).
+- make test-narrow-pool [ARGS="<swift-testing args> | --self-test"] (scripts/test-narrow-pool.sh): the unit suites with the cooperative pool narrowed to a CI runner's size, failing with a sampled stack when a pool thread stays blocked (how, its environment variables, and blind spots: docs/standards/testing.md).
+- make dead-code (scripts/dead-code.sh [periphery scan flags]): Periphery over every target's index including tests, so shared test helpers count as used. Settings: .periphery.yml (update check off, `skip_build`, index at `.build/out`). Run only through the script, never a bare `periphery scan`:
+  - Index: Swift Build writes the index store to `.build/out`, not the `.build/debug/index/store` Periphery looks for, so the script runs `swift build --build-tests` and Periphery reads `.build/out` with its own build skipped. An empty `.build/out/v5/units` fails the script.
+  - No network: Periphery 3.8.0 sends `GET /v1/suggest-plan?loc=<line count>` to its vendor on every scan with no flag to turn it off; the script points `PERIPHERY_API_BASE_URL` at the local discard port so that request fails on this machine.
+  - Version pin: an installed release other than the script's `PERIPHERY_VERSION` fails the script, since a new release may drop that override or add billing. Read a new release's source for outbound network calls before raising the pin.
+  - A finding is a candidate to check against what the code does. A declaration the index cannot see a use for carries `/* periphery:ignore - <short reason> */`, the reason inside the directive itself (Periphery reads the command only at the start of a comment, and an ignore on a type covers all its members).
 - scripts/smoke.sh: the end-to-end gate. Boots a real ddirecta on a temp socket and asserts register/start/status, spool capture, health/ensure/wait, port conflicts, marks/events/why, config recovery, relative-head resolution, resource locks, restart, watch, a boot-restore race, group teardown, child survival across a daemon kill, deep-link dispatch, the assembled-app layout, and `directa monitor` (a line through a pipe, lifecycle surviving an over-cap flood burst, an RSS ceiling and one-poll-per-tick rate under load, surviving a daemon kill, linked-worktree/`--project` scoping, reader-gone exit, and idle CPU).
-- scripts/daemon-deaths.sh [incidents-dir]: one summary per recorded daemon death from the boot incident files (default dir: its header); what the telemetry records: docs/macos-lifecycle.md "Daemon telemetry".
+- scripts/daemon-deaths.sh [incidents-dir]: one summary per recorded daemon death from the boot incident files; what the telemetry records: docs/macos-lifecycle.md "Daemon telemetry".
+  - Directory: the argument, else `$DIRECTA_INCIDENTS_DIR`, else ~/Library/Logs/directa/daemon/incidents.
+  - A death is an incident whose previous run left telemetry and did not end with its exit mark, or whose exit mark names a nonzero code; clean exits and first boots are counted in the closing line, not summarized. Lines that are not JSON are skipped, since a kill can tear the last telemetry line in half.
+  - Fails on a missing or empty directory, a missing jq, or a file with no incident header line.
+  - Blind spots: the time of death is bounded only by the previous run's last telemetry line (up to one sampling interval before the kill), and kernel lines appear only if `log show` still held them at boot.
 - scripts/idle-cpu.sh [seconds]: CPU seconds and share of a core that ddirecta and directa-app spend over a live window, with the running-server count and load average beside them.
 - Unified logging: subsystem dev.quantizor.directa (categories daemon, supervisor, app, deeplink). directa logs at info/debug/error only; macOS persists error-level entries but not info or debug, so `log show` can surface past error-level behavior but nothing quieter.
 
@@ -68,7 +81,7 @@ The codebase map in depth, the reasoning behind each command, and the mechanism 
 - `directa monitor` is the one place raw child output does reach an agent, and it stays inside that same trust boundary rather than widening it: the agent opts in explicitly (the command names one server, run by the agent's own harness tool, never injected at session start); every line renders under a namespace the child cannot spoof; text and the label are sanitized (ANSI/OSC escapes stripped, the Unicode control/format/line-and-paragraph-separator categories removed) before either renders; a server name reaches a `directa logs <name> ...` hint only when ShellWord.isInert passes, else the hint says `<name>`; and a token-bucket budget on stdout and stderr, independent of each other, bounds how much of it an agent ever sees, with every crossing and resume named.
 - Nothing reachable from async code in DirectaKit or DirectaDaemonCore blocks a cooperative-pool thread on a subprocess or a socket wait: it goes through a BlockingLane. The pool has one thread per core and the daemon LaunchAgent runs under a jetsam thread limit (docs/macos-lifecycle.md), so a handful of stuck callers would stall every actor, and one thread per blocked caller would exceed the limit. A sync helper called from inside an async function is the gap the async-overload guard cannot see (a call inside `#expect(...)` without `await` is one: the macro's closure is synchronous, so the sync form is chosen); wrap that call in a lane explicitly. Tests share the pool, so the same holds for test code (offPool in Tests/DirectaTestSupport/OffPool.swift), and scripts/test-narrow-pool.sh catches a violation in either.
 - The daemon's boot-time re-exec off a mounted volume (docs/macos-lifecycle.md) stays ahead of the single-instance flock, because an inherited lock would collide with the re-exec'd process. A re-exec sentinel plus a run-in-place fallback keep it out of a KeepAlive respawn loop.
-- Machine budget leases persist in `<dataDir>/budget-leases.json` (`AtomicFile.write` with compact `JSONCoding.encoder()`, read via `AtomicFile.load`; `ddirecta` startup preflight checks `budget-leases.json` alongside the other stores so an unreadable existing file fails startup and stays untouched). Each row (`PersistedBudgetLease`) holds `holder`, an optional `lane`, `lease` (`checkout`, `kind`, `label`, `leaseId`, `pid`, `startedAt`), and an optional `root`. `holder` and `root` are `ProcessIdentity` values (`Codable`, strict `==` on `pid`, kernel start time, and `uniqueID` from `ProcessTree.identity(of:)`): the holder's exit ends a restored lease (pid `<= 1` or the daemon's own pid is never recorded, leaving the lease socket-bound), and the root's process tree is what the lease is charged for. A row with no `lane` (an older daemon's) restores at the default lane; a row with neither `lane` nor `root` (an older daemon's) restores rooted at its holder, and a row with a `lane` and no `root` (an unmeasured lease's) restores unmeasured; size fields an older daemon wrote under `lease` are ignored. Queued waiters live in memory only, so a waiter that requeues after a daemon restart loses its place in line (the client's requeue: docs/cli-contract.md, `budget run`). Active leases and queued waiters are bound to live Unix socket connections (`connectionId` plus a synchronous `isClosed` lock checked after every `await` in `BudgetCoordinator`). The CLI sets `FD_CLOEXEC` on its socket so children never inherit it, and spawns children via `posix_spawn` with `POSIX_SPAWN_SETSIGDEF` so `Ctrl-C` works normally while `SIGTERM` is forwarded. On admit, release, or connection close, `BudgetCoordinator` rewrites `budget-leases.json`; `stop()` seals the coordinator (called before the response frame on both handoff and non-handoff `daemon.shutdown`, and in `drainAll` and `drainOnTermination`), releasing queued waiters as disconnected and making every subsequent mutation a no-op so connection teardown never empties `budget-leases.json`. On `budget.acquire`, if a connectionless restored lease's holder matches the caller's live holder identity, `BudgetCoordinator` adopts that lease onto the new connection, cancels its holder watch, persists `budget-leases.json`, and returns the existing lease without double-charging. `BudgetCoordinator` keeps `scheduleSynchronously` strictly synchronous to avoid actor-reentrancy races, persisting `budget-leases.json` before answering admitted clients.
+- Machine budget leases persist in `<dataDir>/budget-leases.json` (`AtomicFile.write` with compact `JSONCoding.encoder()`, read via `AtomicFile.load`; `ddirecta` startup preflight checks `budget-leases.json` alongside the other stores so an unreadable existing file fails startup and stays untouched). Each row (`PersistedBudgetLease`) holds `holder`, an optional `lane`, `lease` (`checkout`, `kind`, `label`, `leaseId`, `pid`, `startedAt`), an optional `peakMb` (the lease's running peak; an older daemon's row has none), and an optional `root`. `holder` and `root` are `ProcessIdentity` values (`Codable`, strict `==` on `pid`, kernel start time, and `uniqueID` from `ProcessTree.identity(of:)`): the holder's exit ends a restored lease no connection is bound to (pid `<= 1` or the daemon's own pid is never recorded, leaving the lease socket-bound), and the root's process tree is what the lease is charged for. A row with no `lane` (an older daemon's) restores at the default lane; a row with neither `lane` nor `root` (an older daemon's) restores rooted at its holder, and a row with a `lane` and no `root` (an unmeasured lease's) restores unmeasured; size fields an older daemon wrote under `lease` are ignored. Queued waiters live in memory only, so a waiter that requeues after a daemon restart loses its place in line (the client's requeue: docs/cli-contract.md, `budget run`). Active leases and queued waiters are bound to live Unix socket connections (`connectionId` plus a synchronous `isClosed` lock checked after every `await` in `BudgetCoordinator`); a lease's bound connections are its owner plus each acquire that joined it (below). The CLI sets `FD_CLOEXEC` on its socket so children never inherit it, and spawns children via `posix_spawn` with `POSIX_SPAWN_SETSIGDEF` so `Ctrl-C` works normally while `SIGTERM` is forwarded. When a lease is admitted or ends, `BudgetCoordinator` rewrites `budget-leases.json`; `stop()` seals the coordinator (called before the response frame on both handoff and non-handoff `daemon.shutdown`, and in `drainAll` and `drainOnTermination`), releasing queued waiters as disconnected and making every subsequent mutation a no-op so connection teardown never empties `budget-leases.json`. On `budget.acquire`, if a connectionless restored lease's holder matches the caller's live holder identity, `BudgetCoordinator` adopts that lease onto the new connection, cancels its holder watch, persists `budget-leases.json`, and returns the existing lease without double-charging. `BudgetCoordinator` keeps `scheduleSynchronously` strictly synchronous to avoid actor-reentrancy races, persisting `budget-leases.json` before answering admitted clients.
 
   When `recoverAtStartup` loads `budget-leases.json` (before `setRestoring(false)`), `BudgetCoordinator`:
   - when the holder's live `ProcessIdentity` matches the persisted `pid`, start time, and `uniqueID` (and the pid is recordable): restores the lease with no owning connection, arms a `DispatchSource.makeProcessSource(.exit)` watch keyed by lease id (separate from `ExitWatcher.shared`, whose pid-keyed slots belong to server supervisors), and rereads the identity after arming, because a watch armed on an exited pid never fires (dropping the row if the holder exited in between)
@@ -76,7 +89,7 @@ The codebase map in depth, the reasoning behind each command, and the mechanism 
   - when a row's lease id is already live: skips the row, so a second restore changes nothing
   - when `budget-leases.json` exists but cannot be read: starts with an empty lease table and leaves the file untouched
 
-  `BudgetCoordinator` rewrites `budget-leases.json` only when a row is dropped. When a restored lease's holder exits, `BudgetCoordinator` removes the lease, rewrites `budget-leases.json`, and reschedules waiters.
+  `BudgetCoordinator` rewrites `budget-leases.json` only when a row is dropped. When a restored lease's holder exits, the lease ends (below) once no connection is bound to it.
 
   The machine budget decides when a new lease starts and never pauses, signals, or deprioritizes a running one. It admits a lease while governed work stays under the share the user set and the Mac shows no measured trouble (swap traffic, critical memory pressure, low free disk). Callers name a lane (fast, default, idle), never a size, and the daemon measures each lease's process tree. The share's default and range, and every command: docs/cli-contract.md. Why these signals: docs/macos-lifecycle.md "Memory pressure signals".
 
@@ -87,11 +100,12 @@ The codebase map in depth, the reasoning behind each command, and the mechanism 
   - `swapHoldMbPerSecond` 50, `swapQuietSeconds` 30
   - `swapCriticalMbPerSecond` 150, `criticalPressureLevel` 4, `criticalHoldSeconds` 10
   - `cpuIdleAbovePercent` 25, `cpuSpareSeconds` 30
-  - `maxRateGapSeconds` 12
+  - `minRateGapSeconds` 1, `maxRateGapSeconds` 12
+  - `waitLineIntervalSeconds` 60
   - `agingSeconds` 180
   - disk floor (`diskWaitBelowMb`) 10 GB of free space
 
-  Each sample is one read set on `BlockingLane.system`, concurrent requests coalesced: one `host_statistics64(HOST_VM_INFO64)` read, one `host_statistics(HOST_CPU_LOAD_INFO)` read, the pressure level through `MemoryPressure.level()`, free space via `statfs` on the data folder's volume, and one footprint pass that sums `phys_footprint` per root (each dev server's root and each lease's root). The footprint pass reads the process table once and charges each process through `ProcessTree.partition`: to its nearest root up the parent chain, or, when no root is on that chain, to the root whose pid is its session id. A process whose footprint read fails counts as 0, so a root's reading is best effort (docs/macos-lifecycle.md says when the read fails). Each sample rereads every lease root's identity (never a dev server root's), and a lease whose root no longer carries its recorded identity (exited, or its pid reused) reads 0. A footprint pass measures only the leases live when it started; a lease admitted while it runs gets its first reading from the next pass.
+  Each sample is one read set on `BlockingLane.system`, concurrent requests coalesced: one `host_statistics64(HOST_VM_INFO64)` read, one `host_statistics(HOST_CPU_LOAD_INFO)` read, the pressure level through `MemoryPressure.level()`, free space via `statfs` on the data folder's volume, and one footprint pass that sums `phys_footprint` per root (each dev server's root and each lease's root). The footprint pass reads the process table once and charges each process through `ProcessTree.partition`: to its nearest root up the parent chain, or, when no root is on that chain, to the root whose pid is its session id. A process whose footprint read fails adds nothing to its root's sum, so a root's reading is best effort (docs/macos-lifecycle.md says when the read fails). A root whose footprint read fails is left out of that pass's readings, never recorded as 0 MB: its lease keeps its last reading and adds nothing to its warm-up readings. Each sample rereads every lease root's identity (never a dev server root's), and a lease whose root no longer carries its recorded identity (exited, or its pid reused) reads 0. A footprint pass measures only the leases live when it started; a lease admitted while it runs gets its first reading from the next pass.
 
   When a sample is requested while a footprint pass runs, `BudgetCoordinator`:
   - no supervised dev server stopped since that pass started: answers with that pass's sample
@@ -106,23 +120,33 @@ The codebase map in depth, the reasoning behind each command, and the mechanism 
   - `thresholdMb`: `sharePercent` of `physicalMb` (`BudgetPolicy.thresholdMb`)
   - `roomMb`: `thresholdMb` - `governedMb`, what a new start may take; negative once governed work passes the threshold
   - `pressureLevel`: the kernel memory pressure level (1 normal, 2 warning, 4 critical)
-  - `swapMbPerSecond`: (`swapins` + `swapouts` deltas) x page size / seconds since the previous sample
-  - `cpuIdlePercent`: the idle share of the `HOST_CPU_LOAD_INFO` tick deltas since the previous sample
+  - `swapMbPerSecond`: (`swapins` + `swapouts` deltas) x page size / seconds since the rate base (below)
+  - `cpuIdlePercent`: the idle share of the `HOST_CPU_LOAD_INFO` tick deltas since the rate base
   - `swapping`: latches on when `swapMbPerSecond` exceeds `swapHoldMbPerSecond`; latches off once `swapQuietSeconds` pass with no sample over it
   - `critical`: fires on `pressureLevel` 4 or on `swapMbPerSecond` over `swapCriticalMbPerSecond`, and stays on until `criticalHoldSeconds` pass after the last sample that fired it
-  - `cpuSpare`: latches on once `cpuIdlePercent` stays above `cpuIdleAbovePercent` for `cpuSpareSeconds`; latches off at the first sample at or below it
+  - `cpuSpare`: latches on once `cpuIdlePercent` stays above `cpuIdleAbovePercent` for `cpuSpareSeconds`; latches off at the first reading at or below it
 
-  `budget status` reports these figures, and its `critical`, `swapping`, and `cpuSpare` are the latches above. A rate (`swapMbPerSecond`, `cpuIdlePercent`) needs a previous sample taken at most `maxRateGapSeconds` earlier, so only the first sample and the first sample after a longer gap (a system sleep, or an idle gap with no timer running) carry no rates. `budget.status` reports such a sample as it is and never takes a second sample.
+  `budget status` reports these figures, and its `critical`, `swapping`, and `cpuSpare` are the latches above.
+
+  A rate (`swapMbPerSecond`, `cpuIdlePercent`) is computed against a rate base: an earlier sample at least `minRateGapSeconds` and at most `maxRateGapSeconds` older, because counter deltas over a few milliseconds turn a small swap burst into a rate past `swapCriticalMbPerSecond`. A sample with no rates is the first sample, or the first after a gap past `maxRateGapSeconds` (a system sleep, or an idle gap with no timer running). `budget.status` reports such a sample as it is and never takes a second sample.
+
+  When a new sample arrives, `BudgetCoordinator`:
+  - at least `minRateGapSeconds` after the rate base: computes rates against the base, and the new sample becomes the base
+  - under `minRateGapSeconds` after the rate base: reuses the previous rates, which give the latches no new reading, and the base stays
 
   When a sample is missing a signal, `BudgetCoordinator`:
   - memory read failed: leaves `occupiedMb` and `headroomMb` absent
   - swap rate absent: counts swap as quiet for the `swapping` latch, so only `pressureLevel` can fire `critical`
-  - CPU rate absent: reads `cpuSpare` as on for that sample only, and advances the latch from its prior state at the next sample, so a missing reading never turns the latch on
+  - CPU rate absent: leaves the `cpuSpare` latch unchanged
   - process table read failed: each dev server and each lease whose root still carries its recorded identity keeps its last reading
+
+  When a CPU reading arrives more than `maxRateGapSeconds` after the previous CPU reading, the `cpuSpareSeconds` count restarts at that reading, so unobserved time never counts as sustained idle.
+
+  When a scheduling pass runs on a sample with no rates, `BudgetPolicy.schedule` admits only a lone run (no lease is live, and the head first in order); every other waiter waits until a pass on a sample with rates, with reason `turn` when no gate below is closed.
 
   When an acquire, or a sampling tick with a waiter queued, is about to schedule on a sample with no swap rate, `BudgetCoordinator`:
   - no lease is live: schedules on that sample, so a lone run admits on the first sample
-  - a lease is live: takes a second sample about 1 second after the first (sleeping to a clock deadline) and schedules on that pair
+  - a lease is live: takes a second sample once a clock deadline `minRateGapSeconds` after the first has passed, and schedules on that pair; a cancelled sleep never brings the second sample forward
   - unless the swap counters did not read: schedules on that sample
 
   When `BudgetCoordinator` decides its sampling cadence:
@@ -133,9 +157,11 @@ The codebase map in depth, the reasoning behind each command, and the mechanism 
   When a request needs a sample, `BudgetCoordinator` uses:
   - an acquire while the timer runs: the timer's latest sample, up to 5 seconds old while only warmed leases are live
   - `budget.status`, or an acquire while no timer runs (the first after an idle gap): a new sample, taken before answering or scheduling
-  - unless a sample under 1 second old exists: that sample
+  - unless a sample under `BudgetCadence.statusReuse` (1 second) old exists: that sample
 
-  Each sampling tick takes a sample, runs a scheduling pass, then sends `budget.waiting` to every queued waiter whose last event is at least `BudgetPolicy.waitLineIntervalSeconds` old.
+  When a lease ends or a waiter leaves (a release, a reclaim, a connection close), `BudgetCoordinator` runs a scheduling pass on the current sample, then refreshes through the rule above (reusing a sample under `statusReuse` old), never forcing a new sample. A connection close that removed no waiter and ended no lease runs no pass.
+
+  A queued waiter gets a `budget.waiting` event when it enqueues, and again on the first scheduling pass (a sampling tick, a release, a reclaim, a status read) once `waitLineIntervalSeconds` have passed since its last one, so extra passes never hold an event back.
 
   A lease is charged for one root process's tree. The acquire names the root (`pid`) and the holder (`holderPid`, the process whose exit ends the lease once no socket binds it). A barred root is a pid below 2, the daemon, a daemon ancestor, a supervised dev server's root, or a process under a dev server's root, because charging any of them would charge the whole Mac, every server, or a dev server's tree. An unmeasured lease is one with no root to measure.
 
@@ -154,6 +180,15 @@ The codebase map in depth, the reasoning behind each command, and the mechanism 
   - the identity of an ancestor of the chosen root: a child run whose parent stripped `DIRECTA_BUDGET_LEASE` joins its parent's lease
   - unless the chosen root is none: the acquire joins no lease
 
+  A joining acquire's connection is bound to the lease it joined, including a restored lease with no owner.
+
+  A release or close by a bound connection unbinds that connection only. When a lease loses a connection or its watched holder, the lease ends:
+  - a lease with an owning connection (admitted by this daemon, or adopted after a restore): when its last bound connection is gone
+  - a restored lease with no owning connection: when its holder has exited and no connection is bound to it
+  - unless a bound connection remains: the lease stays, and no record is written
+
+  When a lease ends, `BudgetCoordinator` removes it, rewrites `budget-leases.json`, writes one `released` (a release unbound the last connection) or `reclaimed` (a close or the holder's exit did) record, and runs a scheduling pass.
+
   A lease's `pid` is its root's pid, except on a lease restored from a row with neither `lane` nor `root`, where it stays the pid chosen at admission while the root becomes the holder.
 
   An identity is the pid, kernel start time, and unique id together, so a lease whose root pid now names another process is never joined.
@@ -162,11 +197,11 @@ The codebase map in depth, the reasoning behind each command, and the mechanism 
 
   When `BudgetCoordinator` charges a lease:
   - warming: max(its lane's `placeholderMb`, its running peak)
-  - warmed: its running peak, which never decreases, kept after its root exits until release
-  - restored after a daemon restart: warmed, its running peak starting at its first reading after restore
-  - unless the lease is unmeasured: its lane's `placeholderMb` until it ends (a daemon restart restores it rooted at its holder), and its `released` or `reclaimed` record carries no `peakMb`
+  - warmed: its running peak, which never decreases, kept after its root exits until the lease ends
+  - restored after a daemon restart with a root: warming again, its warm-up clock starting at the restore, so charged max(its lane's `placeholderMb`, its persisted `peakMb`) until that warm-up ends
+  - unless the lease is unmeasured: its lane's `placeholderMb` until it ends (a daemon restart restores it unmeasured), and its `released` or `reclaimed` record carries no `peakMb`
 
-  `budget status` reports each lease's charge as `chargeMb`, its running peak as `peakMb` (absent until first measured), and `warming` until its warm-up ends.
+  `budget status` reports each lease's charge as `chargeMb`, its running peak as `peakMb` (absent until first measured or restored with one), and `warming` until its warm-up ends.
 
   When a warming lease's warm-up ends, the end is recorded as:
   - `stable`: the trailing window starts no earlier than the opening reading, holds at least two readings, and its readings vary (against the highest) by under `stablePercent`
@@ -174,9 +209,9 @@ The codebase map in depth, the reasoning behind each command, and the mechanism 
   - `ended`: the lease ended while warming
   - unless its root tree is empty: the readings never count as stable
 
-  Warm-up never serializes a lane: while a lease warms, another head admits at once whenever `roomMb` still covers it. `BudgetPolicy.schedule` re-runs after every sample, acquire, and release.
+  Warm-up never serializes a lane: while a lease warms, another head admits at once whenever `roomMb` still covers it. `BudgetPolicy.schedule` re-runs after every sample, every acquire, and every lease end or waiter departure.
 
-  An acquire takes its arrival place in the queue before its first await (root choice, the join check, a sample), so concurrent acquires never overtake one another.
+  Queued waiters are ordered by arrival, a sequence number each acquire takes before its first await (root choice, the join check, a sample). An acquire still in those steps can be overtaken: a later acquire that reaches the queue first can be admitted before it. Once queued, an acquire sits ahead of every waiter with a later number.
 
   When `BudgetPolicy.schedule` orders lane heads:
   - by lane: fast, then default, then idle; FIFO within a lane
@@ -189,11 +224,11 @@ The codebase map in depth, the reasoning behind each command, and the mechanism 
   - `roomMb` under the lane's `placeholderMb`, every lane: `room`
   - `swapping` on, default and idle lanes: `swapping`
   - `cpuSpare` off, idle lane: `cpu-busy`
-  - every gate open, with another head going first: `turn`
+  - every gate open, with another head going first or a sample with no rates (above): `turn`
   - unless no lease is live: the highest-priority head admits past every gate but `critical`
 
   A `critical` wait reason carries the readings (`pressureLevel`, `swapMbPerSecond`) of the sample that last fired `critical`, so while the hold keeps `critical` on, the reason names the trouble that started it rather than the current, quieter sample.
 
   The waiter `BudgetPolicy.schedule` would admit next (the head of the first lane in the order above, the aging rule included) is the one a wait line names as first in line and the one checked for a stopped process (`T` state); `budget status` marks only that waiter's `stopped`.
 
-  `BudgetCoordinator` appends one NDJSON `BudgetLogRecord` per lifecycle transition (`admitted`, `released`, `reclaimed`, `abandoned`, `joined-ancestor`, `adopted`) to `<logsDir>/daemon/budget.log` via `TelemetryLog` (size, rotation, and disk bound: docs/macos-lifecycle.md "Daemon telemetry"). Every record carries `lane`. Admissions and abandonments record `waitSeconds`, `queueDepth`, and the sample's readings (`governedMb`, `occupiedMb`, `headroomMb`, `roomMb`, `swapMbPerSecond`, `swapping`, `cpuIdlePercent`, `pressureLevel`, `freeDiskMb`); releases and reclaims record `holdSeconds` (omitted on `restore-prune`, where exit time during the outage is unobserved), `queueDepth`, `governedMb`, `peakMb`, `warmupSeconds`, and `warmupEnd` (`stable`, `capped`, or `ended`). A reading the sample lacks is omitted, never written as zero.
+  `BudgetCoordinator` appends one NDJSON `BudgetLogRecord` per lifecycle transition (`admitted`, `released`, `reclaimed`, `abandoned`, `joined-ancestor`, `adopted`) to `<logsDir>/daemon/budget.log` via `TelemetryLog` (size, rotation, and disk bound: docs/macos-lifecycle.md "Daemon telemetry"). Every record carries `lane`. Admissions and abandonments record `waitSeconds`, `queueDepth`, `critical` (the `critical` latch at that moment), `waitReason` (only for a run that waited: the last reason it was given), and the sample's readings (`governedMb`, `occupiedMb`, `headroomMb`, `roomMb`, `swapMbPerSecond`, `swapping`, `cpuIdlePercent`, `pressureLevel`, `freeDiskMb`); releases and reclaims record `holdSeconds` (omitted on `restore-prune`, where exit time during the outage is unobserved), `queueDepth`, `governedMb`, `peakMb`, `warmupSeconds`, and `warmupEnd` (`stable`, `capped`, or `ended`). A reading the sample lacks is omitted, never written as zero.
