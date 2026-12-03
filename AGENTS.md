@@ -24,7 +24,7 @@ Identity and stack
 
 Codebase map (depth: docs/architecture.md)
 - Sources/DirectaKit: shared core, the unit-test target of record.
-  - Budget/BudgetPolicy.swift: machine-wide budget constants, budget/core math, health floors, fast-lane priority + pressure-gated burst scheduler with anti-starvation, worker scaling, persisted `BudgetConfigFile`, wait-line and status formatters. Budget/BudgetLog.swift: `BudgetLogRecord` and `BudgetLogEvent` schema for `<logsDir>/daemon/budget.log`.
+  - Budget/BudgetPolicy.swift: every budget tunable and per-lane tuning, persisted `BudgetConfigFile`, sample signals with the swap and CPU latches, lease charge and room math, warm-up end, the lane scheduler, wait-line and status formatters. Budget/BudgetLog.swift: `BudgetLogRecord` and `BudgetLogEvent` schema for `<logsDir>/daemon/budget.log`.
   - Model/Models.swift: specs, phases, ServerStatus. displayPort is the one home for which port field a human sees; ServerPhase.hasLiveRun(pid:) (surfaced as ServerStatus.hasLiveRun) for whether a process is alive; ServerStatus.heldPorts(claim:) for which ports a server holds. ServerSpec.validationErrors screens a registered spec like a committed one.
   - Protocol/Wire.swift: JSONCoding, typed request/response/event frames, NDJSON framing, stable error codes, ProjectScoped (conformed to by every project-scoped params struct so the Router canonicalizes at decode).
   - Client/DaemonClient.swift: the socket client actor the CLI and app share.
@@ -46,15 +46,15 @@ Codebase map (depth: docs/architecture.md)
   - Log/DirectaLog.swift (OSLog facade); Events/: DaemonRestartBurstCounter, EventDetailFormats (the one home for event detail strings a reader interprets).
   - Telemetry/: DaemonActivity, TelemetryRecords, TelemetryCadence, TelemetryLog, DaemonIncident (docs/macos-lifecycle.md "Daemon telemetry").
 - Sources/DirectaDaemonCore: daemon logic as a library.
-  - Budget/: BudgetCoordinator (actor owning leases, FIFO wait queue, coalesced probes, zero-idle-CPU ticker, persisted `budget.json` and `budget-leases.json`, durable `daemon/budget.log`) and BudgetProbes (Darwin `sysctlbyname`, `statfs`, `PROC_PIDTBSDINFO`, single-pass dev-server footprint).
+  - Budget/: BudgetCoordinator (actor owning lease meters, lane scheduling, sample cadence, persisted `budget.json` and `budget-leases.json`, durable `daemon/budget.log`) and BudgetProbes (machine sample, per-root footprints).
   - Supervisor/ServerSupervisor.swift: per-server actor (spawn, spool capture, phase machine, ensure/wait, teardown). RunTeardown owns signalRun, grace waits, and escalation as the one signalling path.
-  - Supervisor/ProcessTree.swift: liveDescendants is the one home for the four-source descendant union; narrowed/isAlive for turning a pid read off disk or the wire into a kernel call.
+  - Supervisor/ProcessTree.swift: liveDescendants is the one home for the four-source descendant union; partition for charging a process to its nearest budget root; narrowed/isAlive for turning a pid read off disk or the wire into a kernel call.
   - Supervisor/ProcessLauncher.swift (LaunchdJobLauncher under the SMAppService agent; reports SpawnedProcess with root ProcessIdentity captured at spawn); Supervisor/ExitWatcher.swift, the one process-wide exit watcher.
   - Health/: HealthProber (EffectiveHealthcheck, PortGuard), PowerState (OSAllocatedUnfairLock; wakes on DarkWake and wire traffic).
   - Registry/Registry.swift: owner of registry.json and state.json. retireState with ServerSupervisor.stopForRemoval is the home for a removed server's row.
   - Control/: PortProbe (the seam every Router port check asks), ControlServer.swift (the Router; decodeProjectScoped over ProjectScoped is the decode/canonicalize seam; prepareSpawn takes a required SpawnTrigger as the one funnel every start-shaped path takes and the one home for the trust gate; read-only status builds idle ServerStatus without instantiating a ServerSupervisor), AgentJobs (the one seam for launchd child jobs), Why.swift.
   - Events/EventStore.swift; Events/StatusChangeSignal.swift, the one home for whether status changed (the token `server.awaitChange` parks on; a status-visible mutation bumps it).
-  - LogStore/ (LogStore + SpoolTailer, which advances past a mid-line catch-up discard on pause and detects a mid-line resume offset on adopt; TimestampClamp is the one home for the monotonic clamp and its ahead-of-the-clock rotation rule, used by LogStore and EventStore), Telemetry/ (TelemetrySampler, ProcessSampler, DaemonTelemetry).
+  - LogStore/ (LogStore + SpoolTailer, which advances past a mid-line catch-up discard on pause and detects a mid-line resume offset on adopt; TimestampClamp is the one home for the monotonic clamp and its ahead-of-the-clock rotation rule, used by LogStore and EventStore), Telemetry/ (TelemetrySampler, ProcessSampler, DaemonTelemetry; MemoryPressure, the one home for reading the kernel memory pressure level).
 - Sources/ddirecta: thin main, identical under launchd and --foreground; boot order and sweeps: docs/architecture.md.
 - Sources/directa: the CLI.
   - CLI.swift: every command as a struct. GlobalOptions.resolveProject is the one home for cwd-to-project resolution. Past the size where splitting is worth asking about.
