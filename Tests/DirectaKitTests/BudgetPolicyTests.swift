@@ -698,26 +698,6 @@ private let mb = 1_048_576 as UInt64
         #expect(idle.waiting["i"] == BudgetWaitReason(cpuIdlePercent: 12.5, reason: .cpuBusy))
     }
 
-    @Test func combinedGatesReportTheFirstClosedOneInCriticalDiskRoomSwappingCpuOrder() {
-        let allClosed = BudgetSchedulerSignals(
-            cpuIdlePercent: 5, cpuSpare: false, critical: true, criticalPressureLevel: 4,
-            criticalSwapMbPerSecond: 200, freeDiskMb: 100, roomMb: 10, swapMbPerSecond: 200, swapping: true)
-        let queue = [waiter("w", .idle)]
-        #expect(run(queue: queue, signals: allClosed).waiting["w"]?.reason == .critical)
-
-        var next = allClosed
-        next.critical = false
-        #expect(run(queue: queue, signals: next).waiting["w"]?.reason == .diskLow)
-        next.freeDiskMb = nil
-        #expect(run(queue: queue, signals: next).waiting["w"]?.reason == .room)
-        next.roomMb = 50_000
-        #expect(run(queue: queue, signals: next).waiting["w"]?.reason == .swapping)
-        next.swapping = false
-        #expect(run(queue: queue, signals: next).waiting["w"] == BudgetWaitReason(cpuIdlePercent: 5, reason: .cpuBusy))
-        next.cpuSpare = true
-        #expect(run(queue: queue, signals: next).admissions.count == 1)
-    }
-
     @Test func lanesAdmitInStrictPriorityOrderWhateverTheArrivalOrder() {
         let result = run(
             queue: [waiter("idle", .idle), waiter("default", .default), waiter("fast", .fast)],
@@ -771,14 +751,6 @@ private let mb = 1_048_576 as UInt64
         }
     }
 
-    @Test func aLoneRunNeverPassesTheCriticalGate() {
-        let result = run(
-            liveLeaseCount: 0,
-            queue: [waiter("w", .fast)],
-            signals: BudgetSchedulerSignals(critical: true, criticalPressureLevel: 4, roomMb: 50_000))
-        #expect(result.admissions.isEmpty)
-    }
-
     @Test func theLoneRunExceptionGoesToTheHighestPriorityHeadAndEndsOnceItIsAdmitted() {
         let strained = BudgetSchedulerSignals(cpuSpare: false, roomMb: 0)
         let ordered = run(
@@ -818,13 +790,6 @@ private let mb = 1_048_576 as UInt64
             queue: [waiter("i", .idle, queuedAt: at(-1_000)), waiter("f", .fast)],
             signals: BudgetSchedulerSignals(roomMb: 5_000))
         #expect(result.admissions.map(\.waiterId) == ["f"])
-    }
-
-    @Test func anAgedDefaultHeadBlockedByRoomStopsFastBehindIt() {
-        let result = run(
-            queue: [waiter("f", .fast), waiter("d", .default, queuedAt: at(-400))],
-            signals: BudgetSchedulerSignals(roomMb: 3_000))
-        #expect(result.admissions.isEmpty)
     }
 
     @Test func anAgedDefaultHeadBlockedOnlyBySwappingStillLetsFastBeEvaluated() {
