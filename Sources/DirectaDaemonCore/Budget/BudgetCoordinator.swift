@@ -22,13 +22,19 @@ public struct PersistedLeaseDetails: Codable, Equatable, Sendable {
 
 public struct PersistedBudgetLease: Codable, Equatable, Sendable {
     public var holder: ProcessIdentity?
+    public var joinedHolders: [ProcessIdentity]?
     public var lane: BudgetLane
     public var lease: PersistedLeaseDetails
     public var peakMb: Int?
     public var root: ProcessIdentity?
 
+    public var recordedHolders: [ProcessIdentity] {
+        (holder.map { [$0] } ?? []) + (joinedHolders ?? [])
+    }
+
     private enum CodingKeys: String, CodingKey {
         case holder
+        case joinedHolders
         case lane
         case lease
         case peakMb
@@ -36,10 +42,11 @@ public struct PersistedBudgetLease: Codable, Equatable, Sendable {
     }
 
     public init(
-        holder: ProcessIdentity?, lane: BudgetLane = .default, lease: PersistedLeaseDetails,
-        peakMb: Int? = nil, root: ProcessIdentity? = nil
+        holder: ProcessIdentity?, joinedHolders: [ProcessIdentity]? = nil, lane: BudgetLane = .default,
+        lease: PersistedLeaseDetails, peakMb: Int? = nil, root: ProcessIdentity? = nil
     ) {
         self.holder = holder
+        self.joinedHolders = joinedHolders
         self.lane = lane
         self.lease = lease
         self.peakMb = peakMb
@@ -52,6 +59,7 @@ public struct PersistedBudgetLease: Codable, Equatable, Sendable {
         let storedLane = try container.decodeIfPresent(BudgetLane.self, forKey: .lane)
         let storedRoot = try container.decodeIfPresent(ProcessIdentity.self, forKey: .root)
         self.holder = holder
+        self.joinedHolders = try container.decodeIfPresent([ProcessIdentity].self, forKey: .joinedHolders)
         self.lane = storedLane ?? .default
         self.lease = try container.decode(PersistedLeaseDetails.self, forKey: .lease)
         self.peakMb = try container.decodeIfPresent(Int.self, forKey: .peakMb)
@@ -88,7 +96,7 @@ public actor BudgetCoordinator {
         var connections: Set<UUID> = []
         var peakMb: Int?
         var readingMb: Int?
-        let record: PersistedBudgetLease
+        var record: PersistedBudgetLease
         var warmup: Warmup
 
         var chargesPlaceholderOnly: Bool { record.root == nil }
@@ -204,7 +212,7 @@ public actor BudgetCoordinator {
     private var devServerGeneration: UInt64 = 0
     private var devServerReadings: [pid_t: Int] = [:]
     private var devServerWatch: Task<Void, Never>?
-    private var holderWatches: [String: any DispatchSourceProcess] = [:]
+    private var holderWatches: [String: [pid_t: any DispatchSourceProcess]] = [:]
     private var inFlight: (generation: UInt64, id: UInt64, task: Task<Observation, Never>)?
     private var lastSampleAt: ContinuousClock.Instant?
     private var leases: [LiveLease] = []
@@ -237,9 +245,7 @@ public actor BudgetCoordinator {
 
     public func stop() {
         stopped = true
-        devServerWatch?.cancel()
-        devServerWatch = nil
-        cancelTimer()
+        stopSampling()
         let pending = queue
         queue.removeAll()
         let now = probes.now()
@@ -253,7 +259,6 @@ public actor BudgetCoordinator {
 
     public func restore() {
         guard !stopped else { return }
-        followDevServers()
         let loaded: BudgetLeasesFile?
         do {
             loaded = try AtomicFile.load(BudgetLeasesFile.self, from: leasesFile)
@@ -271,9 +276,14 @@ public actor BudgetCoordinator {
             if leases.contains(where: { $0.record.lease.leaseId == leaseId }) {
                 continue
             }
-            guard let holder = row.holder, isRecordableHolder(holder.pid),
-                probes.processIdentity(holder.pid) == holder
-            else {
+            var readingHolders: [ProcessIdentity] = []
+            for holder in row.recordedHolders
+            where !readingHolders.contains(holder) && isRecordableHolder(holder.pid)
+                && probes.processIdentity(holder.pid) == holder
+            {
+                readingHolders.append(holder)
+            }
+            guard !readingHolders.isEmpty else {
                 dropped.append(row)
                 continue
             }
@@ -281,17 +291,22 @@ public actor BudgetCoordinator {
             leases.append(
                 LiveLease(
                     peakMb: isMeasured ? row.peakMb : nil,
-                    record: PersistedBudgetLease(holder: holder, lane: row.lane, lease: row.lease, root: row.root),
+                    record: PersistedBudgetLease(
+                        holder: row.holder, joinedHolders: row.joinedHolders, lane: row.lane, lease: row.lease,
+                        root: row.root),
                     warmup: isMeasured ? .warming(readings: [], startedAt: probes.now()) : .unmeasured))
-            armHolderWatch(leaseId: leaseId, pid: holder.pid)
+            for holder in readingHolders {
+                armHolderWatch(leaseId: leaseId, pid: holder.pid)
 
-            let holderOutlivedTheWatchArming = probes.processIdentity(holder.pid) == holder
-            if holderOutlivedTheWatchArming {
-                continue
+                let holderOutlivedTheWatchArming = probes.processIdentity(holder.pid) == holder
+                if !holderOutlivedTheWatchArming {
+                    cancelHolderWatch(leaseId: leaseId, pid: holder.pid)
+                }
             }
-            holderWatches.removeValue(forKey: leaseId)?.cancel()
-            leases.removeAll { $0.record.lease.leaseId == leaseId }
-            dropped.append(row)
+            if holderWatches[leaseId] == nil {
+                leases.removeAll { $0.record.lease.leaseId == leaseId }
+                dropped.append(row)
+            }
         }
 
         if !dropped.isEmpty {
@@ -365,6 +380,13 @@ public actor BudgetCoordinator {
             let joinedIndex = leases.firstIndex(where: { $0.record.lease.leaseId == joinable.record.lease.leaseId })
         {
             leases[joinedIndex].connections.insert(connectionId)
+            if let joinedHolder = recordableHolderIdentity(holderPid),
+                case let record = leases[joinedIndex].record,
+                !record.recordedHolders.contains(joinedHolder)
+            {
+                leases[joinedIndex].record.joinedHolders = (record.joinedHolders ?? []) + [joinedHolder]
+                persistLeases()
+            }
             log?.append(
                 BudgetLogRecord(
                     checkout: canonicalCheckout,
@@ -497,15 +519,16 @@ public actor BudgetCoordinator {
     }
 
     private func adoptRestoredLease(holderPid: pid_t, connectionId: UUID) -> BudgetAcquireOutcome? {
-        guard leases.contains(where: { $0.connections.isEmpty }),
+        guard !holderWatches.isEmpty,
             let identity = recordableHolderIdentity(holderPid),
             let index = leases.firstIndex(where: {
-                $0.connections.isEmpty && $0.record.holder == identity
+                holderWatches[$0.record.lease.leaseId]?[identity.pid] != nil
+                    && $0.record.recordedHolders.contains(identity)
             })
         else { return nil }
         leases[index].connections.insert(connectionId)
         let adopted = leases[index]
-        holderWatches.removeValue(forKey: adopted.record.lease.leaseId)?.cancel()
+        cancelHolderWatch(leaseId: adopted.record.lease.leaseId, pid: identity.pid)
         persistLeases()
         log?.append(
             BudgetLogRecord(
@@ -590,21 +613,27 @@ public actor BudgetCoordinator {
         let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: watchQueue)
         source.setEventHandler { [weak self] in
             Task { [weak self] in
-                await self?.holderExited(leaseId: leaseId)
+                await self?.holderExited(leaseId: leaseId, pid: pid)
             }
         }
-        holderWatches[leaseId] = source
+        holderWatches[leaseId, default: [:]][pid] = source
         source.resume()
+    }
+
+    private func cancelHolderWatch(leaseId: String, pid: pid_t) {
+        guard var watches = holderWatches[leaseId], let source = watches.removeValue(forKey: pid) else { return }
+        source.cancel()
+        holderWatches[leaseId] = watches.isEmpty ? nil : watches
     }
 
     private func hasNoHolder(_ lease: LiveLease) -> Bool {
         lease.connections.isEmpty && holderWatches[lease.record.lease.leaseId] == nil
     }
 
-    private func holderExited(leaseId: String) {
-        holderWatches.removeValue(forKey: leaseId)?.cancel()
+    private func holderExited(leaseId: String, pid: pid_t) {
+        cancelHolderWatch(leaseId: leaseId, pid: pid)
         guard !stopped,
-            let index = leases.firstIndex(where: { $0.record.lease.leaseId == leaseId && $0.connections.isEmpty })
+            let index = leases.firstIndex(where: { $0.record.lease.leaseId == leaseId && hasNoHolder($0) })
         else { return }
         let removed = leases.remove(at: index)
         persistLeases()
@@ -626,8 +655,10 @@ public actor BudgetCoordinator {
     }
 
     private func cancelAllHolderWatches() {
-        for source in holderWatches.values {
-            source.cancel()
+        for watches in holderWatches.values {
+            for source in watches.values {
+                source.cancel()
+            }
         }
         holderWatches.removeAll()
     }
@@ -853,7 +884,7 @@ public actor BudgetCoordinator {
 
     private func ensureTimer() {
         guard let interval = cadence() else {
-            cancelTimer()
+            stopSampling()
             return
         }
         guard timerTask == nil || timerInterval != interval else { return }
@@ -864,12 +895,19 @@ public actor BudgetCoordinator {
         timerTask = Task { [weak self] in
             await self?.runTimer(interval: interval, generation: generation)
         }
+        followDevServers()
     }
 
     private func cancelTimer() {
         timerTask?.cancel()
         timerTask = nil
         timerInterval = nil
+    }
+
+    private func stopSampling() {
+        cancelTimer()
+        devServerWatch?.cancel()
+        devServerWatch = nil
     }
 
     private func runTimer(interval: Duration, generation: UInt64) async {
@@ -883,8 +921,7 @@ public actor BudgetCoordinator {
             await refreshAndSchedule()
         }
         if timerGeneration == generation {
-            timerTask = nil
-            timerInterval = nil
+            stopSampling()
         }
     }
 
@@ -984,11 +1021,15 @@ public actor BudgetCoordinator {
             persistLeases()
         }
 
+        if let rateBase, let kept = observation, sample.at < rateBase.at {
+            return kept
+        }
+
         let signals: BudgetSignals
         let newReadings: BudgetSignals
         if let rateBase, let carried = observation?.signals,
             case let gapSeconds = sample.at.timeIntervalSince(rateBase.at),
-            gapSeconds >= 0, gapSeconds < BudgetPolicy.minRateGapSeconds
+            gapSeconds < BudgetPolicy.minRateGapSeconds
         {
             signals = carried
             newReadings = BudgetSignals()

@@ -2757,6 +2757,223 @@ extension Trait where Self == BudgetTeardown {
         #expect(records.last?.reason == .disconnect)
     }
 
+    @Test func aJoinedRunsLeaseSurvivesADaemonRestartAndEndsOnlyWhenItsJoinedHolderExits() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-joined-restart")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let owner = try holders.spawn()
+        let joiner = try holders.spawn()
+        let probes = MutableProbes()
+        probes.state.withLock { $0.ancestorPids[joiner.pid] = [owner.pid] }
+
+        let first = directCoordinator(in: dir, probes: probes.makeProbes())
+        let ownerConnection = UUID()
+        let owned = try await admit(
+            first, acquireParams(checkout: dir, label: "owner", pid: owner.pid), connectionId: ownerConnection)
+        let joined = try await admit(first, acquireParams(checkout: dir, label: "joiner", pid: joiner.pid))
+        #expect(
+            joined == BudgetAcquireResult(joinedAncestorPid: Int(owner.pid), lane: .default, leaseId: owned.leaseId))
+        #expect(try onDisk(dir)?.leases.map(\.joinedHolders) == [[joiner.identity]])
+
+        try await first.release(leaseId: owned.leaseId, connectionId: ownerConnection)
+        await first.stop()
+        try await holders.end(owner.pid)
+
+        let second = directCoordinator(in: dir, probes: probes.makeProbes())
+        await second.restore()
+        #expect(await leaseLabels(second) == ["owner"])
+        let endedWhileJoinedHolderLives = try await eventually(within: .milliseconds(300)) {
+            await leaseLabels(second) == []
+        }
+        #expect(!endedWhileJoinedHolderLives)
+
+        try await holders.end(joiner.pid)
+        let reclaimed = try await eventually(within: .seconds(5)) { await leaseLabels(second) == [] }
+        #expect(reclaimed)
+        #expect(try onDisk(dir) == BudgetLeasesFile(leases: []))
+    }
+
+    @Test func aJoinedHolderAlreadyRecordedOrEqualToTheOwnerIsNotRecordedAgain() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-joined-dedupe")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let owner = try holders.spawn()
+        let joiner = try holders.spawn()
+        let probes = MutableProbes()
+        probes.state.withLock {
+            $0.ancestorPids[joiner.pid] = [owner.pid]
+            $0.ancestorPids[5_000_001] = [owner.pid]
+        }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
+
+        _ = try await admit(coordinator, acquireParams(checkout: dir, label: "owner", pid: owner.pid))
+        _ = try await admit(coordinator, acquireParams(checkout: dir, label: "again", pid: owner.pid))
+        #expect(try onDisk(dir)?.leases.map(\.joinedHolders) == [nil])
+
+        _ = try await admit(coordinator, acquireParams(checkout: dir, label: "joiner", pid: joiner.pid))
+        _ = try await admit(coordinator, acquireParams(checkout: dir, label: "joiner-again", pid: joiner.pid))
+        _ = try await admit(coordinator, acquireParams(checkout: dir, label: "unreadable", pid: 5_000_001))
+        #expect(try onDisk(dir)?.leases.map(\.joinedHolders) == [[joiner.identity]])
+    }
+
+    @Test func aRestoredLeaseJoinedFirstIsAdoptedByItsReturningHolderAndEndsWithItsLastConnection() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-restored-joined-adopt")
+        let logDir = dir.appending(path: "logs/daemon")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let holder = try holders.spawn()
+        let root = try holders.spawn()
+        let row = restoredRow(
+            holder: holder.identity, lane: .fast, leaseId: "restored", pid: root.pid, root: root.identity)
+        try seed([row], in: dir)
+        let probes = MutableProbes()
+        probes.state.withLock {
+            $0.ancestorPids[70_002] = [root.pid]
+            $0.running[root.pid] = root.identity
+        }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes(), log: makeLog(in: logDir))
+        await coordinator.restore()
+
+        let joinerConnection = UUID()
+        _ = try await admit(
+            coordinator, acquireParams(checkout: dir, label: "joiner", pid: 70_002), connectionId: joinerConnection)
+
+        let holderConnection = UUID()
+        let adopted = try await admit(
+            coordinator,
+            acquireParams(checkout: dir, holderPid: holder.pid, label: "retried", pid: holder.pid),
+            connectionId: holderConnection)
+        #expect(adopted == BudgetAcquireResult(lane: .fast, leaseId: "restored"))
+        #expect(await leaseLabels(coordinator) == ["restored"])
+
+        await coordinator.connectionClosed(joinerConnection)
+        #expect(await leaseLabels(coordinator) == ["restored"])
+        await coordinator.connectionClosed(holderConnection)
+        #expect(await leaseLabels(coordinator) == [])
+        #expect(try onDisk(dir) == BudgetLeasesFile(leases: []))
+
+        let records = try readBudgetLog(in: logDir)
+        #expect(records.map(\.event) == [.joinedAncestor, .adopted, .reclaimed])
+        #expect(records.last?.reason == .disconnect)
+    }
+
+    @Test func aReturningJoinedHolderAdoptsWithoutCancellingTheOwnersWatch() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-restored-joined-holder")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let owner = try holders.spawn()
+        let joiner = try holders.spawn()
+        var row = restoredRow(
+            holder: owner.identity, lane: .fast, leaseId: "restored", pid: owner.pid, root: owner.identity)
+        row.joinedHolders = [joiner.identity]
+        try seed([row], in: dir)
+        let coordinator = directCoordinator(in: dir, probes: MutableProbes().makeProbes())
+        await coordinator.restore()
+
+        let connection = UUID()
+        let adopted = try await admit(
+            coordinator,
+            acquireParams(checkout: dir, holderPid: joiner.pid, label: "retried", pid: joiner.pid),
+            connectionId: connection)
+        #expect(adopted == BudgetAcquireResult(lane: .fast, leaseId: "restored"))
+
+        await coordinator.connectionClosed(connection)
+        #expect(await leaseLabels(coordinator) == ["restored"])
+
+        try await holders.end(owner.pid)
+        let reclaimed = try await eventually(within: .seconds(5)) { await leaseLabels(coordinator) == [] }
+        #expect(reclaimed)
+    }
+
+    @Test func aPassWhoseSampleIsOlderThanTheRateBaseNeitherMovesTheBaseNorReplacesTheObservation() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-older-sample")
+        let start = Self.fixedNow
+        let megabyte = 1_048_576 as UInt64
+        let probes = MutableProbes {
+            $0.machineScript = [
+                (at: start.addingTimeInterval(10), swapTrafficBytes: 0),
+                (at: start.addingTimeInterval(5), swapTrafficBytes: 500 * megabyte),
+                (at: start.addingTimeInterval(11), swapTrafficBytes: 10 * megabyte),
+            ]
+        }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
+
+        #expect(await coordinator.status().sampledAt == start.addingTimeInterval(10))
+
+        let older = await coordinator.status()
+        #expect(older.sampledAt == start.addingTimeInterval(10))
+        #expect(older.swapMbPerSecond == nil)
+
+        let rated = await coordinator.status()
+        #expect(rated.sampledAt == start.addingTimeInterval(11))
+        #expect(rated.swapMbPerSecond == 10.0)
+        #expect(probes.machineReads == 3)
+    }
+
+    @Test func aStatusChangeReadsTheDevServerRootsOnlyWhileTheSamplingTimerRuns() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-follow-timer")
+        let probes = MutableProbes()
+        let changes = StatusChangeSignal()
+        let coordinator = BudgetCoordinator(
+            configFile: dir.appending(path: "budget.json"), leasesFile: leasesFile(in: dir),
+            probes: probes.makeProbes(), statusChanges: changes)
+        onTeardown { await coordinator.stop() }
+        await coordinator.restore()
+
+        let idleReads = probes.devServerRootReads
+        let readWhileIdle = try await eventually(within: .milliseconds(400)) {
+            changes.bump()
+            return probes.devServerRootReads > idleReads
+        }
+        #expect(!readWhileIdle)
+
+        let connection = UUID()
+        let held = try await admit(
+            coordinator, acquireParams(checkout: dir, label: "live", pid: 70_001), connectionId: connection)
+        let liveReads = probes.devServerRootReads
+        let readWhileLive = try await eventually(within: .seconds(3)) {
+            changes.bump()
+            return probes.devServerRootReads >= liveReads + 3
+        }
+        #expect(readWhileLive)
+
+        try await coordinator.release(leaseId: held.leaseId, connectionId: connection)
+        let stoppedReads = probes.devServerRootReads
+        let readAfterRelease = try await eventually(within: .milliseconds(400)) {
+            changes.bump()
+            return probes.devServerRootReads > stoppedReads
+        }
+        #expect(!readAfterRelease)
+    }
+
+    @Test func aRowWithoutJoinedHoldersDecodesWithNoneAndOneWithThemRoundTripsWhole() throws {
+        let older =
+            #"{"leases":[{"holder":{"pid":11,"startMicroseconds":1,"startSeconds":1,"uniqueID":11},"lane":"fast","lease":{"checkout":"/tmp/p","kind":"test","label":"l","leaseId":"id","pid":7,"startedAt":"2025-07-18T19:46:40.000Z"}}]}"#
+        let decoded = try JSONCoding.decoder().decode(BudgetLeasesFile.self, from: Data(older.utf8))
+        let details = PersistedLeaseDetails(
+            checkout: "/tmp/p", kind: "test", label: "l", leaseId: "id", pid: 7, startedAt: Self.fixedNow)
+        #expect(
+            decoded
+                == BudgetLeasesFile(leases: [
+                    PersistedBudgetLease(holder: Self.fakeIdentity(11), lane: .fast, lease: details)
+                ]))
+        #expect(decoded.leases.first?.joinedHolders == nil)
+
+        let withJoined = BudgetLeasesFile(leases: [
+            PersistedBudgetLease(
+                holder: Self.fakeIdentity(11), joinedHolders: [Self.fakeIdentity(12)], lane: .fast, lease: details)
+        ])
+        let encoded = try JSONCoding.encoder().encode(withJoined)
+        #expect(
+            String(decoding: encoded, as: UTF8.self)
+                == #"{"leases":[{"holder":{"pid":11,"startMicroseconds":1,"startSeconds":1,"uniqueID":11},"joinedHolders":[{"pid":12,"startMicroseconds":1,"startSeconds":1,"uniqueID":12}],"lane":"fast","lease":{"checkout":"/tmp/p","kind":"test","label":"l","leaseId":"id","pid":7,"startedAt":"2025-07-18T19:46:40.000Z"}}]}"#
+        )
+        #expect(try JSONCoding.decoder().decode(BudgetLeasesFile.self, from: encoded) == withJoined)
+        #expect(
+            decoded.leases.first?.recordedHolders == [Self.fakeIdentity(11)]
+                && withJoined.leases.first?.recordedHolders == [Self.fakeIdentity(11), Self.fakeIdentity(12)])
+    }
+
     @Test func statusReportsTheTimeOfTheSampleItWasBuiltFrom() async throws {
         let dir = try TemporaryTree.directory(named: "budget-sampled-at")
         let probes = MutableProbes { $0.now = Self.fixedNow }
@@ -2784,9 +3001,10 @@ extension Trait where Self == BudgetTeardown {
             probes: probes.makeProbes(cadence: cadence), statusChanges: changes)
         onTeardown { await coordinator.stop() }
         await coordinator.restore()
+        _ = try await admit(coordinator, acquireParams(checkout: dir, label: "live", pid: 70_001))
 
         #expect(await coordinator.status().devServerMb == 1_500)
-        #expect(try await eventually(within: .seconds(3)) { probes.devServerRootReads >= 2 })
+        #expect(try await eventually(within: .seconds(3)) { probes.devServerRootReads >= 3 })
 
         let readsBeforeQuietChange = probes.devServerRootReads
         changes.bump()

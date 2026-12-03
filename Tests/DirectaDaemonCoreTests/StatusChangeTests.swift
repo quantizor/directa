@@ -99,6 +99,33 @@ struct StatusChangeSignalTests {
         #expect(await signal.wait(after: token, timeoutSeconds: 30).changed)
     }
 
+    @Test func aCancelledWaitAnswersNotChangedAtOnceWhetherParkedOrCancelledBeforeItStarted() async throws {
+        let signal = StatusChangeSignal()
+        let token = signal.token
+        let unchanged = AwaitChangeResult(changed: false, token: token)
+
+        let answer = OSAllocatedUnfairLock<AwaitChangeResult?>(initialState: nil)
+        let parked = Task {
+            let result = await signal.wait(after: token, timeoutSeconds: 30)
+            answer.withLock { $0 = result }
+        }
+        #expect(try await !eventually(within: .milliseconds(100)) { answer.withLock { $0 } != nil })
+        parked.cancel()
+        #expect(try await firstAnswer(within: .seconds(2)) { answer.withLock { $0 } } == unchanged)
+
+        let alreadyCancelled = Task {
+            while !Task.isCancelled { await Task.yield() }
+            return await signal.wait(after: token, timeoutSeconds: 30)
+        }
+        alreadyCancelled.cancel()
+        let settled = OSAllocatedUnfairLock<AwaitChangeResult?>(initialState: nil)
+        Task {
+            let result = await alreadyCancelled.value
+            settled.withLock { $0 = result }
+        }
+        #expect(try await firstAnswer(within: .seconds(2)) { settled.withLock { $0 } } == unchanged)
+    }
+
     @Test func wireTimeoutsClampToTheCapWithoutTrapping() {
         #expect(StatusChangeSignal.clampedWaitSeconds(1e30) == 60)
         #expect(StatusChangeSignal.clampedWaitSeconds(61) == 60)
