@@ -82,6 +82,16 @@ import Testing
         #expect(footprints.megabytes.keys.contains(selfPid))
     }
 
+    @Test func aRootWhoseOwnFootprintCannotBeReadIsLeftOutAndAnUnreadableChildAddsNothing() {
+        let megabyte: UInt64 = 1_048_576
+        let readable: [pid_t: UInt64] = [10: 100 * megabyte, 11: 50 * megabyte, 30: 7 * megabyte]
+        let rootByPid: [pid_t: pid_t] = [10: 10, 11: 10, 12: 10, 20: 20, 21: 20, 30: 30]
+
+        let megabytes = BudgetProbes.megabytes(rootByPid: rootByPid, footprintBytes: { readable[$0] })
+
+        #expect(megabytes == [10: 150, 30: 7])
+    }
+
     @Test func aRootsFootprintIncludesAChildHoldingAKnownAllocation() throws {
         let allocatedBytes = 300_000_000
         let output = try makeOutputPipe()

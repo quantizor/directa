@@ -217,13 +217,28 @@ public struct BudgetProbes: Sendable {
         guard let rootByPid = ProcessTree.partitionByRoot(of: devServerRoots + leaseRoots) else {
             return BudgetFootprints(identities: identities)
         }
-        var bytesByRoot: [pid_t: UInt64] = [:]
-        for (pid, root) in rootByPid {
-            bytesByRoot[root, default: 0] &+= physicalFootprintBytes(of: pid) ?? 0
-        }
         return BudgetFootprints(
             identities: identities,
-            megabytes: bytesByRoot.mapValues { Int($0 / 1_048_576) })
+            megabytes: megabytes(rootByPid: rootByPid, footprintBytes: physicalFootprintBytes(of:)))
+    }
+
+    static func megabytes(
+        rootByPid: [pid_t: pid_t], footprintBytes: (pid_t) -> UInt64?
+    ) -> [pid_t: Int] {
+        var bytesByRoot: [pid_t: UInt64] = [:]
+        var unreadableRoots: Set<pid_t> = []
+        for (pid, root) in rootByPid {
+            if let bytes = footprintBytes(pid) {
+                bytesByRoot[root, default: 0] &+= bytes
+            } else if pid == root {
+                unreadableRoots.insert(root)
+            }
+        }
+        var megabytesByRoot: [pid_t: Int] = [:]
+        for (root, bytes) in bytesByRoot where !unreadableRoots.contains(root) {
+            megabytesByRoot[root] = Int(bytes / 1_048_576)
+        }
+        return megabytesByRoot
     }
 
     private static func physicalFootprintBytes(of pid: pid_t) -> UInt64? {
