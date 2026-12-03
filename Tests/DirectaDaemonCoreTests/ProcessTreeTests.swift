@@ -37,6 +37,60 @@ import Testing
         #expect(ProcessTree.isAlive(mine))
     }
 
+    private static func links(_ pairs: [(parent: pid_t, pid: pid_t)]) -> [ProcessTree.ProcessLink] {
+        pairs.map { ProcessTree.ProcessLink(parent: $0.parent, pid: $0.pid) }
+    }
+
+    @Test func partitionChargesEachProcessToItsNearestRootUpTheParentChain() {
+        let links = Self.links([(1, 10), (10, 11), (11, 12), (1, 20), (20, 21), (12, 30), (30, 31)])
+        let owners = ProcessTree.partition(
+            roots: [10, 30, 20], links: links, sessionOf: { $0 }, daemon: 99)
+        #expect(owners == [10: 10, 11: 10, 12: 10, 20: 20, 21: 20, 30: 30, 31: 30])
+    }
+
+    @Test func partitionChargesAnEscapedChildToTheRootWhoseSessionItJoined() {
+        let links = Self.links([(1, 10), (10, 11), (1, 50), (1, 60)])
+        let sessions: [pid_t: pid_t] = [50: 10, 60: 777, 99: 5]
+        let owners = ProcessTree.partition(
+            roots: [10], links: links, sessionOf: { sessions[$0] ?? $0 }, daemon: 99)
+        #expect(owners == [10: 10, 11: 10, 50: 10])
+    }
+
+    @Test func partitionRefusesToClaimThroughTheDaemonsOwnSession() {
+        let links = Self.links([(1, 10), (1, 20), (1, 99), (1, 98), (1, 97), (1, 96)])
+        let sessions: [pid_t: pid_t] = [99: 20, 98: 10, 97: 20, 96: 20]
+        let owners = ProcessTree.partition(
+            roots: [10, 20], links: links, sessionOf: { sessions[$0] ?? $0 }, daemon: 99)
+        #expect(owners == [10: 10, 20: 20, 98: 10])
+
+        let sharedSession = ProcessTree.partition(
+            roots: [10], links: links, sessionOf: { _ in 10 }, daemon: 99)
+        #expect(sharedSession == [10: 10])
+    }
+
+    @Test func partitionKeepsARootThatNoRowNamesAndSkipsInvalidRoots() {
+        let owners = ProcessTree.partition(
+            roots: [10, 0, -4, 10], links: Self.links([(1, 20)]), sessionOf: { $0 }, daemon: 99)
+        #expect(owners == [10: 10])
+        #expect(ProcessTree.partition(roots: [0, -1], links: Self.links([(1, 20)]), sessionOf: { $0 }, daemon: 99) == [:])
+        #expect(ProcessTree.partition(roots: [], links: Self.links([(1, 20)]), sessionOf: { $0 }, daemon: 99) == [:])
+    }
+
+    @Test func partitionSurvivesAParentCycleAndASelfParent() {
+        let links = Self.links([(10, 11), (11, 12), (12, 11), (13, 13)])
+        let owners = ProcessTree.partition(
+            roots: [10], links: links, sessionOf: { $0 }, daemon: 99)
+        #expect(owners == [10: 10, 11: 10, 12: 10])
+    }
+
+    @Test func partitionByRootChargesALiveChildToItsRoot() async throws {
+        let root = try spawnReapedSessionLeader(["/bin/sleep", "30"])
+        defer { kill(root, SIGKILL) }
+        let owners = try #require(ProcessTree.partitionByRoot(of: [root, getpid()]))
+        #expect(owners[root] == root)
+        #expect(owners[getpid()] == getpid())
+    }
+
     @Test func allocationRoundsUpAndNeverOverstatesBytes() {
         let stride = MemoryLayout<kinfo_proc>.stride
         let plan = ProcessTree.allocation(forProbedBytes: stride * 3 + 1)

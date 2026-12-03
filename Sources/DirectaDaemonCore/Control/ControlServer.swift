@@ -272,7 +272,7 @@ public actor Router {
                 }
             case .budgetConfigure:
                 let request = try decoder.decode(WireRequest<BudgetConfigureParams>.self, from: line)
-                let result = try await resolvedBudget().configure(usablePercent: request.params.usablePercent)
+                let result = try await resolvedBudget().configure(sharePercent: request.params.sharePercent)
                 events.changes.bump()
                 return try respond(id: head.id, result: result)
             case .budgetRelease:
@@ -511,7 +511,7 @@ public actor Router {
             case .groupDown:
                 let params = try Self.decodeProjectScoped(GroupParams.self, from: line, using: decoder)
                 let result = try await groupDown(params)
-                await budgetForInvalidation()?.invalidateDevServerRssCache()
+                await budgetForInvalidation()?.devServersChanged()
                 return try respond(id: head.id, result: result)
             case .serverStop:
                 let target = try Self.decodeProjectScoped(
@@ -519,7 +519,7 @@ public actor Router {
                 try await refuseWhileDeferred(project: target.project, name: target.name)
                 let supervisor = try await resolvedSupervisor(target)
                 let stopped = await supervisor.stop(reason: "requested by stop")
-                await budgetForInvalidation()?.invalidateDevServerRssCache()
+                await budgetForInvalidation()?.devServersChanged()
                 DirectaLog.daemon.info("stop \(target.name)@\(target.project)")
                 return try respond(id: head.id, result: ServerResult(server: stopped))
             case .serverRestart:

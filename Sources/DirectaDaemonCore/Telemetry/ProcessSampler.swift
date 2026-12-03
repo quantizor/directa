@@ -130,11 +130,7 @@ final class ProcessSampler {
     }
 
     func system() -> SystemSample {
-        var level: Int32 = 0
-        var size = MemoryLayout<Int32>.size
-        let pressure =
-            sysctlbyname("kern.memorystatus_vm_pressure_level", &level, &size, nil, 0) == 0
-            ? SystemSample.pressureName(level: level) : "unreadable"
+        let pressure = MemoryPressure.level().map(SystemSample.pressureName(level:)) ?? "unreadable"
         var loads = [Double](repeating: 0, count: 3)
         let read = getloadavg(&loads, 3)
         return SystemSample(

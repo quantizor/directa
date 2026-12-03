@@ -463,40 +463,80 @@ public enum ProcessTree {
 
     private static let awaitExitPollInterval = Duration.milliseconds(25)
 
-    /** Single-pass PID union for dev-server footprint sampling: one
-        `KERN_PROC_ALL` read for all live server roots, collecting each root,
-        its parent-chain descendants, and its session members while skipping
-        the per-process `ProcessUniqueIDs` sweep that teardown alone needs. */
-    public static func descendantAndSessionPids(of roots: [pid_t]) -> Set<pid_t> {
-        let validRoots = roots.filter { $0 > 0 }
-        guard !validRoots.isEmpty else { return [] }
-        var result = Set(validRoots)
-        guard case .ok(let table) = fetchProcessTable() else { return result }
+    /** One process as `partition` reads it: its pid and its parent's. */
+    public struct ProcessLink: Equatable, Sendable {
+        public let parent: pid_t
+        public let pid: pid_t
+
+        public init(parent: pid_t, pid: pid_t) {
+            self.parent = parent
+            self.pid = pid
+        }
+    }
+
+    /** Charges every process under any of `roots` to one root, answering each
+        member's pid with its root's pid. A process is charged to its nearest
+        root up the parent chain (a root is its own nearest, so a root that
+        sits inside another root's tree keeps its own subtree), and a process
+        the chain does not reach is charged to the root whose pid is its
+        session id, which is how an escaped child (setsid, or one whose
+        parent exited) stays counted. The session pass refuses the daemon's own
+        session and the daemon itself, the same refusal the teardown sweep
+        makes, so a root that shares the daemon's session never claims the
+        daemon's other children. Every valid root is a member of its own tree
+        even when no row names it. `sessionOf` is read only for processes the
+        chain left unclaimed. */
+    public static func partition(
+        roots: [pid_t], links: [ProcessLink], sessionOf: (pid_t) -> pid_t, daemon: pid_t
+    ) -> [pid_t: pid_t] {
+        var rootByPid: [pid_t: pid_t] = [:]
+        var queue: [pid_t] = []
+        for root in roots where root > 0 && rootByPid[root] == nil {
+            rootByPid[root] = root
+            queue.append(root)
+        }
+        guard !queue.isEmpty else { return [:] }
 
         var childrenByParent: [pid_t: [pid_t]] = [:]
-        childrenByParent.reserveCapacity(table.count)
-        for row in table where row.pid != row.parent {
-            childrenByParent[row.parent, default: []].append(row.pid)
+        childrenByParent.reserveCapacity(links.count)
+        for link in links where link.pid != link.parent {
+            childrenByParent[link.parent, default: []].append(link.pid)
         }
-
-        var queue = validRoots
-        while let parent = queue.popLast() {
-            for child in childrenByParent[parent] ?? [] where result.insert(child).inserted {
+        var cursor = 0
+        while cursor < queue.count {
+            let parent = queue[cursor]
+            cursor += 1
+            guard let root = rootByPid[parent] else { continue }
+            for child in childrenByParent[parent] ?? [] where rootByPid[child] == nil {
+                rootByPid[child] = root
                 queue.append(child)
             }
         }
 
-        let mine = getpid()
-        let daemonSession = getsid(mine)
-        let sessionRoots = Set(validRoots.filter { $0 != daemonSession })
-        if !sessionRoots.isEmpty {
-            for row in table where row.pid != mine && !result.contains(row.pid) {
-                if sessionRoots.contains(getsid(row.pid)) {
-                    result.insert(row.pid)
-                }
+        let daemonSession = sessionOf(daemon)
+        let sessionRoots = Set(rootByPid.keys.filter { rootByPid[$0] == $0 && $0 != daemonSession })
+        guard !sessionRoots.isEmpty else { return rootByPid }
+
+        for link in links where link.pid != daemon && rootByPid[link.pid] == nil {
+            let session = sessionOf(link.pid)
+            if sessionRoots.contains(session) {
+                rootByPid[link.pid] = session
             }
         }
-        return result
+        return rootByPid
+    }
+
+    /** `partition` over the live process table: one `KERN_PROC_ALL` read for
+        every root, skipping the per-process `ProcessUniqueIDs` sweep that
+        teardown alone needs. Nil when the table cannot be read, so a caller
+        keeps its last reading instead of counting an empty tree. */
+    public static func partitionByRoot(of roots: [pid_t]) -> [pid_t: pid_t]? {
+        guard case .ok(let table) = fetchProcessTable() else { return nil }
+        return partition(
+            roots: roots,
+            links: table.map { ProcessLink(parent: $0.parent, pid: $0.pid) },
+            sessionOf: { getsid($0) },
+            daemon: getpid())
     }
 
     /** Lightweight parent-chain walk using `PROC_PIDTBSDINFO` (`pbi_ppid`):

@@ -511,7 +511,7 @@ import os
             .budgetAcquire,
             params: BudgetAcquireParams(
                 checkout: env.project, holderPid: Int(holderPid), kind: "test", label: "surviving-run",
-                memoryMb: 3_000, pid: Int(holderPid)),
+                pid: Int(holderPid)),
             expecting: BudgetAcquireResult.self)
         let held = try await first.call(.budgetStatus, WireEmpty(), BudgetStatusResult.self).leases
         #expect(held.map(\.leaseId) == [acquired.leaseId])
@@ -541,7 +541,11 @@ import os
             paths: env.paths,
             registry: Registry(paths: env.paths))
         await next.recoverAtStartup()
-        #expect(try await next.call(.budgetStatus, WireEmpty(), BudgetStatusResult.self).leases == held)
+        let restored = try await next.call(.budgetStatus, WireEmpty(), BudgetStatusResult.self).leases
+        #expect(restored.map(\.leaseId) == held.map(\.leaseId))
+        #expect(restored.map(\.label) == held.map(\.label))
+        #expect(restored.map(\.pid) == held.map(\.pid))
+        #expect(restored.map(\.warming) == [false])
 
         await next.drainAll()
         kill(holderPid, SIGKILL)
@@ -558,9 +562,9 @@ import os
         let exited = try await TestProcess.run("/usr/bin/true", [])
         let unrestorable = PersistedBudgetLease(
             holder: ProcessIdentity(pid: exited.pid, startMicroseconds: 0, startSeconds: 1, uniqueID: nil),
-            lease: BudgetLeaseInfo(
-                backfill: false, checkout: env.project, kind: "test", label: "unrestored",
-                leaseId: "unrestored", memoryMb: 1_000, pid: Int(exited.pid),
+            lease: PersistedLeaseDetails(
+                checkout: env.project, kind: "test", label: "unrestored",
+                leaseId: "unrestored", pid: Int(exited.pid),
                 startedAt: Date(timeIntervalSince1970: 1_752_868_000)))
         try AtomicFile.write(
             JSONCoding.fileEncoder().encode(BudgetLeasesFile(leases: [unrestorable])),
