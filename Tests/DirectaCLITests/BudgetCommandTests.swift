@@ -107,6 +107,113 @@ import Testing
         #expect(written == "lease-123:4")
     }
 
+    @Test func childRunnerReturnsTheExitCodeWhileADescendantOutlivesTheChild() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-descendant")
+        let descendantPidFile = dir.appending(path: "descendant.pid")
+        let status = OSAllocatedUnfairLock<Int32?>(initialState: nil)
+        let runner = Task {
+            let code = await BudgetChildRunner.run(
+                ["/bin/sh", "-c", "(sleep 60 & echo $! > \"$DESCENDANT_PID_FILE\"); exit 3"],
+                cwd: dir.path,
+                environment: ["DESCENDANT_PID_FILE": descendantPidFile.path, "PATH": "/usr/bin:/bin"])
+            status.withLock { $0 = code }
+        }
+        defer {
+            runner.cancel()
+            if let descendant = Self.pid(in: descendantPidFile) { kill(descendant, SIGKILL) }
+        }
+
+        let returned = try await eventually(within: .seconds(5)) { status.withLock { $0 } != nil }
+        #expect(returned)
+        #expect(status.withLock { $0 } == 3)
+        let descendant = try #require(Self.pid(in: descendantPidFile))
+        #expect(kill(descendant, 0) == 0)
+    }
+
+    @Test func childRunnerIgnoresSIGINTAndReturnsOnceTheChildExits() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-sigint")
+        let readyFile = dir.appending(path: "ready.pid")
+        let status = OSAllocatedUnfairLock<Int32?>(initialState: nil)
+        let ignoredBefore = Self.ignores(SIGINT)
+        let runner = Task {
+            let code = await BudgetChildRunner.run(
+                ["/bin/sh", "-c", "echo $$ > \"$READY_FILE\"; exec sleep 60"],
+                cwd: dir.path,
+                environment: ["READY_FILE": readyFile.path, "PATH": "/usr/bin:/bin"])
+            status.withLock { $0 = code }
+        }
+        let childPid = try #require(try await firstAnswer(within: .seconds(5)) { Self.pid(in: readyFile) })
+        defer {
+            kill(childPid, SIGKILL)
+            runner.cancel()
+        }
+
+        kill(getpid(), SIGINT)
+
+        let returnedEarly = try await eventually(within: .milliseconds(300)) { status.withLock { $0 } != nil }
+        #expect(!returnedEarly)
+        #expect(kill(childPid, 0) == 0)
+
+        kill(childPid, SIGKILL)
+        let returned = try await eventually(within: .seconds(5)) { status.withLock { $0 } != nil }
+        #expect(returned)
+        #expect(status.withLock { $0 } == 128 + SIGKILL)
+        #expect(Self.ignores(SIGINT) == ignoredBefore)
+    }
+
+    @Test func childRunnerChildDoesNotInheritTheIgnoredSIGINT() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-sigint-default")
+        let code = await BudgetChildRunner.run(
+            ["/bin/sh", "-c", "kill -INT $$; sleep 5; exit 0"],
+            cwd: dir.path,
+            environment: ["PATH": "/usr/bin:/bin"])
+        #expect(code == 128 + SIGINT)
+    }
+
+    @Test func childRunnerForwardsSIGTERMToTheChildAndReturnsTheStatusItChose() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-sigterm")
+        let readyFile = dir.appending(path: "ready.pid")
+        let termFile = dir.appending(path: "term.txt")
+        let status = OSAllocatedUnfairLock<Int32?>(initialState: nil)
+        let ignoredBefore = Self.ignores(SIGTERM)
+        let runner = Task {
+            let code = await BudgetChildRunner.run(
+                [
+                    "/bin/sh", "-c",
+                    "trap 'echo seen > \"$TERM_FILE\"; exit 9' TERM; echo $$ > \"$READY_FILE\"; while :; do sleep 0.1; done",
+                ],
+                cwd: dir.path,
+                environment: [
+                    "PATH": "/usr/bin:/bin", "READY_FILE": readyFile.path, "TERM_FILE": termFile.path,
+                ])
+            status.withLock { $0 = code }
+        }
+        let childPid = try #require(try await firstAnswer(within: .seconds(5)) { Self.pid(in: readyFile) })
+        defer {
+            kill(childPid, SIGKILL)
+            runner.cancel()
+        }
+
+        kill(getpid(), SIGTERM)
+
+        let returned = try await eventually(within: .seconds(5)) { status.withLock { $0 } != nil }
+        #expect(returned)
+        #expect(status.withLock { $0 } == 9)
+        #expect(try String(contentsOf: termFile, encoding: .utf8) == "seen\n")
+        #expect(Self.ignores(SIGTERM) == ignoredBefore)
+    }
+
+    private static func pid(in file: URL) -> pid_t? {
+        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return nil }
+        return pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private static func ignores(_ signalNumber: Int32) -> Bool {
+        var current = sigaction()
+        sigaction(signalNumber, nil, &current)
+        return unsafeBitCast(current.__sigaction_u.__sa_handler, to: Int.self) == unsafeBitCast(SIG_IGN, to: Int.self)
+    }
+
     @Test func decodeWaitStatusFollowsPosixSignalConvention() {
         // Normal exit 42 -> (42 << 8)
         #expect(BudgetChildRunner.decodeWaitStatus(42 << 8) == 42)

@@ -1296,7 +1296,7 @@ import Testing
             leasesFile: dir.appending(path: "budget-leases.json"),
             log: log,
             overrideMb: 10_000,
-            probes: probes.makeProbes())
+            probes: probes.makeProbes(processIdentity: { _ in nil }))
 
         let firstConn = UUID()
         let firstParams = acquireParams(
@@ -1471,7 +1471,7 @@ import Testing
             leasesFile: dir.appending(path: "budget-leases.json"),
             log: log,
             overrideMb: 10_000,
-            probes: probes.makeProbes())
+            probes: probes.makeProbes(processIdentity: { _ in nil }))
 
         let firstConn = UUID()
         _ = try await admit(
@@ -1503,11 +1503,12 @@ import Testing
             leasesFile: dir.appending(path: "budget-leases.json"),
             log: nextLog,
             overrideMb: 10_000,
-            probes: probes.makeProbes())
+            probes: probes.makeProbes(processIdentity: { _ in nil }))
         await next.restore()
         await next.stop()
 
         let records = try readBudgetLog(in: logDir)
+        try #require(records.count == 3)
         #expect(records.map(\.event) == [.admitted, .abandoned, .reclaimed])
         #expect(records[1].reason == .daemonStop)
         #expect(records[1].waitSeconds == 8)
