@@ -372,6 +372,34 @@ import Testing
         #expect(finished.withLock { $0 })
     }
 
+    @Test func budgetHoldWaiterReleasesWhenTheLastWriterOfANamedPipeCloses() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-fifo")
+        let path = dir.appending(path: "input.fifo").path
+        try #require(mkfifo(path, 0o600) == 0)
+        let readFd = open(path, O_RDONLY | O_NONBLOCK)
+        try #require(readFd >= 0)
+        defer { close(readFd) }
+        let writeFd = open(path, O_WRONLY)
+        try #require(writeFd >= 0)
+        let flags = fcntl(readFd, F_GETFL)
+        try #require(fcntl(readFd, F_SETFL, flags & ~O_NONBLOCK) == 0)
+
+        let finished = OSAllocatedUnfairLock(initialState: false)
+        let holdTask = Task {
+            await BudgetHoldWaiter.waitUntilReleased(inputFd: readFd)
+            finished.withLock { $0 = true }
+        }
+        _ = holdTask
+        let wrote = Array("keep-open\n".utf8)
+        try #require(write(writeFd, wrote, wrote.count) == wrote.count)
+        let releasedEarly = try await eventually(within: .milliseconds(80)) { finished.withLock { $0 } }
+        #expect(!releasedEarly)
+
+        close(writeFd)
+        let released = try await eventually(within: .seconds(5)) { finished.withLock { $0 } }
+        #expect(released)
+    }
+
     @Test func budgetRunAndHoldNameThisProcessAsTheHolder() throws {
         let dir = try TemporaryTree.directory(named: "budget-holder-pid")
         let me = Int(getpid())

@@ -460,7 +460,10 @@ struct BudgetHold: AsyncParsableCommand {
 
 /** Suspends off the cooperative pool until `stdin` reaches EOF or `SIGINT`/
     `SIGTERM` arrives, so a parent process that crashes or closes the pipe
-    releases its `directa budget hold` lease immediately. */
+    releases its `directa budget hold` lease immediately. EOF is found by a
+    blocking read on a thread of its own, because a kqueue read source never
+    fires when a named pipe's last writer closes. After a signal the thread
+    stays parked in its read, which is fine since the process exits next. */
 enum BudgetHoldWaiter {
     static func waitUntilReleased(inputFd: Int32 = STDIN_FILENO) async {
         await withCheckedContinuation { continuation in
@@ -471,7 +474,6 @@ enum BudgetHoldWaiter {
 
             let intSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: queue)
             let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: queue)
-            let readSource = DispatchSource.makeReadSource(fileDescriptor: inputFd, queue: queue)
 
             let finish: @Sendable () -> Void = {
                 let first = settled.withLock { done -> Bool in
@@ -480,7 +482,6 @@ enum BudgetHoldWaiter {
                     return true
                 }
                 guard first else { return }
-                readSource.cancel()
                 intSource.cancel()
                 termSource.cancel()
                 signal(SIGINT, previousSigInt)
@@ -490,17 +491,27 @@ enum BudgetHoldWaiter {
 
             intSource.setEventHandler { finish() }
             termSource.setEventHandler { finish() }
-            readSource.setEventHandler {
-                var scratch = [UInt8](repeating: 0, count: 256)
-                let n = Darwin.read(inputFd, &scratch, scratch.count)
-                if n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN) {
-                    finish()
-                }
-            }
-
             intSource.resume()
             termSource.resume()
-            readSource.resume()
+
+            let reader = Thread {
+                var scratch = [UInt8](repeating: 0, count: 256)
+                while true {
+                    let n = Darwin.read(inputFd, &scratch, scratch.count)
+                    if n > 0 { continue }
+                    if n == 0 { break }
+                    if errno == EINTR { continue }
+                    if errno == EAGAIN {
+                        var ready = pollfd(fd: inputFd, events: Int16(POLLIN), revents: 0)
+                        _ = poll(&ready, 1, -1)
+                        continue
+                    }
+                    break
+                }
+                finish()
+            }
+            reader.name = "dev.quantizor.directa.budget.hold.input"
+            reader.start()
         }
     }
 }

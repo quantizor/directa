@@ -1108,6 +1108,11 @@ BUDGET_GRANT_LANE="$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(
 [[ "$BUDGET_GRANT_LANE" == "fast" ]] || fail "budget hold granted lane '$BUDGET_GRANT_LANE', expected fast"
 [[ "$(budget_leases)" == "fast" ]] || fail "status did not report exactly one fast lease while held: '$(budget_leases)'"
 exec 9>&-
+BUDGET_DEADLINE=$((SECONDS + 30))
+while kill -0 "$BUDGET_HOLD_PID" 2>/dev/null; do
+  (( SECONDS < BUDGET_DEADLINE )) || fail "budget hold was still running 30s after its input closed: $(cat "$BUDGET_HOLD_ERR")"
+  sleep 0.1
+done
 wait "$BUDGET_HOLD_PID" || fail "budget hold exited nonzero after its input closed: $(cat "$BUDGET_HOLD_ERR")"
 BUDGET_DEADLINE=$((SECONDS + 30))
 until [[ -z "$(budget_leases)" ]]; do
