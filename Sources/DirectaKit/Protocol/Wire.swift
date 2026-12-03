@@ -1066,7 +1066,7 @@ public enum BudgetLane: String, Codable, Equatable, Sendable, CaseIterable {
 
 public struct BudgetAcquireParams: Codable, Equatable, Sendable {
     public static let maxCheckoutBytes = 1_024
-    public static let maxTextCharacters = 200
+    public static let maxTextBytes = 256
 
     public var checkout: String
     public var holderPid: Int?
@@ -1119,11 +1119,11 @@ public struct BudgetAcquireParams: Codable, Equatable, Sendable {
             return WireError(code: .usage, message: "label must not be empty")
         }
         for (field, text) in [("kind", kind), ("label", label)] {
-            let length = text.count
-            guard length <= Self.maxTextCharacters else {
+            let textBytes = text.utf8.count
+            guard textBytes <= Self.maxTextBytes else {
                 return WireError(
                     code: .usage,
-                    message: "\(field) must be at most \(Self.maxTextCharacters) characters, got \(length)")
+                    message: "\(field) must be at most \(Self.maxTextBytes) bytes, got \(textBytes)")
             }
         }
         let checkoutBytes = checkout.utf8.count

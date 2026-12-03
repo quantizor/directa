@@ -1097,21 +1097,34 @@ import Testing
                 == WireError(code: .usage, message: "label must not be empty"))
         #expect(BudgetAcquireParams(checkout: "/tmp", kind: "test", label: "x", pid: 10).refusal() == nil)
 
-        let atLimit = String(repeating: "k", count: 200)
+        let atLimit = String(repeating: "k", count: 256)
         #expect(BudgetAcquireParams(checkout: "/tmp", kind: atLimit, label: atLimit, pid: 10).refusal() == nil)
         #expect(
             BudgetAcquireParams(checkout: "/tmp", kind: atLimit + "k", label: "x", pid: 10).refusal()
-                == WireError(code: .usage, message: "kind must be at most 200 characters, got 201"))
+                == WireError(code: .usage, message: "kind must be at most 256 bytes, got 257"))
         #expect(
             BudgetAcquireParams(checkout: "/tmp", kind: "test", label: atLimit + "k", pid: 10).refusal()
-                == WireError(code: .usage, message: "label must be at most 200 characters, got 201"))
-        let decomposedAtLimit = String(repeating: "e\u{0301}", count: 200)
-        #expect(decomposedAtLimit.unicodeScalars.count == 400)
+                == WireError(code: .usage, message: "label must be at most 256 bytes, got 257"))
+
+        let twoByteAtLimit = String(repeating: "é", count: 128)
+        #expect(twoByteAtLimit.utf8.count == 256)
         #expect(
-            BudgetAcquireParams(checkout: "/tmp", kind: "test", label: decomposedAtLimit, pid: 10).refusal() == nil)
+            BudgetAcquireParams(checkout: "/tmp", kind: "test", label: twoByteAtLimit, pid: 10).refusal() == nil)
         #expect(
-            BudgetAcquireParams(checkout: "/tmp", kind: "test", label: decomposedAtLimit + "e", pid: 10).refusal()
-                == WireError(code: .usage, message: "label must be at most 200 characters, got 201"))
+            BudgetAcquireParams(checkout: "/tmp", kind: "test", label: twoByteAtLimit + "e", pid: 10).refusal()
+                == WireError(code: .usage, message: "label must be at most 256 bytes, got 257"))
+
+        let decomposed = String(repeating: "e\u{0301}", count: 200)
+        #expect(decomposed.count == 200)
+        #expect(
+            BudgetAcquireParams(checkout: "/tmp", kind: "test", label: decomposed, pid: 10).refusal()
+                == WireError(code: .usage, message: "label must be at most 256 bytes, got 600"))
+
+        let combiningMarks = "e" + String(repeating: "\u{0301}", count: 1_000)
+        #expect(combiningMarks.count == 1)
+        #expect(
+            BudgetAcquireParams(checkout: "/tmp", kind: "test", label: combiningMarks, pid: 10).refusal()
+                == WireError(code: .usage, message: "label must be at most 256 bytes, got 2001"))
 
         let pathAtLimit = "/" + String(repeating: "p", count: 1_023)
         #expect(BudgetAcquireParams(checkout: pathAtLimit, kind: "test", label: "x", pid: 10).refusal() == nil)
