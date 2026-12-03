@@ -166,7 +166,7 @@ struct SettingsView: View {
 
             if let status = budgetStatus {
                 Text(
-                    "\(BudgetPolicy.formatGb(mb: status.governedMb)) GB counted of \(BudgetPolicy.formatGb(mb: status.thresholdMb)) GB · \(status.leases.count) active, \(status.queue.count) waiting"
+                    "Dev servers and budgeted runs use \(BudgetPolicy.formatGb(mb: status.governedMb)) GB of \(BudgetPolicy.formatGb(mb: status.thresholdMb)) GB · \(status.leases.count) active, \(status.queue.count) waiting"
                 )
                     .font(.caption)
                     .foregroundStyle(.tertiary)
