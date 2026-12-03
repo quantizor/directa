@@ -261,6 +261,7 @@ cat > "$PROJECT3/devservers.json" <<CFG
 }
 CFG
 # restart the smoke daemon (killed above) for the project phase
+rm -f "$DIRECTA_SOCKET"
 "$BIN/ddirecta" --foreground --socket "$DIRECTA_SOCKET" --data-dir "$WORK/data" --logs-dir "$WORK/logs" \
   >>"$DAEMON_LOG" 2>&1 &
 DAEMON_PID=$!
