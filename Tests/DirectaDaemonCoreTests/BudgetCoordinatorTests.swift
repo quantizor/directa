@@ -480,6 +480,10 @@ extension Trait where Self == BudgetTeardown {
         let fastTask = acquiring(
             coordinator, acquireParams(checkout: dir, label: "fast-waiter", lane: .fast, pid: 70_003),
             connectionId: fastConnection)
+        let fastQueued = try await eventually(within: .seconds(3)) {
+            await queuedLabels(coordinator) == ["default-waiter", "fast-waiter"]
+        }
+        #expect(fastQueued)
         let secondDefaultTask = acquiring(
             coordinator, acquireParams(checkout: dir, label: "second-default", pid: 70_004))
         let allQueued = try await eventually(within: .seconds(3)) {
@@ -645,7 +649,7 @@ extension Trait where Self == BudgetTeardown {
             events.sawReason(BudgetWaitReason(pressureLevel: 4, reason: .critical))
         }
         #expect(sawCritical)
-        #expect(probes.machineReads >= 1)
+        #expect(probes.machineReads == 1)
 
         probes.state.withLock {
             $0.now = start.addingTimeInterval(9)
@@ -1331,7 +1335,7 @@ extension Trait where Self == BudgetTeardown {
         kill(victimPid, SIGKILL)
         let waiterResult = try await answer(of: waiterTask)
         #expect(waiterResult.lane == .default)
-        #expect(probes.machineReads - readsBeforeKill <= 1)
+        #expect(probes.machineReads - readsBeforeKill == 0)
 
         let status = await env.coordinator.status()
         #expect(status.leases.map(\.label) == ["after-kill"])
@@ -2194,7 +2198,7 @@ extension Trait where Self == BudgetTeardown {
         let coordinator = directCoordinator(
             in: dir, probes: probes.makeProbes(processIdentity: { _ in nil }), log: makeLog(in: logDir))
 
-        _ = try await admit(coordinator, acquireParams(checkout: dir, label: "holder", pid: 201))
+        let held = try await admit(coordinator, acquireParams(checkout: dir, label: "holder", pid: 201))
         probes.state.withLock { $0.pressureLevel = 4 }
         _ = await coordinator.status()
 
@@ -2217,15 +2221,23 @@ extension Trait where Self == BudgetTeardown {
         await next.restore()
         await next.stop()
 
-        let records = try readBudgetLog(in: logDir)
-        try #require(records.count == 3)
-        #expect(records.map(\.event) == [.admitted, .abandoned, .reclaimed])
-        #expect(records[1].reason == .daemonStop)
-        #expect(records[1].waitSeconds == 8)
-        #expect(records[1].lane == .default)
-        #expect(records[2].reason == .restorePrune)
-        #expect(records[2].holdSeconds == nil)
-        #expect(records[2].lane == .default)
+        let checkout = canonicalProjectPath(dir.path)
+        let readings = BudgetLogRecord(
+            checkout: checkout, critical: false, event: .admitted, freeDiskMb: 80_000, governedMb: 0,
+            headroomMb: 19_492, kind: "test", label: "holder", lane: .default, leaseId: held.leaseId,
+            occupiedMb: 10_000, pid: 201, pressureLevel: 1, queueDepth: 0, roomMb: 24_576, swapping: false,
+            time: start, waitSeconds: 0)
+        let abandoned = BudgetLogRecord(
+            checkout: checkout, critical: true, event: .abandoned, freeDiskMb: 80_000, governedMb: 2_048,
+            headroomMb: 17_444, kind: "test", label: "queued", lane: .default, occupiedMb: 10_000, pid: 202,
+            pressureLevel: 4, queueDepth: 0, reason: .daemonStop, roomMb: 22_528, swapping: false,
+            time: start.addingTimeInterval(8), waitReason: BudgetWaitReason(pressureLevel: 4, reason: .critical),
+            waitSeconds: 8)
+        let pruned = BudgetLogRecord(
+            checkout: checkout, event: .reclaimed, governedMb: 0, kind: "test", label: "holder", lane: .default,
+            leaseId: held.leaseId, pid: 201, queueDepth: 0, reason: .restorePrune,
+            time: start.addingTimeInterval(8))
+        #expect(try readBudgetLog(in: logDir) == [readings, abandoned, pruned])
     }
 
     @Test func activityLogRecordsJoinedAncestorAdoptedAndHolderExit() async throws {
@@ -2257,6 +2269,7 @@ extension Trait where Self == BudgetTeardown {
 
         let third = directCoordinator(in: dir, probes: probes.makeProbes(), log: makeLog(in: logDir))
         await third.restore()
+        _ = await third.status()
         probes.advance(to: start.addingTimeInterval(42))
         try await holders.end(holder.pid)
         let reclaimed = try await eventually(within: .seconds(5)) {
@@ -2265,17 +2278,23 @@ extension Trait where Self == BudgetTeardown {
         #expect(reclaimed)
         await third.stop()
 
-        let records = try readBudgetLog(in: logDir)
-        #expect(records.map(\.event) == [.admitted, .joinedAncestor, .adopted, .reclaimed])
-        #expect(records[1].joinedAncestorPid == Int(holder.pid))
-        #expect(records[1].lane == .fast)
-        #expect(records[1].leaseId == parent.leaseId)
-        #expect(records[2].leaseId == parent.leaseId)
-        #expect(records[3].reason == .holderExit)
-        #expect(records[3].holdSeconds == 42)
-        #expect(records[3].warmupEnd == .capped)
-        #expect(records[3].warmupSeconds == 42)
-        #expect(records[3].peakMb != nil)
+        let checkout = canonicalProjectPath(dir.path)
+        let admitted = BudgetLogRecord(
+            checkout: checkout, critical: false, event: .admitted, freeDiskMb: 80_000, governedMb: 0,
+            headroomMb: 19_492, kind: "test", label: "parent", lane: .fast, leaseId: parent.leaseId,
+            occupiedMb: 10_000, pid: Int(holder.pid), pressureLevel: 1, queueDepth: 0, roomMb: 24_576,
+            swapping: false, time: start, waitSeconds: 0)
+        let joinedRecord = BudgetLogRecord(
+            checkout: checkout, event: .joinedAncestor, joinedAncestorPid: Int(holder.pid), kind: "test",
+            label: "child", lane: .fast, leaseId: parent.leaseId, pid: 9_999, queueDepth: 0, time: start)
+        let adoptedRecord = BudgetLogRecord(
+            checkout: checkout, event: .adopted, kind: "test", label: "parent", lane: .fast,
+            leaseId: parent.leaseId, pid: Int(holder.pid), queueDepth: 0, time: start)
+        let reclaimedRecord = BudgetLogRecord(
+            checkout: checkout, event: .reclaimed, governedMb: 0, holdSeconds: 42, kind: "test", label: "parent",
+            lane: .fast, leaseId: parent.leaseId, peakMb: 0, pid: Int(holder.pid), queueDepth: 0,
+            reason: .holderExit, time: start.addingTimeInterval(42), warmupEnd: .capped, warmupSeconds: 42)
+        #expect(try readBudgetLog(in: logDir) == [admitted, joinedRecord, adoptedRecord, reclaimedRecord])
     }
 
     @Test func twoHoldsStartedFromOneParentShareOneLease() async throws {
