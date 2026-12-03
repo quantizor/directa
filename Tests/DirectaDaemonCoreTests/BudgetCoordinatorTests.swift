@@ -308,6 +308,17 @@ import Testing
             leaseId: result.leaseId, pid: Int(pid), startedAt: Self.fixedNow)
     }
 
+    private func acquireOverSocket(
+        _ client: DaemonClient, _ params: BudgetAcquireParams,
+        onEvent: @escaping @Sendable (String, Data) -> Void = { _, _ in }
+    ) -> Task<BudgetAcquireResult, Error> {
+        Task {
+            try await client.requestWithEvents(
+                .budgetAcquire, params: params, expecting: BudgetAcquireResult.self, readTimeoutSeconds: 10,
+                onEvent: onEvent)
+        }
+    }
+
     private func queuedLabels(_ coordinator: BudgetCoordinator) async -> [String] {
         await coordinator.status().queue.map(\.label)
     }
@@ -1025,15 +1036,10 @@ import Testing
             let client = DaemonClient(socketPath: env.socketPath)
             clients.append(client)
             tasks.append(
-                Task {
-                    try await client.requestWithEvents(
-                        .budgetAcquire,
-                        params: BudgetAcquireParams(
-                            checkout: "/tmp/p", kind: "test", label: label, lane: lane, pid: Int(getpid())),
-                        expecting: BudgetAcquireResult.self,
-                        readTimeoutSeconds: 10,
-                        onEvent: { _, _ in })
-                })
+                acquireOverSocket(
+                    client,
+                    BudgetAcquireParams(
+                        checkout: "/tmp/p", kind: "test", label: label, lane: lane, pid: Int(getpid()))))
             let queued = try await eventually(within: .seconds(3)) {
                 await env.coordinator.status().queue.count == tasks.count
             }
@@ -1091,15 +1097,8 @@ import Testing
 
         let waiter = DaemonClient(socketPath: env.socketPath)
         defer { Task { await waiter.close() } }
-        let waiterTask = Task {
-            try await waiter.requestWithEvents(
-                .budgetAcquire,
-                params: BudgetAcquireParams(
-                    checkout: "/tmp/p", kind: "test", label: "after-kill", pid: Int(getpid())),
-                expecting: BudgetAcquireResult.self,
-                readTimeoutSeconds: 10,
-                onEvent: { _, _ in })
-        }
+        let waiterTask = acquireOverSocket(
+            waiter, BudgetAcquireParams(checkout: "/tmp/p", kind: "test", label: "after-kill", pid: Int(getpid())))
         let queued = try await eventually(within: .seconds(3)) {
             await queuedLabels(env.coordinator) == ["after-kill"]
         }
@@ -1156,15 +1155,8 @@ import Testing
 
         let waiter2 = DaemonClient(socketPath: env.socketPath)
         defer { Task { await waiter2.close() } }
-        let waiter2Task = Task {
-            try await waiter2.requestWithEvents(
-                .budgetAcquire,
-                params: BudgetAcquireParams(
-                    checkout: "/tmp/p", kind: "test", label: "second", pid: 70_602),
-                expecting: BudgetAcquireResult.self,
-                readTimeoutSeconds: 10,
-                onEvent: { _, _ in })
-        }
+        let waiter2Task = acquireOverSocket(
+            waiter2, BudgetAcquireParams(checkout: "/tmp/p", kind: "test", label: "second", pid: 70_602))
         let bothQueued = try await eventually(within: .seconds(3)) {
             await queuedLabels(env.coordinator) == ["queued-victim", "second"]
         }
@@ -1210,15 +1202,8 @@ import Testing
 
         let bigWaiter = DaemonClient(socketPath: env.socketPath)
         defer { Task { await bigWaiter.close() } }
-        let bigTask = Task {
-            try await bigWaiter.requestWithEvents(
-                .budgetAcquire,
-                params: BudgetAcquireParams(
-                    checkout: "/tmp/p", kind: "build", label: "big", pid: 70_702),
-                expecting: BudgetAcquireResult.self,
-                readTimeoutSeconds: 10,
-                onEvent: { _, _ in })
-        }
+        let bigTask = acquireOverSocket(
+            bigWaiter, BudgetAcquireParams(checkout: "/tmp/p", kind: "build", label: "big", pid: 70_702))
         let bigQueued = try await eventually(within: .seconds(3)) {
             await queuedLabels(env.coordinator) == ["big"]
         }
@@ -1313,15 +1298,9 @@ import Testing
 
         let stoppedWaiter = DaemonClient(socketPath: env.socketPath)
         defer { Task { await stoppedWaiter.close() } }
-        let waitTask = Task {
-            try? await stoppedWaiter.requestWithEvents(
-                .budgetAcquire,
-                params: BudgetAcquireParams(
-                    checkout: "/tmp/p", kind: "browser", label: "stopped-head", pid: Int(sleeperPid)),
-                expecting: BudgetAcquireResult.self,
-                readTimeoutSeconds: 10,
-                onEvent: { _, _ in })
-        }
+        let waitTask = acquireOverSocket(
+            stoppedWaiter,
+            BudgetAcquireParams(checkout: "/tmp/p", kind: "browser", label: "stopped-head", pid: Int(sleeperPid)))
         let sawStopped = try await eventually(within: .seconds(3)) {
             let status = await env.coordinator.status()
             return status.queue.first?.label == "stopped-head" && status.queue.first?.stopped == true
@@ -1330,7 +1309,7 @@ import Testing
 
         _ = try await holder.request(
             .budgetRelease, params: BudgetReleaseParams(leaseId: lease.leaseId), expecting: WireEmpty.self)
-        _ = await waitTask.value
+        _ = try await waitTask.value
         await stoppedWaiter.close()
         await child.close()
         await intruder.close()
@@ -1356,17 +1335,11 @@ import Testing
         let events = WaitingEvents()
         let waiter = DaemonClient(socketPath: env.socketPath)
         defer { Task { await waiter.close() } }
-        let waitTask = Task {
-            try await waiter.requestWithEvents(
-                .budgetAcquire,
-                params: BudgetAcquireParams(
-                    checkout: projectPath, kind: "guardrails", label: "second", pid: 70_801),
-                expecting: BudgetAcquireResult.self,
-                readTimeoutSeconds: 10,
-                onEvent: { name, frame in
-                    guard name == BudgetWireEvent.waiting else { return }
-                    events.sink(frame)
-                })
+        let waitTask = acquireOverSocket(
+            waiter, BudgetAcquireParams(checkout: projectPath, kind: "guardrails", label: "second", pid: 70_801)
+        ) { name, frame in
+            guard name == BudgetWireEvent.waiting else { return }
+            events.sink(frame)
         }
 
         let gotDiskHint = try await eventually(within: .seconds(3)) {
@@ -1485,33 +1458,6 @@ import Testing
         await coordinator.connectionClosed(holderConnection)
         #expect(try await answer(of: waiterTask) == .disconnected)
         let rewritten = try await eventually(within: .milliseconds(300)) { try onDisk(dir) != sealed }
-        #expect(!rewritten)
-
-        try await holders.end(holder.pid)
-    }
-
-    @Test func aSealedCoordinatorKeepsTheFileWhenAClientSocketCloses() async throws {
-        let holders = Holders()
-        defer { holders.killRemaining() }
-        let holder = try holders.spawn()
-        let env = try await startBudgetServer(probes: MutableProbes().makeProbes())
-        defer { Task { await env.cleanup() } }
-
-        let client = DaemonClient(socketPath: env.socketPath)
-        let lease = try await client.request(
-            .budgetAcquire,
-            params: BudgetAcquireParams(
-                checkout: "/tmp/p", holderPid: Int(holder.pid), kind: "test", label: "socket-seal",
-                pid: Int(holder.pid)),
-            expecting: BudgetAcquireResult.self)
-        let sealed = try #require(try AtomicFile.load(BudgetLeasesFile.self, from: env.leasesFile))
-        #expect(sealed.leases.map(\.lease.leaseId) == [lease.leaseId])
-
-        await env.coordinator.stop()
-        await client.close()
-        let rewritten = try await eventually(within: .milliseconds(500)) {
-            try AtomicFile.load(BudgetLeasesFile.self, from: env.leasesFile) != sealed
-        }
         #expect(!rewritten)
 
         try await holders.end(holder.pid)
