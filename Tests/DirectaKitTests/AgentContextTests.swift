@@ -63,10 +63,10 @@ import Testing
         #expect(AgentContext.render(list: ServerListResult(servers: []), harness: .neutral) == expected)
     }
 
-    @Test func budgetDirectiveCarriesSizingRubric() {
+    @Test func budgetDirectiveNamesTheLanesAndAsksForNoSize() {
         #expect(
             AgentContext.budgetDirective
-                == "Machine budget: wrap heavy local runs (tests, typecheck, builds, browser suites) with `directa budget run --mb <N> -- <cmd>` (or `directa budget hold --mb <N> --json` for multi-command scripts; `directa budget status --json` to inspect) so parallel sessions share this Mac's RAM and CPU. Size `--mb` to actual peak RAM (typical: 512-1024 lint or single-file test, 2048 typecheck or small build, 4000-8000 full test or browser suite); over-claiming fills the budget and loses fast-lane priority."
+                == "Machine budget: wrap heavy local runs (tests, typecheck, builds, browser suites) with `directa budget run -- <cmd>` so parallel sessions share this Mac's RAM and CPU. Add `--fast` for quick checks (lint, one test file, a typecheck) and `--idle` for background work. Use `directa budget hold --json` for multi-command scripts and `directa budget status --json` to inspect. No size is needed: the daemon measures each run."
         )
     }
 

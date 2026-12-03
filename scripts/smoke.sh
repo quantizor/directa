@@ -1065,6 +1065,57 @@ CHANGED="$(printf '{"conversationId":"smoke","invocationNum":0,"initialNumSteps"
 grep -q '"ephemeralMessage"' <<<"$CHANGED" || fail "antigravity hook was silent after a server was added: $CHANGED"
 pass "antigravity hook injects context once per conversation, again after compaction, and again when the servers change"
 
+# Machine budget lanes, against the smoke daemon's own socket (DIRECTA_SOCKET).
+# A non-empty CI or DIRECTA_BUDGET_LEASE makes the CLI bypass the daemon, which
+# would turn every check below into a no-op, so both are unset for these calls.
+# A run that fell back to running directly prints a warning on stderr, so an
+# empty stderr is what proves the lease went through the daemon.
+budget_cli() { env -u CI -u DIRECTA_BUDGET_LEASE "$DIRECTA" budget "$@" }
+budget_leases() {
+  budget_cli status --json | /usr/bin/python3 -c 'import json,sys; print(",".join(l["lane"] for l in json.load(sys.stdin)["leases"]))'
+}
+
+BUDGET_ERR="$(budget_cli run -- true 2>&1 >/dev/null)" || fail "budget run -- true failed: $BUDGET_ERR"
+[[ -z "$BUDGET_ERR" ]] || fail "budget run -- true fell back instead of leasing: $BUDGET_ERR"
+BUDGET_ERR="$(budget_cli run --fast -- true 2>&1 >/dev/null)" || fail "budget run --fast -- true failed: $BUDGET_ERR"
+[[ -z "$BUDGET_ERR" ]] || fail "budget run --fast -- true fell back instead of leasing: $BUDGET_ERR"
+BUDGET_ERR="$(budget_cli run --mb 100 -- true 2>&1 >/dev/null)" || fail "legacy --mb was rejected: $BUDGET_ERR"
+[[ -z "$BUDGET_ERR" ]] || fail "budget run --mb 100 -- true fell back instead of leasing: $BUDGET_ERR"
+BUDGET_RC=0
+budget_cli run --fast --idle -- true >/dev/null 2>&1 || BUDGET_RC=$?
+[[ "$BUDGET_RC" -eq 2 ]] || fail "--fast with --idle exited $BUDGET_RC, expected the usage exit 2"
+BUDGET_HELP="$(budget_cli run --help)"
+[[ "$BUDGET_HELP" == *"--fast"* && "$BUDGET_HELP" == *"--idle"* ]] || fail "budget run --help lacks the lane flags"
+[[ "$BUDGET_HELP" != *"--mb"* ]] || fail "budget run --help lists the legacy --mb flag"
+[[ -z "$(budget_leases)" ]] || fail "leases outlived their budget runs: $(budget_leases)"
+pass "budget run leases through the daemon on every lane flag, accepts legacy --mb, refuses --fast with --idle, and leaves no lease"
+
+BUDGET_HOLD_IN="$WORK/budget-hold.in"
+BUDGET_HOLD_OUT="$WORK/budget-hold.out"
+BUDGET_HOLD_ERR="$WORK/budget-hold.err"
+mkfifo "$BUDGET_HOLD_IN"
+budget_cli hold --fast --json --label smoke-hold <"$BUDGET_HOLD_IN" >"$BUDGET_HOLD_OUT" 2>"$BUDGET_HOLD_ERR" &
+BUDGET_HOLD_PID=$!
+CLIENT_PIDS+=("$BUDGET_HOLD_PID")
+exec 9>"$BUDGET_HOLD_IN"
+BUDGET_DEADLINE=$((SECONDS + 30))
+until [[ -s "$BUDGET_HOLD_OUT" ]]; do
+  (( SECONDS < BUDGET_DEADLINE )) || fail "budget hold never printed its grant: $(cat "$BUDGET_HOLD_ERR")"
+  sleep 0.1
+done
+[[ ! -s "$BUDGET_HOLD_ERR" ]] || fail "budget hold fell back instead of leasing: $(cat "$BUDGET_HOLD_ERR")"
+BUDGET_GRANT_LANE="$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["lane"])' "$BUDGET_HOLD_OUT")"
+[[ "$BUDGET_GRANT_LANE" == "fast" ]] || fail "budget hold granted lane '$BUDGET_GRANT_LANE', expected fast"
+[[ "$(budget_leases)" == "fast" ]] || fail "status did not report exactly one fast lease while held: '$(budget_leases)'"
+exec 9>&-
+wait "$BUDGET_HOLD_PID" || fail "budget hold exited nonzero after its input closed: $(cat "$BUDGET_HOLD_ERR")"
+BUDGET_DEADLINE=$((SECONDS + 30))
+until [[ -z "$(budget_leases)" ]]; do
+  (( SECONDS < BUDGET_DEADLINE )) || fail "status still reports a lease after budget hold released: '$(budget_leases)'"
+  sleep 0.1
+done
+pass "budget hold holds a fast-lane lease that status reports until stdin closes, then releases it"
+
 # Bundle advertises the custom URL scheme and ships CLI + daemon for first-run.
 # Ad-hoc on purpose: the gate asserts layout and never installs this bundle, so
 # it needs no signing identity and wants no warning about lacking one.

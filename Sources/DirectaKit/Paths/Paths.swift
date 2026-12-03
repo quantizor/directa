@@ -81,7 +81,8 @@ public struct DirectaPaths: Sendable {
         copy settles BTM before re-registering the helper (ad-hoc CDHash). */
     public var agentRebindFile: URL { dataDir.appending(path: "agent.rebind") }
     public var lockFile: URL { dataDir.appending(path: "daemon.lock") }
-    /** Persisted machine budget configuration (`usablePercent`). */
+    /** Persisted machine budget configuration (`sharePercent`; an older file's
+        `usablePercent` is still read). */
     public var budgetConfigFile: URL { dataDir.appending(path: "budget.json") }
     public var budgetLeasesFile: URL { dataDir.appending(path: "budget-leases.json") }
     /** Held resource locks (`project::resource` → holder + paused servers).

@@ -8,61 +8,124 @@ import Testing
 @testable import directa
 
 @Suite(.serialized, .temporaryTree) struct BudgetCommandTests {
+    private static let bothLanesError = WireError(
+        code: .usage,
+        hint: "run: directa budget run --idle -- <command>",
+        message: "--fast and --idle are two different lanes; pass one (the legacy --priority fast counts as --fast)")
+
     @Test func parsesBudgetRunOptionsAndVerbatimCommandAfterTerminator() throws {
         let cmd = try BudgetRun.parse([
-            "--mb", "6000",
+            "--fast",
             "--kind", "test",
             "--label", "unit suite",
             "--checkout", "/tmp/proj",
-            "--priority", "fast",
-            "--workers-min", "2",
-            "--workers-max", "6",
-            "--extra-mb", "1200",
             "--",
             "pnpm", "test", "--", "--reporter=dot",
         ])
-        #expect(cmd.memoryMb == 6_000)
+        #expect(cmd.laneOptions.fast)
+        #expect(!cmd.laneOptions.idle)
         #expect(cmd.kind == "test")
         #expect(cmd.label == "unit suite")
         #expect(cmd.checkout == "/tmp/proj")
-        #expect(cmd.priority == .fast)
-        #expect(cmd.priority.wireValue == .fast)
-        #expect(cmd.workersMin == 2)
-        #expect(cmd.workersMax == 6)
-        #expect(cmd.extraMb == 1_200)
         #expect(cmd.command == ["pnpm", "test", "--", "--reporter=dot"])
-        #expect(
-            BudgetRun.usageError(
-                memoryMb: cmd.memoryMb,
-                kind: cmd.kind,
-                label: cmd.label,
-                workersMin: cmd.workersMin,
-                workersMax: cmd.workersMax,
-                extraMb: cmd.extraMb,
-                command: cmd.command) == nil)
+        #expect(BudgetRun.usageError(kind: cmd.kind, label: cmd.label, command: cmd.command) == nil)
     }
 
-    @Test func rejectsPartialWorkerGroupInvalidMbAndMissingCommand() throws {
-        let partial = try #require(
-            BudgetRun.usageError(
-                memoryMb: 2_000, kind: "run", label: nil,
-                workersMin: 2, workersMax: 6, extraMb: nil,
-                command: ["true"]))
-        #expect(partial.code == .usage)
+    @Test func laneFlagsPickTheLaneAndDefaultToTheDefaultLane() throws {
+        let example = "directa budget run --idle -- <command>"
+        let none = try BudgetRun.parse(["--", "true"])
+        let fast = try BudgetRun.parse(["--fast", "--", "true"])
+        let idle = try BudgetRun.parse(["--idle", "--", "true"])
+        #expect(try none.laneOptions.resolvedLane(example: example).get() == .default)
+        #expect(try fast.laneOptions.resolvedLane(example: example).get() == .fast)
+        #expect(try idle.laneOptions.resolvedLane(example: example).get() == .idle)
+    }
 
-        let zeroMb = try #require(
-            BudgetRun.usageError(
-                memoryMb: 0, kind: "run", label: nil,
-                workersMin: nil, workersMax: nil, extraMb: nil,
-                command: ["true"]))
-        #expect(zeroMb.code == .usage)
+    @Test func fastAndIdleTogetherAreAUsageErrorForRunAndHold() throws {
+        let run = try BudgetRun.parse(["--fast", "--idle", "--", "true"])
+        guard case .failure(let runError) = run.laneOptions.resolvedLane(example: "directa budget run --idle -- <command>")
+        else {
+            Issue.record("expected --fast with --idle to fail")
+            return
+        }
+        #expect(runError == Self.bothLanesError)
+        #expect(CLIRunner.exitStatus(for: runError.code) == 2)
 
-        let emptyCmd = try #require(
-            BudgetRun.usageError(
-                memoryMb: 1_000, kind: "run", label: nil,
-                workersMin: nil, workersMax: nil, extraMb: nil,
-                command: []))
-        #expect(emptyCmd.code == .usage)
+        let hold = try BudgetHold.parse(["--fast", "--idle"])
+        guard case .failure(let holdError) = hold.laneOptions.resolvedLane(example: "directa budget hold --idle") else {
+            Issue.record("expected --fast with --idle to fail on hold")
+            return
+        }
+        #expect(
+            holdError
+                == WireError(code: .usage, hint: "run: directa budget hold --idle", message: Self.bothLanesError.message))
+    }
+
+    @Test func everyLegacyFlagParsesAndIsIgnored() throws {
+        let example = "directa budget run --idle -- <command>"
+        let legacy = try BudgetRun.parse([
+            "--mb", "6000",
+            "--priority", "normal",
+            "--workers-min", "2",
+            "--workers-max", "6",
+            "--extra-mb", "1200",
+            "--", "pnpm", "test",
+        ])
+        #expect(legacy.laneOptions.legacyMemoryMb == 6_000)
+        #expect(legacy.laneOptions.legacyPriority == .normal)
+        #expect(legacy.laneOptions.legacyWorkersMin == 2)
+        #expect(legacy.laneOptions.legacyWorkersMax == 6)
+        #expect(legacy.laneOptions.legacyExtraMb == 1_200)
+        #expect(try legacy.laneOptions.resolvedLane(example: example).get() == .default)
+        #expect(legacy.command == ["pnpm", "test"])
+
+        let auto = try BudgetRun.parse(["--priority", "auto", "--", "true"])
+        #expect(try auto.laneOptions.resolvedLane(example: example).get() == .default)
+
+        let holdLegacy = try BudgetHold.parse([
+            "--mb", "4096", "--priority", "normal", "--workers-min", "2", "--workers-max", "6", "--extra-mb", "800",
+        ])
+        #expect(holdLegacy.laneOptions.legacyMemoryMb == 4_096)
+        #expect(try holdLegacy.laneOptions.resolvedLane(example: example).get() == .default)
+    }
+
+    @Test func legacyPriorityFastActsAsFastAndConflictsWithIdle() throws {
+        let example = "directa budget run --idle -- <command>"
+        let fast = try BudgetRun.parse(["--priority", "fast", "--", "true"])
+        #expect(try fast.laneOptions.resolvedLane(example: example).get() == .fast)
+
+        let both = try BudgetRun.parse(["--priority", "fast", "--idle", "--", "true"])
+        guard case .failure(let error) = both.laneOptions.resolvedLane(example: example) else {
+            Issue.record("expected --priority fast with --idle to fail")
+            return
+        }
+        #expect(error == Self.bothLanesError)
+
+        let normalIdle = try BudgetRun.parse(["--priority", "normal", "--idle", "--", "true"])
+        #expect(try normalIdle.laneOptions.resolvedLane(example: example).get() == .idle)
+    }
+
+    @Test func legacyFlagsAreAbsentFromHelpAndLaneFlagsAreListed() {
+        for help in [BudgetRun.helpMessage(), BudgetHold.helpMessage()] {
+            for hidden in ["--mb", "--priority", "--workers-min", "--workers-max", "--extra-mb"] {
+                #expect(!help.contains(hidden), "\(hidden) must not appear in help")
+            }
+            #expect(help.contains("--fast"))
+            #expect(help.contains("--idle"))
+        }
+    }
+
+    @Test func rejectsMissingCommandAndBlankKind() throws {
+        let emptyCmd = try #require(BudgetRun.usageError(kind: "run", label: nil, command: []))
+        #expect(
+            emptyCmd
+                == WireError(
+                    code: .usage,
+                    hint: "run: directa budget run -- <command>",
+                    message: "directa budget run needs a command after `--`; its own options go before it"))
+
+        let blankKind = try #require(BudgetRun.usageError(kind: "  ", label: nil, command: ["true"]))
+        #expect(blankKind.code == .usage)
     }
 
     @Test func budgetSetValidatesPercentAndResetFlags() throws {
@@ -77,34 +140,69 @@ import Testing
     @Test func acquireWithFallbackReturnsGracefulFallbackWhenDaemonUnreachable() async throws {
         let dir = try TemporaryTree.directory(named: "budget-fallback")
         let missingSocket = dir.appending(path: "missing.sock").path
-        let params = BudgetAcquireParams(
-            checkout: dir.path, kind: "test", label: "echo hi", memoryMb: 1_000, pid: Int(getpid()))
+        let params = BudgetAcquireParams(checkout: dir.path, kind: "test", label: "echo hi", pid: Int(getpid()))
         let outcome = await BudgetRun.acquireWithFallback(
             params: params, bootstrap: false, socketPath: missingSocket, note: { _ in })
         switch outcome {
         case .fallback(let message):
-            #expect(message.contains("daemon unreachable"))
-            #expect(message.contains("running without a budget lease"))
+            #expect(
+                message
+                    == "directa budget: daemon unreachable; running without a budget lease (run: directa daemon start)")
         case .leased:
             Issue.record("expected fallback when daemon socket does not exist")
+        }
+    }
+
+    @Test func acquireWithFallbackNamesTheCauseWhenTheDaemonPredatesBudgetAcquire() async throws {
+        let message = try await Self.fallbackMessage(
+            replyingWith: .refusal(
+                WireError(code: .usage, message: WireError.unknownMethodMessage(WireMethod.budgetAcquire.rawValue))))
+        #expect(
+            message
+                == "directa budget: running daemon predates machine budget support; running without a budget lease (run: directa daemon restart)"
+        )
+    }
+
+    @Test func acquireWithFallbackNamesTheCauseWhenTheDaemonRefusesTheRequest() async throws {
+        let message = try await Self.fallbackMessage(
+            replyingWith: .refusal(WireError(code: .usage, message: "memoryMb is required")))
+        #expect(message == "directa budget: memoryMb is required; running without a budget lease")
+    }
+
+    @Test func acquireWithFallbackFallsBackWhenTheDaemonAnswersWithAResultItCannotRead() async throws {
+        let message = try await Self.fallbackMessage(replyingWith: .unreadableResult)
+        #expect(message.hasPrefix("directa budget: "))
+        #expect(message.hasSuffix("; running without a budget lease"))
+    }
+
+    private static func fallbackMessage(replyingWith reply: RestartingDaemon.Reply) async throws -> String {
+        let daemon = RestartingDaemon()
+        let lives = daemon.run(waiting: [], reply: reply)
+        let params = BudgetAcquireParams(
+            checkout: "/tmp/p", holderPid: Int(getpid()), kind: "test", label: "queued", pid: Int(getpid()))
+        let outcome = await BudgetRun.acquireWithFallback(
+            params: params, bootstrap: false, socketPath: daemon.path, note: { _ in })
+        for await _ in lives {}
+        switch outcome {
+        case .fallback(let message):
+            return message
+        case .leased(let client, _):
+            await client.close()
+            throw WireError(code: .internalError, message: "expected a fallback, got a lease")
         }
     }
 
     @Test func childRunnerPreservesExitCodeAndEnvironment() async throws {
         let dir = try TemporaryTree.directory(named: "budget-child")
         let marker = dir.appending(path: "env.txt")
-        let env = [
-            "DIRECTA_BUDGET_LEASE": "lease-123",
-            "DIRECTA_BUDGET_WORKERS": "4",
-            "PATH": "/usr/bin:/bin",
-        ]
+        let env = BudgetPolicy.leasedEnvironment(inherited: ["PATH": "/usr/bin:/bin"], leaseId: "lease-123")
         let code = await BudgetChildRunner.run(
-            ["/bin/sh", "-c", "printf '%s:%s' \"$DIRECTA_BUDGET_LEASE\" \"$DIRECTA_BUDGET_WORKERS\" > \"\(marker.path)\"; exit 7"],
+            ["/bin/sh", "-c", "printf '%s' \"$DIRECTA_BUDGET_LEASE\" > \"\(marker.path)\"; exit 7"],
             cwd: dir.path,
             environment: env)
         #expect(code == 7)
         let written = try String(contentsOf: marker, encoding: .utf8)
-        #expect(written == "lease-123:4")
+        #expect(written == "lease-123")
     }
 
     @Test func childRunnerReturnsTheExitCodeWhileADescendantOutlivesTheChild() async throws {
@@ -215,63 +313,47 @@ import Testing
     }
 
     @Test func decodeWaitStatusFollowsPosixSignalConvention() {
-        // Normal exit 42 -> (42 << 8)
         #expect(BudgetChildRunner.decodeWaitStatus(42 << 8) == 42)
-        // Terminated by SIGKILL (9) -> 128 + 9 = 137
         #expect(BudgetChildRunner.decodeWaitStatus(SIGKILL) == 137)
     }
 
-    @Test func budgetHoldParsesOptionsFormatsGrantAndReleasesOnInputEOF() async throws {
+    @Test func budgetHoldParsesOptionsAndFormatsTheGrant() throws {
         let cmd = try BudgetHold.parse([
-            "--mb", "4096",
+            "--idle",
             "--kind", "vitest",
             "--label", "unit suite",
             "--pid", "12345",
-            "--priority", "normal",
-            "--workers-min", "2",
-            "--workers-max", "6",
-            "--extra-mb", "800",
             "--json",
         ])
-        #expect(cmd.memoryMb == 4_096)
+        #expect(cmd.laneOptions.idle)
         #expect(cmd.kind == "vitest")
         #expect(cmd.label == "unit suite")
         #expect(cmd.ownerPid == 12_345)
-        #expect(cmd.priority == .normal)
-        #expect(cmd.priority.wireValue == .normal)
-        #expect(BudgetPriorityOption.auto.wireValue == nil)
         #expect(cmd.global.json)
-        #expect(
-            BudgetHold.usageError(
-                memoryMb: cmd.memoryMb,
-                kind: cmd.kind,
-                label: cmd.label,
-                ownerPid: cmd.ownerPid,
-                workersMin: cmd.workersMin,
-                workersMax: cmd.workersMax,
-                extraMb: cmd.extraMb) == nil)
-        #expect(
-            BudgetHold.usageError(
-                memoryMb: 1_000, kind: "run", label: "x", ownerPid: 0,
-                workersMin: nil, workersMax: nil, extraMb: nil)?.code == .usage)
+        #expect(BudgetHold.usageError(kind: cmd.kind, label: cmd.label, ownerPid: cmd.ownerPid) == nil)
+        #expect(BudgetHold.usageError(kind: "run", label: "x", ownerPid: 0)?.code == .usage)
 
-        let grant = BudgetAcquireResult(
-            backfill: false, budgetMb: 24_576, leaseId: "lease-9", memoryMb: 4_096, workers: 4)
         #expect(
-            BudgetHold.formatHumanGrant(grant)
-                == "DIRECTA_BUDGET_LEASE=lease-9\nDIRECTA_BUDGET_WORKERS=4")
-        #expect(
-            BudgetHold.formatHumanGrant(
-                BudgetAcquireResult(backfill: false, budgetMb: 24_576, leaseId: "lease-9", memoryMb: 4_096)
-            ) == "DIRECTA_BUDGET_LEASE=lease-9")
-        #expect(
-            BudgetHold.fallbackWorkers(
-                inherited: ["DIRECTA_BUDGET_WORKERS": "6"],
-                scale: BudgetWorkerScale(extraMb: 500, maxWorkers: 6, minWorkers: 2)) == 6)
+            BudgetHold.formatHumanGrant(BudgetAcquireResult(lane: .fast, leaseId: "lease-9"))
+                == "DIRECTA_BUDGET_LEASE=lease-9")
         #expect(BudgetRun.resolvedLabel(explicit: "   ", command: ["pnpm", "test"]) == "pnpm test")
         #expect(BudgetRun.resolvedLabel(explicit: nil, command: [String(repeating: "a", count: 150)]).count == 120)
+    }
 
-        // Prove BudgetHoldWaiter ignores non-EOF bytes and only releases once the input pipe closes.
+    @Test func budgetHoldGrantsWhenNoDaemonIsReachableOrTheLeaseIsInherited() {
+        #expect(BudgetHold.fallbackGrant(lane: .idle) == BudgetAcquireResult(lane: .idle, leaseId: "fallback"))
+        #expect(
+            BudgetHold.bypassGrant(lane: .fast, inherited: ["DIRECTA_BUDGET_LEASE": "outer-7"])
+                == BudgetAcquireResult(lane: .fast, leaseId: "outer-7"))
+        #expect(
+            BudgetHold.bypassGrant(lane: .default, inherited: ["CI": "true"])
+                == BudgetAcquireResult(lane: .default, leaseId: "bypass"))
+        #expect(
+            BudgetHold.bypassGrant(lane: .default, inherited: ["DIRECTA_BUDGET_LEASE": ""])
+                == BudgetAcquireResult(lane: .default, leaseId: "bypass"))
+    }
+
+    @Test func budgetHoldWaiterIgnoresNonEOFBytesAndReleasesOnceTheInputPipeCloses() async throws {
         let pipe = Pipe()
         let readFd = pipe.fileHandleForReading.fileDescriptor
         let writeHandle = pipe.fileHandleForWriting
@@ -293,27 +375,35 @@ import Testing
     @Test func budgetRunAndHoldNameThisProcessAsTheHolder() throws {
         let dir = try TemporaryTree.directory(named: "budget-holder-pid")
         let me = Int(getpid())
-        let scale = BudgetWorkerScale(extraMb: 500, maxWorkers: 6, minWorkers: 2)
 
         #expect(
             BudgetRun.acquireParams(
-                checkout: dir.path, command: ["echo", "hi"], kind: "test", label: nil, memoryMb: 2_000,
-                scale: scale)
+                checkout: dir.path, command: ["echo", "hi"], kind: "test", label: nil, lane: .fast)
                 == BudgetAcquireParams(
                     checkout: canonicalProjectPath(dir.path), holderPid: me, kind: "test", label: "echo hi",
-                    memoryMb: 2_000, pid: me, scale: scale))
+                    lane: .fast, pid: me))
+    }
+
+    @Test func budgetHoldRootsTheLeaseAtPidElseTheParentAndHoldsAsThisProcess() throws {
+        let dir = try TemporaryTree.directory(named: "budget-hold-root")
+        let me = Int(getpid())
+
         #expect(
             BudgetHold.acquireParams(
-                checkout: dir.path, kind: "vitest", label: "hold", memoryMb: 2_000, ownerPid: 99_999, scale: nil)
+                checkout: dir.path, kind: "vitest", label: "hold", lane: .idle, ownerPid: 99_999, parentPid: 4_242)
                 == BudgetAcquireParams(
                     checkout: canonicalProjectPath(dir.path), holderPid: me, kind: "vitest", label: "hold",
-                    memoryMb: 2_000, pid: 99_999))
+                    lane: .idle, pid: 99_999))
         #expect(
             BudgetHold.acquireParams(
-                checkout: dir.path, kind: "vitest", label: "hold", memoryMb: 2_000, ownerPid: nil, scale: nil)
+                checkout: dir.path, kind: "vitest", label: "hold", lane: .default, ownerPid: nil, parentPid: 4_242)
                 == BudgetAcquireParams(
                     checkout: canonicalProjectPath(dir.path), holderPid: me, kind: "vitest", label: "hold",
-                    memoryMb: 2_000, pid: me))
+                    lane: .default, pid: 4_242))
+        #expect(
+            BudgetHold.acquireParams(
+                checkout: dir.path, kind: "vitest", label: "hold", lane: .default, ownerPid: nil
+            ).pid == Int(getppid()))
     }
 
     /** A queued client survives two daemon restarts that land further apart
@@ -323,21 +413,19 @@ import Testing
     @Test func aQueuedClientSurvivesTwoRestartsFurtherApartThanTheReconnectBudget() async throws {
         let daemon = RestartingDaemon()
         let params = BudgetAcquireParams(
-            checkout: "/tmp/p", holderPid: Int(getpid()), kind: "test", label: "queued", memoryMb: 1_000,
-            pid: Int(getpid()))
-        let answer = BudgetAcquireResult(
-            backfill: false, budgetMb: 10_000, leaseId: "lease-after-restarts", memoryMb: 1_000)
+            checkout: "/tmp/p", holderPid: Int(getpid()), kind: "test", label: "queued", pid: Int(getpid()))
+        let answer = BudgetAcquireResult(lane: .default, leaseId: "lease-after-restarts")
         let lives = daemon.run(
             waiting: [
                 RestartingDaemon.Life(downSeconds: 0.3, lingerSeconds: 0.1),
                 RestartingDaemon.Life(downSeconds: 0.3, lingerSeconds: 1.5),
             ],
-            answer: answer)
-        let notes = OSAllocatedUnfairLock(initialState: 0)
+            reply: .answer(answer))
+        let notes = OSAllocatedUnfairLock(initialState: [String]())
 
         let outcome = await BudgetRun.acquireWithFallback(
             params: params, bootstrap: false, socketPath: daemon.path, reconnectBudgetSeconds: 1,
-            note: { _ in notes.withLock { $0 += 1 } })
+            note: { line in notes.withLock { $0.append(line) } })
 
         switch outcome {
         case .leased(let client, let result):
@@ -348,7 +436,9 @@ import Testing
         }
         for await _ in lives {}
         #expect(daemon.received.withLock { $0 } == [params, params, params])
-        #expect(notes.withLock { $0 } == 2)
+        let waitLine =
+            #"directa budget: waiting to run test "queued" (default lane): another run is first in line. Live leases: none. Nothing to do: this run starts by itself when it can."#
+        #expect(notes.withLock { $0 } == [waitLine, waitLine])
     }
 }
 
@@ -357,12 +447,18 @@ import Testing
     request, sends one `budget.waiting` event, holds the connection for
     `lingerSeconds`, then goes away (listener, path, and connection) for
     `downSeconds`, so a reconnect finds nothing to connect to. The last life
-    answers the request and stays until the client closes. Runs on its own
-    thread, since accept and read block. */
+    sends its `Reply` to the request and stays until the client closes. Runs
+    on its own thread, since accept and read block. */
 private final class RestartingDaemon: Sendable {
     struct Life: Sendable {
         let downSeconds: Double
         let lingerSeconds: Double
+    }
+
+    enum Reply: Sendable {
+        case answer(BudgetAcquireResult)
+        case refusal(WireError)
+        case unreadableResult
     }
 
     let path = "/tmp/directa-bc-\(UUID().uuidString.prefix(8)).sock"
@@ -372,7 +468,7 @@ private final class RestartingDaemon: Sendable {
         unlink(path)
     }
 
-    func run(waiting: [Life], answer: BudgetAcquireResult) -> AsyncStream<Void> {
+    func run(waiting: [Life], reply: Reply) -> AsyncStream<Void> {
         let (done, finish) = AsyncStream<Void>.makeStream()
         let firstListener = bindAndListen()
         Thread {
@@ -391,7 +487,7 @@ private final class RestartingDaemon: Sendable {
                     WireEvent(
                         event: BudgetWireEvent.waiting,
                         params: BudgetWaitingEvent(
-                            leases: [], memoryMb: 1_000, now: Date(), why: BudgetWaitReason(reason: .turn))),
+                            lane: .default, leases: [], now: Date(), why: BudgetWaitReason(reason: .turn))),
                     to: connection)
                 Thread.sleep(forTimeInterval: life.lingerSeconds)
                 close(listener)
@@ -405,7 +501,14 @@ private final class RestartingDaemon: Sendable {
                 unlink(self.path)
                 return
             }
-            Self.send(WireResponse(id: id, ok: true, result: answer), to: connection)
+            switch reply {
+            case .answer(let answer):
+                Self.send(WireResponse(id: id, ok: true, result: answer), to: connection)
+            case .refusal(let error):
+                Self.send(WireResponse<WireEmpty>(error: error, id: id, ok: false), to: connection)
+            case .unreadableResult:
+                Self.send(WireResponse(id: id, ok: true, result: WireEmpty()), to: connection)
+            }
             var scratch = [UInt8](repeating: 0, count: 256)
             while read(connection, &scratch, scratch.count) > 0 {}
             close(listener)

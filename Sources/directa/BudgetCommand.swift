@@ -5,17 +5,60 @@ import Dispatch
 import Foundation
 import os
 
-/** CLI value for `--priority` on `budget run` and `budget hold`. */
-enum BudgetPriorityOption: String, ExpressibleByArgument, CaseIterable {
+/** Value of the hidden `--priority` flag from before lanes existed. Only
+    `fast` still means something (it acts as `--fast`); `auto` and `normal`
+    parse and change nothing. */
+enum LegacyBudgetPriority: String, ExpressibleByArgument, CaseIterable {
     case auto
     case fast
     case normal
+}
 
-    var wireValue: BudgetPriority? {
-        switch self {
-        case .auto: nil
-        case .fast: .fast
-        case .normal: .normal
+/** The lane flags `budget run` and `budget hold` share, plus the flags of the
+    size-claim era, which stay parseable (so an agent's older instructions keep
+    working) but hidden from help and ignored. */
+struct BudgetLaneOptions: ParsableArguments {
+    @Flag(
+        name: .customLong("fast"),
+        help: "Fast lane for a short run expected to finish quickly (lint, one test file, a typecheck).")
+    var fast = false
+
+    @Flag(name: .customLong("idle"), help: "Idle lane for background work that can wait for spare CPU.")
+    var idle = false
+
+    @Option(name: .customLong("extra-mb"), help: ArgumentHelp(visibility: .private))
+    var legacyExtraMb: Int?
+
+    @Option(name: .customLong("mb"), help: ArgumentHelp(visibility: .private))
+    var legacyMemoryMb: Int?
+
+    @Option(name: .customLong("priority"), help: ArgumentHelp(visibility: .private))
+    var legacyPriority: LegacyBudgetPriority?
+
+    @Option(name: .customLong("workers-max"), help: ArgumentHelp(visibility: .private))
+    var legacyWorkersMax: Int?
+
+    @Option(name: .customLong("workers-min"), help: ArgumentHelp(visibility: .private))
+    var legacyWorkersMin: Int?
+
+    /** `example` is the literal command the usage hint shows. */
+    func resolvedLane(example: String) -> Result<BudgetLane, WireError> {
+        let wantsFast = fast || legacyPriority == .fast
+        if wantsFast && idle {
+            return .failure(
+                WireError(
+                    code: .usage,
+                    hint: "run: \(example)",
+                    message: "--fast and --idle are two different lanes; pass one (the legacy --priority fast counts as --fast)"
+                ))
+        }
+        return .success(idle ? .idle : wantsFast ? .fast : .default)
+    }
+
+    func lane(example: String, json: Bool) -> BudgetLane {
+        switch resolvedLane(example: example) {
+        case .success(let lane): lane
+        case .failure(let error): CLIRunner.fail(error, json: json)
         }
     }
 }
@@ -39,8 +82,7 @@ struct BudgetRun: AsyncParsableCommand {
 
     @OptionGroup var global: GlobalOptions
 
-    @Option(name: .customLong("mb"), help: "Estimated peak memory in MB (1..1048576).")
-    var memoryMb: Int
+    @OptionGroup var laneOptions: BudgetLaneOptions
 
     @Option(name: .customLong("kind"), help: "Workload kind (e.g. test, typecheck, build).")
     var kind = "run"
@@ -50,21 +92,6 @@ struct BudgetRun: AsyncParsableCommand {
 
     @Option(name: .customLong("checkout"), help: "Checkout directory for status and wait lines.")
     var checkout: String?
-
-    @Option(
-        name: .customLong("priority"),
-        help: "Scheduling lane: auto (default, fast when --mb fits the small-job cap), fast, or normal."
-    )
-    var priority: BudgetPriorityOption = .auto
-
-    @Option(name: .customLong("workers-min"), help: "Minimum workers when scaling.")
-    var workersMin: Int?
-
-    @Option(name: .customLong("workers-max"), help: "Maximum workers when scaling.")
-    var workersMax: Int?
-
-    @Option(name: .customLong("extra-mb"), help: "Extra MB per worker above --workers-min.")
-    var extraMb: Int?
 
     @Argument(
         parsing: .postTerminator,
@@ -77,25 +104,6 @@ struct BudgetRun: AsyncParsableCommand {
     static let restoreWaitSeconds: Double = 15
     static let reconnectBudgetSeconds: Double = 10
 
-    /** Validates the worker-scaling flag group (all three together or none). */
-    static func parseScale(
-        workersMin: Int?, workersMax: Int?, extraMb: Int?
-    ) -> Result<BudgetWorkerScale?, WireError> {
-        let count = [workersMin != nil, workersMax != nil, extraMb != nil].count { $0 }
-        guard count != 0 else { return .success(nil) }
-        guard let minW = workersMin, let maxW = workersMax, let extra = extraMb else {
-            return .failure(
-                WireError(
-                    code: .usage,
-                    message: "worker scaling requires --workers-min, --workers-max, and --extra-mb together"))
-        }
-        let scale = BudgetWorkerScale(extraMb: extra, maxWorkers: maxW, minWorkers: minW)
-        if let error = scale.refusal() {
-            return .failure(error)
-        }
-        return .success(scale)
-    }
-
     static func resolvedLabel(explicit: String?, command: [String]) -> String {
         if let explicit, !explicit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return explicit
@@ -107,36 +115,18 @@ struct BudgetRun: AsyncParsableCommand {
         return String(joined.prefix(maxDefaultLabelLength - 1)) + "…"
     }
 
-    static func usageError(
-        memoryMb: Int,
-        kind: String,
-        label: String?,
-        workersMin: Int?,
-        workersMax: Int?,
-        extraMb: Int?,
-        command: [String]
-    ) -> WireError? {
+    static func usageError(kind: String, label: String?, command: [String]) -> WireError? {
         guard !command.isEmpty else {
             return WireError(
                 code: .usage,
-                hint: "run: directa budget run --mb <N> -- <command>",
+                hint: "run: directa budget run -- <command>",
                 message: "directa budget run needs a command after `--`; its own options go before it")
-        }
-        let scaleResult = parseScale(workersMin: workersMin, workersMax: workersMax, extraMb: extraMb)
-        let scale: BudgetWorkerScale?
-        switch scaleResult {
-        case .success(let value):
-            scale = value
-        case .failure(let error):
-            return error
         }
         let params = BudgetAcquireParams(
             checkout: "/",
             kind: kind,
             label: resolvedLabel(explicit: label, command: command),
-            memoryMb: memoryMb,
-            pid: 1,
-            scale: scale)
+            pid: 1)
         return params.refusal()
     }
 
@@ -148,36 +138,22 @@ struct BudgetRun: AsyncParsableCommand {
         command: [String],
         kind: String,
         label: String?,
-        memoryMb: Int,
-        priority: BudgetPriority? = nil,
-        scale: BudgetWorkerScale?
+        lane: BudgetLane
     ) -> BudgetAcquireParams {
         BudgetAcquireParams(
             checkout: canonicalProjectPath(checkout),
             holderPid: Int(getpid()),
             kind: kind,
             label: resolvedLabel(explicit: label, command: command),
-            memoryMb: memoryMb,
-            pid: Int(getpid()),
-            priority: priority,
-            scale: scale)
+            lane: lane,
+            pid: Int(getpid()))
     }
 
     func run() async throws {
-        if let error = Self.usageError(
-            memoryMb: memoryMb,
-            kind: kind,
-            label: label,
-            workersMin: workersMin,
-            workersMax: workersMax,
-            extraMb: extraMb,
-            command: command)
-        {
+        if let error = Self.usageError(kind: kind, label: label, command: command) {
             CLIRunner.fail(error, json: global.json)
         }
-        let scale = try Self.parseScale(
-            workersMin: workersMin, workersMax: workersMax, extraMb: extraMb
-        ).get()
+        let lane = laneOptions.lane(example: "directa budget run --idle -- <command>", json: global.json)
         let callerCwd = FileManager.default.currentDirectoryPath
         guard callerCwd.hasPrefix("/") else {
             CLIRunner.fail(GlobalOptions.goneWorkingDirectory, json: global.json)
@@ -185,8 +161,7 @@ struct BudgetRun: AsyncParsableCommand {
         let inherited = ProcessInfo.processInfo.environment
 
         if BudgetPolicy.shouldBypass(environment: inherited) {
-            let env = BudgetPolicy.fallbackEnvironment(inherited: inherited, scale: scale)
-            let status = await BudgetChildRunner.run(command, cwd: callerCwd, environment: env)
+            let status = await BudgetChildRunner.run(command, cwd: callerCwd, environment: inherited)
             Foundation.exit(status)
         }
 
@@ -195,9 +170,7 @@ struct BudgetRun: AsyncParsableCommand {
             command: command,
             kind: kind,
             label: label,
-            memoryMb: memoryMb,
-            priority: priority.wireValue,
-            scale: scale)
+            lane: lane)
 
         let outcome = await Self.acquireWithFallback(
             params: params,
@@ -212,11 +185,7 @@ struct BudgetRun: AsyncParsableCommand {
                     "\(BudgetPolicy.waitLinePrefix) warning: joined ancestor lease (pid \(ancestorPid)) because \(BudgetPolicy.leaseEnvironmentKey) did not reach this process."
                 )
             }
-            let env = BudgetPolicy.leasedEnvironment(
-                inherited: inherited,
-                leaseId: result.leaseId,
-                workers: result.workers,
-                scale: scale)
+            let env = BudgetPolicy.leasedEnvironment(inherited: inherited, leaseId: result.leaseId)
             let status = await BudgetChildRunner.run(command, cwd: callerCwd, environment: env)
             if result.joinedAncestorPid == nil {
                 _ = try? await client.request(
@@ -230,8 +199,7 @@ struct BudgetRun: AsyncParsableCommand {
 
         case .fallback(let reason):
             CLIRunner.note(reason)
-            let env = BudgetPolicy.fallbackEnvironment(inherited: inherited, scale: scale)
-            let status = await BudgetChildRunner.run(command, cwd: callerCwd, environment: env)
+            let status = await BudgetChildRunner.run(command, cwd: callerCwd, environment: inherited)
             Foundation.exit(status)
         }
     }
@@ -369,8 +337,7 @@ struct BudgetHold: AsyncParsableCommand {
 
     @OptionGroup var global: GlobalOptions
 
-    @Option(name: .customLong("mb"), help: "Estimated peak memory in MB (1..1048576).")
-    var memoryMb: Int
+    @OptionGroup var laneOptions: BudgetLaneOptions
 
     @Option(name: .customLong("kind"), help: "Workload kind (e.g. test, typecheck, build).")
     var kind = "run"
@@ -381,111 +348,60 @@ struct BudgetHold: AsyncParsableCommand {
     @Option(name: .customLong("checkout"), help: "Checkout directory for status and wait lines.")
     var checkout: String?
 
-    @Option(name: .customLong("pid"), help: "Owner PID to record on the lease (defaults to this process).")
+    @Option(
+        name: .customLong("pid"),
+        help: "Root process whose memory the lease is charged for (defaults to this command's parent).")
     var ownerPid: Int?
 
-    @Option(
-        name: .customLong("priority"),
-        help: "Scheduling lane: auto (default, fast when --mb fits the small-job cap), fast, or normal."
-    )
-    var priority: BudgetPriorityOption = .auto
+    static func bypassGrant(lane: BudgetLane, inherited: [String: String]) -> BudgetAcquireResult {
+        let leaseId = inherited[BudgetPolicy.leaseEnvironmentKey].flatMap { $0.isEmpty ? nil : $0 } ?? "bypass"
+        return BudgetAcquireResult(lane: lane, leaseId: leaseId)
+    }
 
-    @Option(name: .customLong("workers-min"), help: "Minimum workers when scaling.")
-    var workersMin: Int?
+    static func fallbackGrant(lane: BudgetLane) -> BudgetAcquireResult {
+        BudgetAcquireResult(lane: lane, leaseId: "fallback")
+    }
 
-    @Option(name: .customLong("workers-max"), help: "Maximum workers when scaling.")
-    var workersMax: Int?
-
-    @Option(name: .customLong("extra-mb"), help: "Extra MB per worker above --workers-min.")
-    var extraMb: Int?
-
-    static func usageError(
-        memoryMb: Int,
-        kind: String,
-        label: String,
-        ownerPid: Int?,
-        workersMin: Int?,
-        workersMax: Int?,
-        extraMb: Int?
-    ) -> WireError? {
-        let scaleResult = BudgetRun.parseScale(
-            workersMin: workersMin, workersMax: workersMax, extraMb: extraMb)
-        let scale: BudgetWorkerScale?
-        switch scaleResult {
-        case .success(let value):
-            scale = value
-        case .failure(let error):
-            return error
-        }
+    static func usageError(kind: String, label: String, ownerPid: Int?) -> WireError? {
         let params = BudgetAcquireParams(
             checkout: "/",
             kind: kind,
             label: label,
-            memoryMb: memoryMb,
-            pid: ownerPid ?? 1,
-            scale: scale)
+            pid: ownerPid ?? 1)
         return params.refusal()
     }
 
     static func formatHumanGrant(_ result: BudgetAcquireResult) -> String {
-        var lines = ["\(BudgetPolicy.leaseEnvironmentKey)=\(result.leaseId)"]
-        if let workers = result.workers {
-            lines.append("\(BudgetPolicy.workersEnvironmentKey)=\(workers)")
-        }
-        return lines.joined(separator: "\n")
+        "\(BudgetPolicy.leaseEnvironmentKey)=\(result.leaseId)"
     }
 
-    static func fallbackWorkers(
-        inherited: [String: String], scale: BudgetWorkerScale?
-    ) -> Int? {
-        guard let scale else { return nil }
-        if let raw = inherited[BudgetPolicy.workersEnvironmentKey],
-            let parsed = Int(raw), parsed > 0
-        {
-            return parsed
-        }
-        return scale.minWorkers
-    }
-
-    /** The holder is this process, not the `--pid` owner: the hold ends when
-        this process does, so a lease handed to the next daemon is reclaimed
-        then, while the owner still decides ancestor joins and the pid status
-        shows. */
+    /** The holder is this process, not the root: the hold ends when this
+        process does, so a lease handed to the next daemon is reclaimed then.
+        The root is `--pid`, else the parent (the shell or runner that
+        started the hold, whose tree the work runs in); the root also decides
+        ancestor joins and the pid status shows. */
     static func acquireParams(
         checkout: String,
         kind: String,
         label: String,
-        memoryMb: Int,
+        lane: BudgetLane,
         ownerPid: Int?,
-        priority: BudgetPriority? = nil,
-        scale: BudgetWorkerScale?
+        parentPid: Int = Int(getppid())
     ) -> BudgetAcquireParams {
         BudgetAcquireParams(
             checkout: canonicalProjectPath(checkout),
             holderPid: Int(getpid()),
             kind: kind,
             label: label,
-            memoryMb: memoryMb,
-            pid: ownerPid ?? Int(getpid()),
-            priority: priority,
-            scale: scale)
+            lane: lane,
+            pid: ownerPid ?? parentPid)
     }
 
     func run() async throws {
-        if let error = Self.usageError(
-            memoryMb: memoryMb,
-            kind: kind,
-            label: label,
-            ownerPid: ownerPid,
-            workersMin: workersMin,
-            workersMax: workersMax,
-            extraMb: extraMb)
-        {
+        if let error = Self.usageError(kind: kind, label: label, ownerPid: ownerPid) {
             CLIRunner.fail(error, json: global.json)
         }
-        let scale = try BudgetRun.parseScale(
-            workersMin: workersMin, workersMax: workersMax, extraMb: extraMb
-        ).get()
+        let lane = laneOptions.lane(example: "directa budget hold --idle", json: global.json)
         let callerCwd = FileManager.default.currentDirectoryPath
         guard callerCwd.hasPrefix("/") else {
             CLIRunner.fail(GlobalOptions.goneWorkingDirectory, json: global.json)
@@ -493,16 +409,7 @@ struct BudgetHold: AsyncParsableCommand {
         let inherited = ProcessInfo.processInfo.environment
 
         if BudgetPolicy.shouldBypass(environment: inherited) {
-            let leaseId =
-                inherited[BudgetPolicy.leaseEnvironmentKey].flatMap { $0.isEmpty ? nil : $0 }
-                ?? "bypass"
-            let synthetic = BudgetAcquireResult(
-                backfill: false,
-                budgetMb: 0,
-                leaseId: leaseId,
-                memoryMb: 0,
-                workers: Self.fallbackWorkers(inherited: inherited, scale: scale))
-            Self.emitGrant(synthetic, json: global.json)
+            Self.emitGrant(Self.bypassGrant(lane: lane, inherited: inherited), json: global.json)
             await BudgetHoldWaiter.waitUntilReleased()
             return
         }
@@ -511,10 +418,8 @@ struct BudgetHold: AsyncParsableCommand {
             checkout: checkout ?? callerCwd,
             kind: kind,
             label: label,
-            memoryMb: memoryMb,
-            ownerPid: ownerPid,
-            priority: priority.wireValue,
-            scale: scale)
+            lane: lane,
+            ownerPid: ownerPid)
 
         let outcome = await BudgetRun.acquireWithFallback(
             params: params,
@@ -523,14 +428,11 @@ struct BudgetHold: AsyncParsableCommand {
             note: { CLIRunner.note($0) })
 
         switch outcome {
-        case .leased(let client, var result):
+        case .leased(let client, let result):
             if let ancestorPid = result.joinedAncestorPid {
                 CLIRunner.note(
                     "\(BudgetPolicy.waitLinePrefix) warning: joined ancestor lease (pid \(ancestorPid)) because \(BudgetPolicy.leaseEnvironmentKey) did not reach this process."
                 )
-                if result.workers == nil {
-                    result.workers = Self.fallbackWorkers(inherited: inherited, scale: scale)
-                }
             }
             Self.emitGrant(result, json: global.json)
             await BudgetHoldWaiter.waitUntilReleased()
@@ -545,13 +447,7 @@ struct BudgetHold: AsyncParsableCommand {
 
         case .fallback(let reason):
             CLIRunner.note(reason)
-            let synthetic = BudgetAcquireResult(
-                backfill: false,
-                budgetMb: 0,
-                leaseId: "fallback",
-                memoryMb: 0,
-                workers: Self.fallbackWorkers(inherited: inherited, scale: scale))
-            Self.emitGrant(synthetic, json: global.json)
+            Self.emitGrant(Self.fallbackGrant(lane: lane), json: global.json)
             await BudgetHoldWaiter.waitUntilReleased()
         }
     }
@@ -643,7 +539,7 @@ struct BudgetSet: AsyncParsableCommand {
 
     @OptionGroup var global: GlobalOptions
 
-    @Option(name: .customLong("percent"), help: "Usable RAM and CPU share (10..95).")
+    @Option(name: .customLong("percent"), help: "Share of this Mac's RAM that directa-run work may use (10..95).")
     var percent: Int?
 
     @Flag(name: .customLong("reset"), help: "Reset to the default 75%.")
@@ -662,7 +558,7 @@ struct BudgetSet: AsyncParsableCommand {
                 hint: "run: directa budget set --percent 75",
                 message: "pass --percent <10-95> or --reset")
         }
-        return BudgetConfigureParams(usablePercent: reset ? nil : percent).refusal()
+        return BudgetConfigureParams(sharePercent: reset ? nil : percent).refusal()
     }
 
     func run() async throws {
@@ -675,7 +571,7 @@ struct BudgetSet: AsyncParsableCommand {
             do {
                 return try await client.request(
                     .budgetConfigure,
-                    params: BudgetConfigureParams(usablePercent: target),
+                    params: BudgetConfigureParams(sharePercent: target),
                     expecting: BudgetStatusResult.self)
             } catch let error as WireError where error.isUnknownMethod(.budgetConfigure) {
                 throw BudgetCommandErrors.daemonTooOld
