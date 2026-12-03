@@ -5,19 +5,13 @@ import Testing
 
 @testable import DirectaDaemonCore
 
-/** The daemon's input-validation and trust boundary at the wire: a spec entering
-    through `register` is validated the same as one from the file, `writeConfig`
-    cannot drop a devservers.json at a path directa does not track, and an explicit
-    start records the trust that boot restore later requires. */
+let fixedStartDate = Date(timeIntervalSince1970: 1_752_868_000)
+
 @Suite(.serialized, .temporaryTree) struct TrustAndInputValidationTests {
     private func makeEnv() throws -> RouterEnv {
         try makeRouterEnv(named: "trust")
     }
 
-    /** A non-finite or astronomically large timeout arriving over the wire is
-        clamped before it reaches `Duration.seconds`, which traps on such a value.
-        The clamp keeps a crafted `ensure`/`wait`/lock request from taking the
-        daemon down (and respawning it under KeepAlive). */
     @Test func wireTimeoutIsClampedBeforeDurationConversion() {
         #expect(ServerSupervisor.boundedTimeoutSeconds(.infinity) == 86_400)
         #expect(ServerSupervisor.boundedTimeoutSeconds(-.infinity) == 86_400)
@@ -46,10 +40,6 @@ import Testing
         #expect(await registry.spec(project: env.project, name: "web") == nil)
     }
 
-    /** A name the asked project lacks is looked for in the other registered
-        projects whose directory still exists: none, one, or several define it,
-        through the arm that resolves a server (start) and the one that checks
-        a restart's names. The name is never resolved into another project. */
     @Test func aNotFoundNamesTheOtherRegisteredProjectsThatDefineTheName() async throws {
         let env = try makeEnv()
         let base = URL(fileURLWithPath: env.project).deletingLastPathComponent()
@@ -114,8 +104,6 @@ import Testing
         #expect(await registry.spec(project: env.project, name: "web") != nil)
     }
 
-    /** A conflicting or negative logs query is refused `usage` at the wire,
-        before any server is resolved or any file read. */
     @Test func logsQueryRefusesConflictingParamsBeforeResolvingTheServer() async throws {
         let env = try makeEnv()
         let router = Router(
@@ -134,10 +122,6 @@ import Testing
         }
     }
 
-    /** A negative events tail is refused `usage` at the wire, the way a logs
-        query's is, scoped or machine-wide, rather than reaching the store,
-        where trimming by a negative count traps and takes the daemon down. A
-        tail of zero is a real request for no events. */
     @Test func eventsQueryRefusesANegativeTail() async throws {
         let env = try makeEnv()
         let router = Router(
@@ -157,8 +141,6 @@ import Testing
         #expect((try? zero.get())?.events == [])
     }
 
-    /** The router hands every new field to the engine and every new answer
-        back: the cursor, per-stream totals, and truncated text. */
     @Test func logsQueryPassesTheCursorTrimAndTruncationThrough() async throws {
         let env = try makeEnv()
         let router = Router(
@@ -171,7 +153,7 @@ import Testing
         let log = env.paths.structuredLogFile(project: canonicalProjectPath(env.project), server: "web")
         try FileManager.default.createDirectory(
             at: log.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let at = Date(timeIntervalSince1970: 1_752_868_000)
+        let at = fixedStartDate
         let records = [
             LogRecord(at: at, stream: .sys, text: "started pid=7"),
             LogRecord(at: at, stream: .out, text: "listening on 3000"),
@@ -225,8 +207,6 @@ import Testing
     @Test func writeConfigCreatesForAKnownProject() async throws {
         let env = try makeEnv()
         let registry = Registry(paths: env.paths)
-        /** A registered server makes the project known, so the editor's
-            create-on-first-save flow is allowed. */
         try await registry.register(
             project: env.project, spec: ServerSpec(command: ["bun", "dev"], name: "web"))
         let router = Router(launcher: SubprocessLauncher(), paths: env.paths, registry: registry)
@@ -243,8 +223,6 @@ import Testing
                 atPath: URL(fileURLWithPath: env.project).appending(path: "devservers.json").path))
     }
 
-    /** No command resolves a stale-baseline save, so the refusal carries no hint
-        and the remedy reads in the message. */
     @Test func writeConfigRefusesAStaleBaselineWithTheRemedyInTheMessage() async throws {
         let env = try makeEnv()
         let registry = Registry(paths: env.paths)
@@ -287,8 +265,6 @@ import Testing
             ServerTargetParams(name: "web", project: env.project),
             ServerResult.self)
         #expect((try? outcome.get()) != nil)
-        /** The explicit start IS the approval: trust is now recorded, which is
-            what lets boot restore bring this server back next time. */
         #expect(await registry.isTrusted(project: env.project) == true)
         _ = try await router.call(
             .serverStop, ServerTargetParams(name: "web", project: env.project), ServerResult.self)

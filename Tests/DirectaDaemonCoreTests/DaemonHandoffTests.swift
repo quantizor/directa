@@ -6,16 +6,7 @@ import os
 
 @testable import DirectaDaemonCore
 
-/** Under the background agent a daemon restart or upgrade hands the servers to
-    the next daemon: the old one exits without stopping anything, and the next
-    adopts the still-running launchd child jobs the way it adopts a jetsam
-    survivor. This suite holds the daemon-side half (`daemon.shutdown` with
-    `handoff`), the SIGTERM that follows it, and the CLI-side order of a
-    restart. */
 @Suite(.serialized, .temporaryTree) struct DaemonHandoffTests {
-    /** What a test's stand-in for the process exit saw, plus an optional side
-        effect (the real exit is `DaemonTelemetry.exit`, which would end the
-        test run). */
     private final class ExitRecorder: Sendable {
         private let onExit: @Sendable (String) -> Void
         private let seen = OSAllocatedUnfairLock(initialState: [String]())
@@ -58,7 +49,6 @@ import os
         AgentJobs(bootOut: { _ in }, listChildJobs: { .listed(jobs) })
     }
 
-    /** A router with `web` running, and the pid it runs as. */
     private func startedRouter(
         agentMode: Bool, env: RouterEnv, exits: ExitRecorder, offset: Int
     ) async throws -> (router: Router, pid: pid_t, registry: Registry) {
@@ -76,8 +66,6 @@ import os
         return (router, pid_t(try #require(started.server.pid)), registry)
     }
 
-    /** Ends the server and waits for every router's supervisor to record it,
-        so no write lands in the test's tree after the test returns. */
     private func finish(pid: pid_t, routers: [Router], project: String) async throws {
         kill(pid, SIGKILL)
         for router in routers {
@@ -101,9 +89,6 @@ import os
         FileManager.default.fileExists(atPath: env.paths.stoppedIntentFile.path)
     }
 
-    /** The agent-mode handoff: nothing stops, nothing is recorded as a stop, the
-        restore intent and the stop marker are untouched, and the row the next
-        daemon reads names the live pid. */
     @Test func aHandoffExitLeavesTheServerRunningAndItsRowAdoptable() async throws {
         let env = try makeRouterEnv(named: "handoff")
         let exits = ExitRecorder()
@@ -120,8 +105,6 @@ import os
         #expect(try await eventKinds(router, env.project).filter { $0.kind == .stopped }.isEmpty)
         #expect(!stoppedIntentExists(env))
         let after = try #require(await registry.persistedState(serverID: id))
-        /** The row keeps the phase the spawn recorded; a promotion to
-            `running` is not persisted, and recovery reads either as live. */
         #expect(after.phase == .starting || after.phase == .running)
         #expect(after.pid == Int(pid))
         #expect(after.resumeOnBoot == true)
@@ -131,9 +114,6 @@ import os
         try await finish(pid: pid, routers: [router], project: env.project)
     }
 
-    /** The whole handoff: the next daemon reads the rows the first one left,
-        finds the job still listed, and attaches to the same pid without
-        spawning or recording a crash. */
     @Test func theNextDaemonAdoptsWhatAHandoffLeftRunning() async throws {
         let env = try makeRouterEnv(named: "handoff-adopt")
         let exits = ExitRecorder()
@@ -175,8 +155,6 @@ import os
         env.paths.spoolOutFile(project: canonicalProjectPath(env.project), server: "web")
     }
 
-    /** What the child prints: appended through a descriptor of its own, the
-        way launchd's O_APPEND open of the spool writes. */
     private func childPrints(_ text: String, to spool: URL) throws {
         let handle = try FileHandle(forWritingTo: spool)
         defer { try? handle.close() }
@@ -184,18 +162,12 @@ import os
         try handle.write(contentsOf: Data(text.utf8))
     }
 
-    /** The server's `out` lines in the structured log, as the router answers
-        them. The fixture's own output is left out: its listening line, and
-        its heartbeats (its stdout is a file, so they arrive in blocks or not
-        at all). */
     private func outLines(_ router: Router, _ env: RouterEnv) async throws -> [String] {
         try await router.call(
             .logsQuery, LogsQueryParams(name: "web", project: env.project, streams: [.out]), LogsQueryResult.self
         ).lines.map(\.text).filter { !$0.hasPrefix("heartbeat") && !$0.hasPrefix("listening on") }
     }
 
-    /** A second daemon over the first's files, adopting `pid`; returns once
-        the adoption shows in the next daemon's status. */
     private func adoptingRouter(
         pid: pid_t, env: RouterEnv, gate: AdoptGate, registry: Registry
     ) async throws -> Router {
@@ -215,12 +187,6 @@ import os
         return next
     }
 
-    /** Output the child wrote while no daemon tailed its spool (the bounce)
-        reaches the structured log once. The first daemon logs up to the
-        handoff, the child then finishes a torn line and writes two more, and
-        the adopting daemon logs all of it plus what comes after, with no
-        line repeated or dropped. The recorded positions serve that one
-        adoption: the adopting daemon clears them. */
     @Test func linesWrittenDuringTheBounceReachTheAdoptingDaemonsLogOnce() async throws {
         let env = try makeRouterEnv(named: "handoff-logs")
         let exits = ExitRecorder()
@@ -257,9 +223,6 @@ import os
         try await finish(pid: pid, routers: [first, next], project: env.project)
     }
 
-    /** A spool replaced during the bounce is a different file from the one
-        the positions describe, so the adopting daemon starts at its end and
-        logs only what is written after. */
     @Test func aSpoolReplacedDuringTheBounceStartsAtItsEnd() async throws {
         let env = try makeRouterEnv(named: "handoff-replaced")
         let exits = ExitRecorder()
@@ -281,9 +244,6 @@ import os
         defer { gate.signal(.exitedStatusUnknown) }
         let next = try await adoptingRouter(
             pid: pid, env: env, gate: gate, registry: Registry(paths: env.paths))
-        /** The adopting tailer seeds at the end of the file on its first
-            drain, which can land after a single write, so the child keeps
-            writing markers until one is logged. */
         let sawMarker = try await eventually(within: .seconds(10), every: .milliseconds(50)) {
             try childPrints("marker\n", to: spool)
             return try await outLines(next, env).contains("marker")
@@ -296,8 +256,6 @@ import os
         try await finish(pid: pid, routers: [first, next], project: env.project)
     }
 
-    /** Positions recorded for an adoption that never happened do not outlive
-        the run: a fresh start clears them. */
     @Test func aFreshStartClearsTheRecordedPositions() async throws {
         let env = try makeRouterEnv(named: "handoff-fresh")
         let exits = ExitRecorder()
@@ -323,10 +281,6 @@ import os
         try await finish(pid: freshPid, routers: [second], project: env.project)
     }
 
-    /** Anything but an agent-mode handoff is a drain: a plain shutdown from
-        `daemon stop`, uninstall, and a client that predates the field, a
-        handoff that names false, and a handoff asked of a daemon that is not
-        the agent (only launchd child jobs can be adopted). */
     @Test(arguments: [
         (agentMode: true, handoff: Bool?.none),
         (agentMode: true, handoff: false),
@@ -356,7 +310,6 @@ import os
         #expect(row.resumeOnBoot == true)
     }
 
-    /** A client that predates the field sends `{}`, which is a drain. */
     @Test func aShutdownWithEmptyParamsDrains() async throws {
         let env = try makeRouterEnv(named: "handoff-legacy")
         let exits = ExitRecorder()
@@ -371,9 +324,6 @@ import os
         #expect(stoppedIntentExists(env))
     }
 
-    /** The bounce that follows a handoff sends the old daemon SIGTERM
-        (`kickstart -k`), whose handler drains. Once the handoff began the
-        drain must not run, or the servers it handed on die anyway. */
     @Test func aSigtermAfterAHandoffDoesNotDrain() async throws {
         let env = try makeRouterEnv(named: "handoff-sigterm")
         let exits = ExitRecorder()
@@ -391,7 +341,6 @@ import os
         try await finish(pid: pid, routers: [router], project: env.project)
     }
 
-    /** Without a handoff SIGTERM keeps draining (logout, machine shutdown). */
     @Test func aSigtermWithoutAHandoffStillDrains() async throws {
         let env = try makeRouterEnv(named: "handoff-sigterm-drain")
         let exits = ExitRecorder()
@@ -406,10 +355,6 @@ import os
         #expect(stopped.map(\.detail) == ["daemon shutting down: SIGTERM"])
     }
 
-    /** The order of a restart against a real socket: the old daemon is asked to
-        hand off and has exited before launchd is asked to restart the job, its
-        server is still running when launchd does, the stop marker is gone
-        afterward, and the next daemon holds the same pid. */
     @Test func restartHandsOffBeforeItBouncesTheJob() async throws {
         let env = try makeRouterEnv(named: "handoff-restart")
         try FileManager.default.createDirectory(at: env.paths.dataDir, withIntermediateDirectories: true)
@@ -417,8 +362,6 @@ import os
         let journal = OSAllocatedUnfairLock(initialState: [String]())
         let exits = ExitRecorder(onExit: { reason in
             journal.withLock { $0.append("exit: \(reason)") }
-            /** The socket going away is what the CLI reads as the daemon
-                having exited. */
             unlink(socketPath)
         })
         let (first, pid, _) = try await startedRouter(
@@ -478,11 +421,6 @@ import os
         try await finish(pid: pid, routers: [first, next], project: env.project)
     }
 
-    /** Every way a daemon exits seals the machine budget before its clients'
-        sockets close: a handoff and a drain before the shutdown answer goes
-        out, SIGTERM before its drain. The leases file then still holds the
-        lease the client held, and the next daemon restores it while its
-        holder lives. */
     @Test(arguments: ["handoff", "drain", "sigterm"])
     func aDaemonExitKeepsTheBudgetLeasesForTheNextDaemon(exit: String) async throws {
         let env = try makeRouterEnv(named: "handoff-budget-\(exit)")
@@ -542,9 +480,14 @@ import os
             registry: Registry(paths: env.paths))
         await next.recoverAtStartup()
         let restored = try await next.call(.budgetStatus, WireEmpty(), BudgetStatusResult.self).leases
-        #expect(restored.map(\.leaseId) == held.map(\.leaseId))
-        #expect(restored.map(\.label) == held.map(\.label))
-        #expect(restored.map(\.pid) == held.map(\.pid))
+        let comparable = zip(restored, held).map { restoredInfo, heldInfo in
+            var info = restoredInfo
+            info.peakMb = heldInfo.peakMb
+            info.startedAt = heldInfo.startedAt
+            return info
+        }
+        #expect(restored.count == held.count)
+        #expect(comparable == held)
         #expect(restored.map(\.warming) == [true])
 
         await next.drainAll()
@@ -553,9 +496,6 @@ import os
         holderEnded = true
     }
 
-    /** A shutdown that lands while boot restore is still running seals the
-        budget before restore reaches it, so restore never rewrites the file
-        the next daemon reads. */
     @Test func aShutdownBeforeBudgetRestoreLeavesTheLeasesFileUnwritten() async throws {
         let env = try makeRouterEnv(named: "handoff-budget-early")
         try FileManager.default.createDirectory(at: env.paths.dataDir, withIntermediateDirectories: true)
@@ -565,7 +505,7 @@ import os
             lease: PersistedLeaseDetails(
                 checkout: env.project, kind: "test", label: "unrestored",
                 leaseId: "unrestored", pid: Int(exited.pid),
-                startedAt: Date(timeIntervalSince1970: 1_752_868_000)))
+                startedAt: fixedStartDate))
         try AtomicFile.write(
             JSONCoding.fileEncoder().encode(BudgetLeasesFile(leases: [unrestorable])),
             to: env.paths.budgetLeasesFile)

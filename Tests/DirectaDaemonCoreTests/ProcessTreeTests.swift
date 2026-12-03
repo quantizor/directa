@@ -25,6 +25,14 @@ import Testing
         #expect(ProcessTree.isAlive(mine))
     }
 
+    @Test func ancestorsStartAtTheParentAndStopAtLaunchdOrTheDepthBound() {
+        let selfPid = getpid()
+
+        #expect(ProcessTree.ancestorPids(of: selfPid).first == getppid())
+        #expect(ProcessTree.ancestorPids(of: 1).isEmpty)
+        #expect(ProcessTree.ancestorPids(of: selfPid, maxDepth: 1) == [getppid()])
+    }
+
     private static func rows(_ pairs: [(parent: pid_t, pid: pid_t)]) -> [ProcessTree.TableRow] {
         pairs.map { ProcessTree.TableRow(parent: $0.parent, pid: $0.pid, startMicroseconds: 0, startSeconds: 0) }
     }

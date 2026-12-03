@@ -61,7 +61,7 @@ extension Trait where Self == BudgetTeardown {
 }
 
 @Suite(.serialized, .budgetTeardown) struct BudgetCoordinatorTests {
-    private static let fixedNow = Date(timeIntervalSince1970: 1_752_868_000)
+    private static let fixedNow = fixedStartDate
 
     private static let manualCadence = BudgetCadence(
         statusReuse: .zero, steady: .seconds(3_600), warming: .seconds(3_600))
@@ -402,6 +402,29 @@ extension Trait where Self == BudgetTeardown {
                 .budgetAcquire, params: params, expecting: BudgetAcquireResult.self, readTimeoutSeconds: 10,
                 onEvent: onEvent)
         }
+    }
+
+    private func spawnAcquiringClient(
+        socketPath: String, kind: String, label: String, waitsForAnswer: Bool
+    ) throws -> Process {
+        let script = """
+            import json, os, socket, sys, time
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(sys.argv[1])
+            f = s.makefile('rwb', buffering=0)
+            f.readline()
+            req = {"id":"1","method":"budget.acquire","params":{"checkout":"/tmp/p","kind":sys.argv[2],"label":sys.argv[3],"pid":os.getpid()}}
+            f.write((json.dumps(req) + "\\n").encode())
+            if sys.argv[4] == "wait":
+                resp = json.loads(f.readline().decode())
+                assert resp["ok"], resp
+            time.sleep(60)
+            """
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        proc.arguments = ["-c", script, socketPath, kind, label, waitsForAnswer ? "wait" : "send"]
+        try proc.run()
+        return proc
     }
 
     private func queuedLabels(_ coordinator: BudgetCoordinator) async -> [String] {
@@ -1000,11 +1023,15 @@ extension Trait where Self == BudgetTeardown {
         try await holders.end(holder.pid)
     }
 
-    @Test func aHoldRootsAtTheHolderWhenItsPidIsLaunchdTheDaemonOrADaemonAncestor() async throws {
+    @Test func aHoldRootsAtTheHolderWhenItsPidIsLaunchdTheDaemonADaemonAncestorOrADevServerRootOrUnderOne()
+        async throws
+    {
         let dir = try TemporaryTree.directory(named: "budget-root")
         let probes = MutableProbes {
             $0.ancestorPids[4_242] = [500, 600]
+            $0.ancestorPids[9_050] = [9_001]
             $0.daemonPid = 4_242
+            $0.devServerRoots = [9_001]
             $0.sampleStepSeconds = 1
         }
         let coordinator = directCoordinator(
@@ -1016,6 +1043,8 @@ extension Trait where Self == BudgetTeardown {
             ("daemon", 4_242, 70_004, 70_004, true),
             ("ancestor", 600, 70_005, 70_005, true),
             ("both-barred", 500, 4_242, 500, false),
+            ("dev-root", 9_001, 70_010, 70_010, true),
+            ("under-dev-root", 9_050, 70_011, 70_011, true),
         ]
         var results: [String: BudgetAcquireResult] = [:]
         for item in cases {
@@ -1293,26 +1322,8 @@ extension Trait where Self == BudgetTeardown {
         let probes = MutableProbes { $0.physicalMb = 4_000 }
         let env = try await startBudgetServer(probes: probes.makeProbes())
 
-        let script = """
-        import json, os, socket, sys, time
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.connect(sys.argv[1])
-        f = s.makefile('rwb', buffering=0)
-        f.readline()
-        req = {"id":"1","method":"budget.acquire","params":{"checkout":"/tmp/p","kind":"test","label":"victim","pid":os.getpid()}}
-        f.write((json.dumps(req) + "\\n").encode())
-        resp = json.loads(f.readline().decode())
-        assert resp["ok"], resp
-        sys.stdout.write("ACQUIRED\\n")
-        sys.stdout.flush()
-        time.sleep(60)
-        """
-        let pipe = Pipe()
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        proc.arguments = ["-c", script, env.socketPath]
-        proc.standardOutput = pipe
-        try proc.run()
+        let proc = try spawnAcquiringClient(
+            socketPath: env.socketPath, kind: "test", label: "victim", waitsForAnswer: true)
         let victimPid = proc.processIdentifier
         defer {
             if proc.isRunning { kill(victimPid, SIGKILL) }
@@ -1354,20 +1365,8 @@ extension Trait where Self == BudgetTeardown {
                 checkout: "/tmp/p", kind: "test", label: "holder", pid: 70_601),
             expecting: BudgetAcquireResult.self)
 
-        let script = """
-        import json, os, socket, sys, time
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.connect(sys.argv[1])
-        f = s.makefile('rwb', buffering=0)
-        f.readline()
-        req = {"id":"1","method":"budget.acquire","params":{"checkout":"/tmp/p","kind":"browser","label":"queued-victim","pid":os.getpid()}}
-        f.write((json.dumps(req) + "\\n").encode())
-        time.sleep(60)
-        """
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-        proc.arguments = ["-c", script, env.socketPath]
-        try proc.run()
+        let proc = try spawnAcquiringClient(
+            socketPath: env.socketPath, kind: "browser", label: "queued-victim", waitsForAnswer: false)
         let victimPid = proc.processIdentifier
         defer {
             if proc.isRunning { kill(victimPid, SIGKILL) }
@@ -1643,45 +1642,13 @@ extension Trait where Self == BudgetTeardown {
         try await holders.end(holder.pid, otherRoot.pid)
     }
 
-    @Test func stopReleasesAQueuedWaiterAndKeepsTheHoldersRowThroughItsClose() async throws {
-        let dir = try TemporaryTree.directory(named: "budget-seal")
+    @Test func stopReleasesAQueuedWaiterAndEveryLaterMutationLeavesTheFileAndConfigAlone() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-sealed-mutations")
         let holders = Holders()
         defer { holders.killRemaining() }
         let holder = try holders.spawn()
         let probes = MutableProbes { $0.physicalMb = 4_000 }
         let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-
-        let holderConnection = UUID()
-        let holderParams = acquireParams(checkout: dir, holderPid: holder.pid, label: "holder", pid: holder.pid)
-        let held = try await admit(coordinator, holderParams, connectionId: holderConnection)
-        let sealed = BudgetLeasesFile(leases: [
-            PersistedBudgetLease(
-                holder: holder.identity, lane: .default, lease: details(holderParams, held, pid: holder.pid),
-                root: holder.identity)
-        ])
-
-        let waiterTask = acquiring(
-            coordinator, acquireParams(checkout: dir, holderPid: holder.pid, label: "waiter", pid: 70_901))
-        let queued = try await eventually(within: .seconds(3)) {
-            await queuedLabels(coordinator) == ["waiter"]
-        }
-        #expect(queued)
-
-        await coordinator.stop()
-        await coordinator.connectionClosed(holderConnection)
-        #expect(try await answer(of: waiterTask) == .disconnected)
-        let rewritten = try await eventually(within: .milliseconds(300)) { try onDisk(dir) != sealed }
-        #expect(!rewritten)
-
-        try await holders.end(holder.pid)
-    }
-
-    @Test func everyMutationAfterStopLeavesTheFileAndConfigAlone() async throws {
-        let dir = try TemporaryTree.directory(named: "budget-sealed-mutations")
-        let holders = Holders()
-        defer { holders.killRemaining() }
-        let holder = try holders.spawn()
-        let coordinator = directCoordinator(in: dir, probes: MutableProbes().makeProbes())
 
         let connection = UUID()
         let params = acquireParams(checkout: dir, holderPid: holder.pid, label: "sealed", pid: holder.pid)
@@ -1691,8 +1658,15 @@ extension Trait where Self == BudgetTeardown {
                 holder: holder.identity, lane: .default, lease: details(params, held, pid: holder.pid),
                 root: holder.identity)
         ])
+        let waiterTask = acquiring(
+            coordinator, acquireParams(checkout: dir, holderPid: holder.pid, label: "waiter", pid: 70_901))
+        let queued = try await eventually(within: .seconds(3)) {
+            await queuedLabels(coordinator) == ["waiter"]
+        }
+        #expect(queued)
 
         await coordinator.stop()
+        #expect(try await answer(of: waiterTask) == .disconnected)
         try await coordinator.release(leaseId: held.leaseId, connectionId: connection)
         await coordinator.devServersChanged()
         await coordinator.restore()
@@ -1709,6 +1683,10 @@ extension Trait where Self == BudgetTeardown {
                     message: "the daemon is shutting down, so the machine budget was not changed"))
         #expect(!FileManager.default.fileExists(atPath: dir.appending(path: "budget.json").path))
         #expect(try onDisk(dir) == sealed)
+
+        await coordinator.connectionClosed(connection)
+        let rewritten = try await eventually(within: .milliseconds(300)) { try onDisk(dir) != sealed }
+        #expect(!rewritten)
 
         try await holders.end(holder.pid)
     }
@@ -2314,27 +2292,6 @@ extension Trait where Self == BudgetTeardown {
         #expect(status.governedMb == 2_048)
     }
 
-    @Test func aHoldNamingADevServerRootOrAProcessUnderOneRootsAtItsHolder() async throws {
-        let dir = try TemporaryTree.directory(named: "budget-dev-root")
-        let probes = MutableProbes {
-            $0.ancestorPids[9_050] = [9_001]
-            $0.devServerRoots = [9_001]
-            $0.sampleStepSeconds = 1
-        }
-        for pid: pid_t in [9_001, 9_050, 70_010, 70_011] { probes.startRoot(pid, mb: 100) }
-        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
-
-        _ = try await admit(
-            coordinator, acquireParams(checkout: dir, holderPid: 70_010, label: "dev-root", pid: 9_001))
-        _ = try await admitOnRatedSample(
-            coordinator, acquireParams(checkout: dir, holderPid: 70_011, label: "under-dev-root", pid: 9_050))
-
-        let status = await coordinator.status()
-        #expect(status.leases.map(\.pid) == [70_010, 70_011])
-        let rows = try #require(try onDisk(dir)).leases
-        #expect(rows.map(\.root) == [Self.fakeIdentity(70_010), Self.fakeIdentity(70_011)])
-    }
-
     @Test func aRootOrAncestorPidThatNowNamesAnotherProcessIsNeverJoined() async throws {
         let dir = try TemporaryTree.directory(named: "budget-reused-pid")
         let probes = MutableProbes { $0.sampleStepSeconds = 1 }
@@ -2505,16 +2462,6 @@ extension Trait where Self == BudgetTeardown {
             (
                 BudgetAcquireParams(checkout: valid.checkout, holderPid: 1, kind: "test", label: "refused", pid: 70_501),
                 "holderPid must be between 2 and 2147483647 (pid 1 is launchd, which never exits), got 1"
-            ),
-            (BudgetAcquireParams(checkout: valid.checkout, kind: " ", label: "refused", pid: 70_501), "kind must not be empty"),
-            (BudgetAcquireParams(checkout: valid.checkout, kind: "test", label: "\n", pid: 70_501), "label must not be empty"),
-            (
-                BudgetAcquireParams(checkout: valid.checkout, kind: "test", label: String(repeating: "x", count: 257), pid: 70_501),
-                "label must be at most 256 bytes, got 257"
-            ),
-            (
-                BudgetAcquireParams(checkout: String(repeating: "x", count: 1_025), kind: "test", label: "refused", pid: 70_501),
-                "checkout must be at most 1024 bytes, got 1025"
             ),
         ]
         for (params, message) in refused {

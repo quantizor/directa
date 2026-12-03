@@ -1665,7 +1665,7 @@ private func logTexts(router: Router, project: String, name: String) async throw
         let liveIdentity = try #require(ProcessTree.identity(of: livePid))
         let deadProcess = try await TestProcess.run("/usr/bin/true", [])
         let deadPid = deadProcess.pid
-        let startedAt = Date(timeIntervalSince1970: 1_752_868_000)
+        let startedAt = fixedStartDate
 
         let live = PersistedBudgetLease(
             holder: liveIdentity,
@@ -1699,14 +1699,13 @@ private func logTexts(router: Router, project: String, name: String) async throw
 
         let status = try await router.call(.budgetStatus, WireEmpty(), BudgetStatusResult.self)
         let restored = try #require(status.leases.first)
-        #expect(status.leases.count == 1)
-        #expect(restored.leaseId == "recover-live")
-        #expect(restored.lane == .fast)
-        #expect(restored.label == "live-budget")
-        #expect(restored.checkout == env.projectPath)
-        #expect(restored.pid == Int(livePid))
-        #expect(restored.startedAt == startedAt)
-        #expect(restored.warming)
+        #expect(
+            status.leases == [
+                BudgetLeaseInfo(
+                    chargeMb: BudgetPolicy.tuning(for: .fast).placeholderMb, checkout: env.projectPath,
+                    kind: "test", label: "live-budget", lane: .fast, leaseId: "recover-live",
+                    peakMb: restored.peakMb, pid: Int(livePid), startedAt: startedAt, warming: true)
+            ])
         #expect(
             try AtomicFile.load(BudgetLeasesFile.self, from: env.paths.budgetLeasesFile)
                 == BudgetLeasesFile(leases: [live]))

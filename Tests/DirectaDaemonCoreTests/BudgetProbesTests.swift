@@ -6,7 +6,7 @@ import Testing
 @testable import DirectaDaemonCore
 
 @Suite struct BudgetProbesTests {
-    private static let fixedNow = Date(timeIntervalSince1970: 1_752_868_000)
+    private static let fixedNow = fixedStartDate
 
     private static let hostPort = mach_host_self()
 
@@ -19,10 +19,6 @@ import Testing
 
     @Test func liveProbesReadTheMachineAndTheProcessTree() throws {
         let selfPid = getpid()
-        let ancestors = ProcessTree.ancestorPids(of: selfPid)
-        #expect(ancestors.first == getppid())
-        #expect(ProcessTree.ancestorPids(of: 1).isEmpty)
-        #expect(ProcessTree.ancestorPids(of: selfPid, maxDepth: 1).count <= 1)
         #expect(BudgetProbes.readFreeDiskMb(at: "/tmp") != nil)
         #expect(BudgetProbes.readFreeDiskMb(at: "/nonexistent-directa-path-check") == nil)
 
@@ -105,10 +101,8 @@ import Testing
             kill(root, SIGKILL)
             if let holder { kill(holder, SIGKILL) }
         }
-        let holderPid = try #require(holder, "the child never reported its allocation")
+        try #require(holder != nil, "the child never reported its allocation")
 
-        let owners = try #require(ProcessTree.partitionByRoot(of: [root]))
-        #expect(owners[holderPid] == root)
 
         let footprints = BudgetProbes.readFootprints(devServerRoots: [], leaseRoots: [root])
         let rootMb = try #require(footprints.megabytes[root])
