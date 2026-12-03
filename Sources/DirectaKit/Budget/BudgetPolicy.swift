@@ -1,14 +1,10 @@
 import Foundation
 
-/** Persisted machine budget configuration in `<dataDir>/budget.json`. Optional
-    fields keep older or empty files parsing cleanly; an older file's
-    `usablePercent` key reads as `sharePercent`. */
 public struct BudgetConfigFile: Codable, Equatable, Sendable {
     public var sharePercent: Int?
 
     private enum CodingKeys: String, CodingKey {
         case sharePercent
-        case usablePercent
     }
 
     public init(sharePercent: Int? = nil) {
@@ -16,10 +12,7 @@ public struct BudgetConfigFile: Codable, Equatable, Sendable {
     }
 
     public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        sharePercent =
-            try container.decodeIfPresent(Int.self, forKey: .sharePercent)
-            ?? container.decodeIfPresent(Int.self, forKey: .usablePercent)
+        sharePercent = try BudgetPolicy.decodedSharePercent(from: decoder)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -28,7 +21,6 @@ public struct BudgetConfigFile: Codable, Equatable, Sendable {
     }
 }
 
-/** What a lane costs and how long it warms up. */
 public struct BudgetLaneTuning: Equatable, Sendable {
     public var placeholderMb: Int
     public var warmupCapSeconds: TimeInterval
@@ -41,24 +33,30 @@ public struct BudgetLaneTuning: Equatable, Sendable {
     }
 }
 
-/** Cumulative `HOST_CPU_LOAD_INFO` tick counters. */
 public struct BudgetCpuTicks: Equatable, Sendable {
-    public var idle: UInt64
-    public var nice: UInt64
-    public var system: UInt64
-    public var user: UInt64
+    public var idle: UInt32
+    public var nice: UInt32
+    public var system: UInt32
+    public var user: UInt32
 
-    public var total: UInt64 { idle + nice + system + user }
-
-    public init(idle: UInt64, nice: UInt64, system: UInt64, user: UInt64) {
+    public init(idle: UInt32, nice: UInt32, system: UInt32, user: UInt32) {
         self.idle = idle
         self.nice = nice
         self.system = system
         self.user = user
     }
+
+    func idleShare(since earlier: BudgetCpuTicks) -> Double? {
+        let idleTicks = UInt64(idle &- earlier.idle)
+        let totalTicks =
+            idleTicks + UInt64(nice &- earlier.nice) + UInt64(system &- earlier.system)
+            + UInt64(user &- earlier.user)
+        guard totalTicks > 0 else { return nil }
+
+        return Double(idleTicks) / Double(totalTicks)
+    }
 }
 
-/** One read of the whole Mac. A reading the daemon could not take is nil. */
 public struct BudgetMachineSample: Equatable, Sendable {
     public var at: Date
     public var cpuTicks: BudgetCpuTicks?
@@ -66,8 +64,6 @@ public struct BudgetMachineSample: Equatable, Sendable {
     public var occupiedMb: Int?
     public var physicalMb: Int
     public var pressureLevel: Int?
-    /** Cumulative bytes swapped in and out (`swapins` + `swapouts` pages times
-        the page size), so two samples yield a rate by subtraction. */
     public var swapTrafficBytes: UInt64?
 
     public init(
@@ -89,9 +85,6 @@ public struct BudgetMachineSample: Equatable, Sendable {
     }
 }
 
-/** Rates derived from two consecutive samples, rounded to tenths. Nil when a
-    sample is missing, a counter is unreadable or went backwards, or no time
-    passed. */
 public struct BudgetSignals: Equatable, Sendable {
     public var cpuIdlePercent: Double?
     public var swapMbPerSecond: Double?
@@ -102,9 +95,6 @@ public struct BudgetSignals: Equatable, Sendable {
     }
 }
 
-/** Swap activity hold: on when a sample's rate exceeds `swapHoldMbPerSecond`,
-    off once `swapQuietSeconds` pass with no sample over it. A sample with no
-    rate counts as quiet. */
 public struct BudgetSwapLatch: Equatable, Sendable {
     public static let initial = BudgetSwapLatch(isOn: false, lastOverAt: nil)
 
@@ -127,9 +117,6 @@ public struct BudgetSwapLatch: Equatable, Sendable {
     }
 }
 
-/** Spare-CPU hold: on once idle CPU stays above `cpuIdleAbovePercent` for
-    `cpuSpareSeconds`, off at the first sample at or below it. A sample with no
-    reading counts as spare. */
 public struct BudgetCpuLatch: Equatable, Sendable {
     public static let initial = BudgetCpuLatch(aboveSince: nil, isSpare: false)
 
@@ -142,7 +129,7 @@ public struct BudgetCpuLatch: Equatable, Sendable {
     }
 
     public func advanced(cpuIdlePercent: Double?, at: Date) -> BudgetCpuLatch {
-        guard let cpuIdlePercent else { return BudgetCpuLatch(aboveSince: aboveSince, isSpare: true) }
+        guard let cpuIdlePercent else { return self }
         guard cpuIdlePercent > BudgetPolicy.cpuIdleAbovePercent else { return .initial }
 
         let since = aboveSince ?? at
@@ -151,8 +138,34 @@ public struct BudgetCpuLatch: Equatable, Sendable {
     }
 }
 
-/** One footprint reading of a lease's root process tree. A tree with no live
-    process reads 0. */
+public struct BudgetCriticalLatch: Equatable, Sendable {
+    public static let initial = BudgetCriticalLatch(heldUntil: nil)
+
+    public var heldUntil: Date?
+    public var pressureLevel: Int?
+    public var swapMbPerSecond: Double?
+
+    public var isOn: Bool { heldUntil != nil }
+
+    public init(heldUntil: Date?, pressureLevel: Int? = nil, swapMbPerSecond: Double? = nil) {
+        self.heldUntil = heldUntil
+        self.pressureLevel = pressureLevel
+        self.swapMbPerSecond = swapMbPerSecond
+    }
+
+    public func advanced(pressureLevel: Int?, swapMbPerSecond: Double?, at: Date) -> BudgetCriticalLatch {
+        if BudgetPolicy.isCritical(pressureLevel: pressureLevel, swapMbPerSecond: swapMbPerSecond) {
+            return BudgetCriticalLatch(
+                heldUntil: at.addingTimeInterval(BudgetPolicy.criticalHoldSeconds),
+                pressureLevel: pressureLevel,
+                swapMbPerSecond: swapMbPerSecond)
+        }
+        guard let heldUntil, at < heldUntil else { return .initial }
+
+        return self
+    }
+}
+
 public struct BudgetFootprintReading: Equatable, Sendable {
     public var at: Date
     public var mb: Int
@@ -163,7 +176,6 @@ public struct BudgetFootprintReading: Equatable, Sendable {
     }
 }
 
-/** What room math needs from a lease. */
 public struct BudgetLeaseMeter: Equatable, Sendable {
     public var lane: BudgetLane
     public var peakMb: Int?
@@ -182,7 +194,6 @@ public struct BudgetLeaseMeter: Equatable, Sendable {
     }
 }
 
-/** Memory a new start may take, derived from one sample and the leases. */
 public struct BudgetRoom: Equatable, Sendable {
     public var governedMb: Int
     public var headroomMb: Int?
@@ -199,13 +210,13 @@ public struct BudgetRoom: Equatable, Sendable {
     }
 }
 
-/** Everything the gates read, from one sample. */
 public struct BudgetSchedulerSignals: Equatable, Sendable {
     public var cpuIdlePercent: Double?
     public var cpuSpare: Bool
     public var critical: Bool
+    public var criticalPressureLevel: Int?
+    public var criticalSwapMbPerSecond: Double?
     public var freeDiskMb: Int?
-    public var pressureLevel: Int?
     public var roomMb: Int
     public var swapMbPerSecond: Double?
     public var swapping: Bool
@@ -214,8 +225,9 @@ public struct BudgetSchedulerSignals: Equatable, Sendable {
         cpuIdlePercent: Double? = nil,
         cpuSpare: Bool = true,
         critical: Bool = false,
+        criticalPressureLevel: Int? = nil,
+        criticalSwapMbPerSecond: Double? = nil,
         freeDiskMb: Int? = nil,
-        pressureLevel: Int? = nil,
         roomMb: Int,
         swapMbPerSecond: Double? = nil,
         swapping: Bool = false
@@ -223,8 +235,9 @@ public struct BudgetSchedulerSignals: Equatable, Sendable {
         self.cpuIdlePercent = cpuIdlePercent
         self.cpuSpare = cpuSpare
         self.critical = critical
+        self.criticalPressureLevel = criticalPressureLevel
+        self.criticalSwapMbPerSecond = criticalSwapMbPerSecond
         self.freeDiskMb = freeDiskMb
-        self.pressureLevel = pressureLevel
         self.roomMb = roomMb
         self.swapMbPerSecond = swapMbPerSecond
         self.swapping = swapping
@@ -232,6 +245,7 @@ public struct BudgetSchedulerSignals: Equatable, Sendable {
 
     public init(
         cpuLatch: BudgetCpuLatch,
+        criticalLatch: BudgetCriticalLatch,
         room: BudgetRoom,
         sample: BudgetMachineSample,
         signals: BudgetSignals,
@@ -239,29 +253,17 @@ public struct BudgetSchedulerSignals: Equatable, Sendable {
     ) {
         self.init(
             cpuIdlePercent: signals.cpuIdlePercent,
-            cpuSpare: cpuLatch.isSpare,
-            critical: BudgetPolicy.isCritical(
-                pressureLevel: sample.pressureLevel, swapMbPerSecond: signals.swapMbPerSecond),
+            cpuSpare: cpuLatch.isSpare || signals.cpuIdlePercent == nil,
+            critical: criticalLatch.isOn,
+            criticalPressureLevel: criticalLatch.pressureLevel,
+            criticalSwapMbPerSecond: criticalLatch.swapMbPerSecond,
             freeDiskMb: sample.freeDiskMb,
-            pressureLevel: sample.pressureLevel,
             roomMb: room.roomMb,
             swapMbPerSecond: signals.swapMbPerSecond,
             swapping: swapLatch.isOn)
     }
 }
 
-/** Minimal lease view `BudgetPolicy.schedule` reads: only whether any lease is live. */
-public struct BudgetScheduledLease: Equatable, Sendable {
-    public var lane: BudgetLane
-    public var leaseId: String
-
-    public init(lane: BudgetLane, leaseId: String) {
-        self.lane = lane
-        self.leaseId = leaseId
-    }
-}
-
-/** Queued waiter view `BudgetPolicy.schedule` reads, in arrival order. */
 public struct BudgetScheduledWaiter: Equatable, Sendable {
     public var lane: BudgetLane
     public var queuedAt: Date
@@ -274,7 +276,6 @@ public struct BudgetScheduledWaiter: Equatable, Sendable {
     }
 }
 
-/** One waiter `BudgetPolicy.schedule` admits. */
 public struct BudgetAdmission: Equatable, Sendable {
     public var lane: BudgetLane
     public var waiterId: String
@@ -285,8 +286,6 @@ public struct BudgetAdmission: Equatable, Sendable {
     }
 }
 
-/** Output of `BudgetPolicy.schedule`: waiters admitted in order, and why each
-    other queued waiter keeps waiting. */
 public struct BudgetScheduleResult: Equatable, Sendable {
     public var admissions: [BudgetAdmission]
     public var waiting: [String: BudgetWaitReason]
@@ -297,26 +296,25 @@ public struct BudgetScheduleResult: Equatable, Sendable {
     }
 }
 
-/** Pure machine-wide memory budget policy, lane scheduler, and human-readable
-    formatters. All I/O and clocks stay in `DirectaDaemonCore` and the CLI so
-    every invariant is exhaustively unit-testable. */
 public enum BudgetPolicy {
     public static let agingSeconds: TimeInterval = 180
     public static let bypassEnvironmentKeys = [leaseEnvironmentKey, "CI"]
     public static let cpuIdleAbovePercent = 25.0
     public static let cpuSpareSeconds: TimeInterval = 30
-    public static let criticalPressureLevel = 4
+    public static let criticalHoldSeconds: TimeInterval = 10
+    public static let criticalPressureLevel = Int(DispatchSource.MemoryPressureEvent.critical.rawValue)
     public static let defaultSharePercent = 75
     public static let diskWaitBelowMb = 10 * 1_024
     public static let laneOrder: [BudgetLane] = [.fast, .default, .idle]
     public static let leaseEnvironmentKey = "DIRECTA_BUDGET_LEASE"
+    public static let maxRateGapSeconds: TimeInterval = 12
     public static let maxSharePercent = 95
     public static let minSharePercent = 10
     public static let sliderStepPercent = 5
     public static let stablePercent = 5
     public static let swapCriticalMbPerSecond = 150.0
-    public static let swapHoldMbPerSecond = 20.0
-    public static let swapQuietSeconds: TimeInterval = 90
+    public static let swapHoldMbPerSecond = 50.0
+    public static let swapQuietSeconds: TimeInterval = 30
     public static let systemReserveFloorMb = 2_048
     public static let systemReservePercent = 10
     public static let waitLineIntervalSeconds: TimeInterval = 60
@@ -331,7 +329,7 @@ public enum BudgetPolicy {
         case .default:
             return BudgetLaneTuning(placeholderMb: 4_096, warmupCapSeconds: 60, warmupWindowSeconds: 10)
         case .fast:
-            return BudgetLaneTuning(placeholderMb: 2_048, warmupCapSeconds: 10, warmupWindowSeconds: 2)
+            return BudgetLaneTuning(placeholderMb: 2_048, warmupCapSeconds: 30, warmupWindowSeconds: 2)
         case .idle:
             return BudgetLaneTuning(placeholderMb: 4_096, warmupCapSeconds: 60, warmupWindowSeconds: 10)
         }
@@ -353,23 +351,30 @@ public enum BudgetPolicy {
     public static func signals(previous: BudgetMachineSample?, current: BudgetMachineSample) -> BudgetSignals {
         guard let previous else { return BudgetSignals() }
 
-        var swapMbPerSecond: Double?
         let elapsedSeconds = current.at.timeIntervalSince(previous.at)
-        if elapsedSeconds > 0, let now = current.swapTrafficBytes, let before = previous.swapTrafficBytes,
-            now >= before
-        {
+        guard elapsedSeconds > 0, elapsedSeconds <= maxRateGapSeconds else { return BudgetSignals() }
+
+        var swapMbPerSecond: Double?
+        if let now = current.swapTrafficBytes, let before = previous.swapTrafficBytes, now >= before {
             swapMbPerSecond = roundedToTenths(Double(now - before) / bytesPerMb / elapsedSeconds)
         }
 
-        var cpuIdlePercent: Double?
-        if let now = current.cpuTicks, let before = previous.cpuTicks, now.total > before.total,
-            now.idle >= before.idle
-        {
-            let idleShare = Double(now.idle - before.idle) / Double(now.total - before.total)
-            cpuIdlePercent = roundedToTenths(idleShare * 100)
-        }
+        let cpuIdlePercent = current.cpuTicks.flatMap { now in
+            previous.cpuTicks.flatMap { now.idleShare(since: $0) }
+        }.map { roundedToTenths($0 * 100) }
 
         return BudgetSignals(cpuIdlePercent: cpuIdlePercent, swapMbPerSecond: swapMbPerSecond)
+    }
+
+    static func decodedSharePercent(from decoder: any Decoder) throws -> Int? {
+        let container = try decoder.container(keyedBy: OlderShareKeys.self)
+        return try container.decodeIfPresent(Int.self, forKey: .sharePercent)
+            ?? container.decodeIfPresent(Int.self, forKey: .usablePercent)
+    }
+
+    private enum OlderShareKeys: String, CodingKey {
+        case sharePercent
+        case usablePercent
     }
 
     public static func isCritical(pressureLevel: Int?, swapMbPerSecond: Double?) -> Bool {
@@ -381,9 +386,10 @@ public enum BudgetPolicy {
         return warming ? max(tuning(for: lane).placeholderMb, peak) : peak
     }
 
-    /** `roomMb` is `thresholdMb` less `governedMb`, capped by `headroomMb`
-        when the memory read succeeded; it goes negative when governed work
-        already passes the threshold. */
+    public static func thresholdMb(physicalMb: Int, sharePercent: Int) -> Int {
+        physicalMb * clampedSharePercent(sharePercent) / 100
+    }
+
     public static func room(
         devServerMb: Int,
         leases: [BudgetLeaseMeter],
@@ -398,24 +404,35 @@ public enum BudgetPolicy {
             pendingMb += max(0, charge - (lease.readingMb ?? 0))
         }
 
-        let thresholdMb = sample.physicalMb * clampedSharePercent(sharePercent) / 100
+        let threshold = thresholdMb(physicalMb: sample.physicalMb, sharePercent: sharePercent)
         let reserveMb = systemReserveMb(physicalMb: sample.physicalMb)
         let headroomMb = sample.occupiedMb.map { sample.physicalMb - $0 - pendingMb - reserveMb }
         return BudgetRoom(
             governedMb: governedMb,
             headroomMb: headroomMb,
             pendingMb: pendingMb,
-            roomMb: min(thresholdMb - governedMb, headroomMb ?? Int.max),
-            thresholdMb: thresholdMb)
+            roomMb: threshold - governedMb,
+            thresholdMb: threshold)
     }
 
-    /** Nil while the lease keeps warming. The stability window opens at the
-        first reading at or above `warmFloorPercent` of the lane's placeholder.
-        Stable needs the trailing window to start no earlier than that reading,
-        hold at least two readings, and vary (against its highest) by under
-        `stablePercent`; a window whose readings are all 0 (an empty tree) never
-        counts. Stable wins over the cap when both hold; a lease that ended
-        while still warming (`leaseEnded`) ends `.ended`. */
+    public static func retainedWarmupReadings(
+        lane: BudgetLane,
+        now: Date,
+        readings: [BudgetFootprintReading]
+    ) -> [BudgetFootprintReading] {
+        let floorMb = warmFloorMb(lane: lane)
+        let windowStart = now.addingTimeInterval(-tuning(for: lane).warmupWindowSeconds)
+        var openingSeen = false
+        var retained: [BudgetFootprintReading] = []
+
+        for reading in readings {
+            let isOpening = !openingSeen && reading.mb >= floorMb
+            openingSeen = openingSeen || isOpening
+            if isOpening || reading.at >= windowStart { retained.append(reading) }
+        }
+        return retained
+    }
+
     public static func warmupEnd(
         lane: BudgetLane,
         leaseEnded: Bool = false,
@@ -424,7 +441,7 @@ public enum BudgetPolicy {
         startedAt: Date
     ) -> BudgetWarmupEnd? {
         let tuning = tuning(for: lane)
-        let floorMb = tuning.placeholderMb * warmFloorPercent / 100
+        let floorMb = warmFloorMb(lane: lane)
         let windowStart = now.addingTimeInterval(-tuning.warmupWindowSeconds)
 
         if let openedAt = readings.first(where: { $0.mb >= floorMb })?.at, windowStart >= openedAt {
@@ -445,24 +462,15 @@ public enum BudgetPolicy {
         return leaseEnded ? .ended : nil
     }
 
-    /** Admits waiters in strict lane priority (fast, default, idle; arrival
-        order within a lane), subtracting each admission's placeholder from the
-        room the next one sees. A head that stays closed stops every lower lane
-        for the pass, except an aged default head (waiting `agingSeconds`),
-        which goes before fast and lets fast be evaluated when only swapping
-        closes it. With no lease live, the highest-priority head also passes
-        room, swapping, spare CPU, and the disk floor, never critical. A waiter
-        left waiting reports its first closed gate, or `turn` when none of its
-        own gates is closed. */
     public static func schedule(
-        leases: [BudgetScheduledLease],
+        liveLeaseCount: Int,
         now: Date,
         queue: [BudgetScheduledWaiter],
         signals: BudgetSchedulerSignals
     ) -> BudgetScheduleResult {
         var waitingByLane = Dictionary(grouping: queue, by: \.lane)
         var roomMb = signals.roomMb
-        var liveCount = leases.count
+        var liveCount = liveLeaseCount
         var admissions: [BudgetAdmission] = []
 
         admitting: while true {
@@ -501,6 +509,10 @@ public enum BudgetPolicy {
         return BudgetScheduleResult(admissions: admissions, waiting: waiting)
     }
 
+    private static func warmFloorMb(lane: BudgetLane) -> Int {
+        tuning(for: lane).placeholderMb * warmFloorPercent / 100
+    }
+
     private static func closedGates(
         lane: BudgetLane, roomMb: Int, signals: BudgetSchedulerSignals
     ) -> [BudgetWaitReasonKind] {
@@ -521,7 +533,8 @@ public enum BudgetPolicy {
             return BudgetWaitReason(cpuIdlePercent: signals.cpuIdlePercent, reason: .cpuBusy)
         case .critical:
             return BudgetWaitReason(
-                pressureLevel: signals.pressureLevel, reason: .critical, swapMbPerSecond: signals.swapMbPerSecond)
+                pressureLevel: signals.criticalPressureLevel, reason: .critical,
+                swapMbPerSecond: signals.criticalSwapMbPerSecond)
         case .diskLow:
             return BudgetWaitReason(freeDiskMb: signals.freeDiskMb, reason: .diskLow)
         case .room:
@@ -570,17 +583,8 @@ public enum BudgetPolicy {
         return "\(sign)\(abs(scaled) / 10).\(abs(scaled) % 10)"
     }
 
-    public static func pressureName(level: Int) -> String {
-        switch level {
-        case 1: return "normal"
-        case 2: return "warning"
-        case criticalPressureLevel: return "critical"
-        default: return "level \(level)"
-        }
-    }
 }
 
-/** Renders the stderr wait line pushed to queued `directa budget run` clients. */
 public enum BudgetWaitLine {
     public static func format(kind: String, label: String, event: BudgetWaitingEvent) -> String {
         let safeKind = MonitorSanitizer.sanitize(kind)
@@ -646,13 +650,13 @@ public enum BudgetWaitLine {
     }
 }
 
-/** Human-readable renderer for `directa budget status` and `directa budget set`. */
 public enum BudgetStatusFormatter {
     public static func format(_ status: BudgetStatusResult, now: Date = Date()) -> String {
         var lines: [String] = []
 
         let occupied = status.occupiedMb.map { BudgetPolicy.formatGb(mb: $0) } ?? "unreadable"
-        let pressure = status.pressureLevel.map { BudgetPolicy.pressureName(level: $0) } ?? "unreadable"
+        let pressure =
+            status.pressureLevel.map { SystemSample.pressureName(level: Int32(clamping: $0)) } ?? "unreadable"
         lines.append(
             "Memory: \(occupied) of \(BudgetPolicy.formatGb(mb: status.physicalMb)) GB in use · pressure \(pressure)")
 
@@ -696,7 +700,7 @@ public enum BudgetStatusFormatter {
         }
 
         if status.queue.isEmpty {
-            lines.append("Queue:  empty")
+            lines.append("Queue: empty")
         } else {
             lines.append("Queue (\(status.queue.count)):")
             for (index, waiter) in status.queue.enumerated() {

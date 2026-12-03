@@ -1065,14 +1065,13 @@ public enum BudgetLane: String, Codable, Equatable, Sendable, CaseIterable {
 }
 
 public struct BudgetAcquireParams: Codable, Equatable, Sendable {
+    public static let maxCheckoutBytes = 1_024
+    public static let maxTextCharacters = 200
+
     public var checkout: String
-    /** The process whose life bounds the lease once its socket is gone (a
-        daemon restart): absent from an older client, where `pid` stands in. */
     public var holderPid: Int?
     public var kind: String
     public var label: String
-    /** Missing on decode (an older client, which names a size instead) reads as
-        `default`. */
     public var lane: BudgetLane
     public var pid: Int
 
@@ -1119,6 +1118,20 @@ public struct BudgetAcquireParams: Codable, Equatable, Sendable {
         guard !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return WireError(code: .usage, message: "label must not be empty")
         }
+        for (field, text) in [("kind", kind), ("label", label)] {
+            let length = text.count
+            guard length <= Self.maxTextCharacters else {
+                return WireError(
+                    code: .usage,
+                    message: "\(field) must be at most \(Self.maxTextCharacters) characters, got \(length)")
+            }
+        }
+        let checkoutBytes = checkout.utf8.count
+        guard checkoutBytes <= Self.maxCheckoutBytes else {
+            return WireError(
+                code: .usage,
+                message: "checkout must be at most \(Self.maxCheckoutBytes) bytes, got \(checkoutBytes)")
+        }
         return nil
     }
 }
@@ -1144,26 +1157,18 @@ public struct BudgetReleaseParams: Codable, Equatable, Sendable {
 }
 
 public struct BudgetConfigureParams: Codable, Equatable, Sendable {
-    /** Share of physical RAM governed work may use (10..95), or nil to reset to
-        the default (75). */
     public var sharePercent: Int?
 
     private enum CodingKeys: String, CodingKey {
         case sharePercent
-        case usablePercent
     }
 
     public init(sharePercent: Int? = nil) {
         self.sharePercent = sharePercent
     }
 
-    /** An older client's `usablePercent` reads as `sharePercent`, so its
-        `budget set` keeps the share it asked for instead of resetting it. */
     public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        sharePercent =
-            try container.decodeIfPresent(Int.self, forKey: .sharePercent)
-            ?? container.decodeIfPresent(Int.self, forKey: .usablePercent)
+        sharePercent = try BudgetPolicy.decodedSharePercent(from: decoder)
     }
 
     public func encode(to encoder: any Encoder) throws {

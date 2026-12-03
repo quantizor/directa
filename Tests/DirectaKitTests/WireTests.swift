@@ -1066,12 +1066,10 @@ import Testing
             try JSONCoding.decoder().decode(BudgetConfigureParams.self, from: Data("{}".utf8))
                 == BudgetConfigureParams())
 
-        // Untrusted input validation
         #expect(
             BudgetAcquireParams(
                 checkout: "/tmp", kind: "test", label: "x", pid: Int(Int32.max) + 1
             ).refusal()?.code == .usage)
-        /** Pid 1 is launchd, which never exits, so it can never bound a lease. */
         for refused in [Int(Int32.min), -1, 0, 1, Int(Int32.max) + 1] {
             #expect(
                 BudgetAcquireParams(
@@ -1098,6 +1096,33 @@ import Testing
             BudgetAcquireParams(checkout: "/tmp", kind: "test", label: "\n", pid: 10).refusal()
                 == WireError(code: .usage, message: "label must not be empty"))
         #expect(BudgetAcquireParams(checkout: "/tmp", kind: "test", label: "x", pid: 10).refusal() == nil)
+
+        let atLimit = String(repeating: "k", count: 200)
+        #expect(BudgetAcquireParams(checkout: "/tmp", kind: atLimit, label: atLimit, pid: 10).refusal() == nil)
+        #expect(
+            BudgetAcquireParams(checkout: "/tmp", kind: atLimit + "k", label: "x", pid: 10).refusal()
+                == WireError(code: .usage, message: "kind must be at most 200 characters, got 201"))
+        #expect(
+            BudgetAcquireParams(checkout: "/tmp", kind: "test", label: atLimit + "k", pid: 10).refusal()
+                == WireError(code: .usage, message: "label must be at most 200 characters, got 201"))
+        let decomposedAtLimit = String(repeating: "e\u{0301}", count: 200)
+        #expect(decomposedAtLimit.unicodeScalars.count == 400)
+        #expect(
+            BudgetAcquireParams(checkout: "/tmp", kind: "test", label: decomposedAtLimit, pid: 10).refusal() == nil)
+        #expect(
+            BudgetAcquireParams(checkout: "/tmp", kind: "test", label: decomposedAtLimit + "e", pid: 10).refusal()
+                == WireError(code: .usage, message: "label must be at most 200 characters, got 201"))
+
+        let pathAtLimit = "/" + String(repeating: "p", count: 1_023)
+        #expect(BudgetAcquireParams(checkout: pathAtLimit, kind: "test", label: "x", pid: 10).refusal() == nil)
+        #expect(
+            BudgetAcquireParams(checkout: pathAtLimit + "p", kind: "test", label: "x", pid: 10).refusal()
+                == WireError(code: .usage, message: "checkout must be at most 1024 bytes, got 1025"))
+        #expect(
+            BudgetAcquireParams(
+                checkout: "/" + String(repeating: "é", count: 512), kind: "test", label: "x", pid: 10
+            ).refusal() == WireError(code: .usage, message: "checkout must be at most 1024 bytes, got 1025"))
+
         #expect(
             BudgetConfigureParams(sharePercent: 5).refusal()
                 == WireError(

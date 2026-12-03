@@ -12,17 +12,13 @@ private func waiter(_ id: String, _ lane: BudgetLane, queuedAt: Date = t0) -> Bu
     BudgetScheduledWaiter(lane: lane, queuedAt: queuedAt, waiterId: id)
 }
 
-private func liveLeases(_ count: Int = 1) -> [BudgetScheduledLease] {
-    (0..<count).map { BudgetScheduledLease(lane: .default, leaseId: "live-\($0)") }
-}
-
 private func run(
-    leases: [BudgetScheduledLease] = liveLeases(),
+    liveLeaseCount: Int = 1,
     queue: [BudgetScheduledWaiter],
     signals: BudgetSchedulerSignals,
     now: Date = t0
 ) -> BudgetScheduleResult {
-    BudgetPolicy.schedule(leases: leases, now: now, queue: queue, signals: signals)
+    BudgetPolicy.schedule(liveLeaseCount: liveLeaseCount, now: now, queue: queue, signals: signals)
 }
 
 private func readings(_ points: [(Double, Int)]) -> [BudgetFootprintReading] {
@@ -52,7 +48,7 @@ private let mb = 1_048_576 as UInt64
     @Test func laneTuningHoldsEachLanesPlaceholderWarmupWindowAndCap() {
         #expect(
             BudgetPolicy.tuning(for: .fast)
-                == BudgetLaneTuning(placeholderMb: 2_048, warmupCapSeconds: 10, warmupWindowSeconds: 2))
+                == BudgetLaneTuning(placeholderMb: 2_048, warmupCapSeconds: 30, warmupWindowSeconds: 2))
         #expect(
             BudgetPolicy.tuning(for: .default)
                 == BudgetLaneTuning(placeholderMb: 4_096, warmupCapSeconds: 60, warmupWindowSeconds: 10))
@@ -91,8 +87,8 @@ private let mb = 1_048_576 as UInt64
 
     @Test func swapRateIsTrafficDeltaOverElapsedSecondsRoundedToTenths() {
         let steady = BudgetPolicy.signals(
-            previous: sample(0, swapMb: 100), current: sample(10, swapMb: 130))
-        #expect(steady.swapMbPerSecond == 3.0)
+            previous: sample(0, swapMb: 100), current: sample(2, swapMb: 130))
+        #expect(steady.swapMbPerSecond == 15.0)
 
         let irregular = BudgetPolicy.signals(
             previous: sample(0, swapMb: 100), current: sample(3, swapMb: 200))
@@ -102,28 +98,55 @@ private let mb = 1_048_576 as UInt64
     @Test func cpuIdleIsTheIdleShareOfTickDeltas() {
         let signals = BudgetPolicy.signals(
             previous: sample(0, ticks: BudgetCpuTicks(idle: 1_000, nice: 0, system: 200, user: 800)),
-            current: sample(10, ticks: BudgetCpuTicks(idle: 1_750, nice: 0, system: 300, user: 950)))
+            current: sample(2, ticks: BudgetCpuTicks(idle: 1_750, nice: 0, system: 300, user: 950)))
         #expect(signals.cpuIdlePercent == 75.0)
+    }
+
+    @Test func cpuIdleSurvivesATickCounterThatWrapsPastItsWidth() {
+        let signals = BudgetPolicy.signals(
+            previous: sample(
+                0, ticks: BudgetCpuTicks(idle: UInt32.max - 49, nice: 0, system: UInt32.max - 9, user: 100)),
+            current: sample(2, ticks: BudgetCpuTicks(idle: 150, nice: 0, system: 190, user: 200)))
+        #expect(signals.cpuIdlePercent == 40.0)
     }
 
     @Test func ratesStayAbsentWithoutTwoUsableSamples() {
         let ticks = BudgetCpuTicks(idle: 100, nice: 0, system: 50, user: 50)
-        let behind = BudgetCpuTicks(idle: 90, nice: 0, system: 50, user: 50)
 
         #expect(BudgetPolicy.signals(previous: nil, current: sample(10, ticks: ticks, swapMb: 5)) == BudgetSignals())
         #expect(
-            BudgetPolicy.signals(previous: sample(0), current: sample(10, ticks: ticks, swapMb: 5))
+            BudgetPolicy.signals(previous: sample(0), current: sample(1, ticks: ticks, swapMb: 5))
                 == BudgetSignals())
         #expect(
-            BudgetPolicy.signals(previous: sample(0, ticks: ticks, swapMb: 5), current: sample(10))
+            BudgetPolicy.signals(previous: sample(0, ticks: ticks, swapMb: 5), current: sample(1))
                 == BudgetSignals())
         #expect(
             BudgetPolicy.signals(
-                previous: sample(10, ticks: ticks, swapMb: 50), current: sample(20, ticks: behind, swapMb: 40))
+                previous: sample(10, ticks: ticks, swapMb: 50), current: sample(11, ticks: ticks, swapMb: 40))
                 == BudgetSignals())
         #expect(
             BudgetPolicy.signals(
                 previous: sample(10, ticks: ticks, swapMb: 50), current: sample(10, ticks: ticks, swapMb: 60))
+                == BudgetSignals())
+    }
+
+    @Test func ratesAreAbsentWhenTheSamplesAreFurtherApartThanTheRateGap() {
+        let before = BudgetCpuTicks(idle: 100, nice: 0, system: 50, user: 50)
+        let after = BudgetCpuTicks(idle: 200, nice: 0, system: 100, user: 100)
+        let previous = sample(0, ticks: before, swapMb: 100)
+
+        #expect(BudgetPolicy.maxRateGapSeconds == 12)
+        #expect(
+            BudgetPolicy.signals(previous: previous, current: sample(5, ticks: after, swapMb: 150))
+                == BudgetSignals(cpuIdlePercent: 50.0, swapMbPerSecond: 10.0))
+        #expect(
+            BudgetPolicy.signals(previous: previous, current: sample(12, ticks: after, swapMb: 220))
+                == BudgetSignals(cpuIdlePercent: 50.0, swapMbPerSecond: 10.0))
+        #expect(
+            BudgetPolicy.signals(previous: previous, current: sample(13, ticks: after, swapMb: 130))
+                == BudgetSignals())
+        #expect(
+            BudgetPolicy.signals(previous: previous, current: sample(3_600, ticks: after, swapMb: 130))
                 == BudgetSignals())
     }
 
@@ -135,33 +158,67 @@ private let mb = 1_048_576 as UInt64
         #expect(!BudgetPolicy.isCritical(pressureLevel: 1, swapMbPerSecond: 0))
     }
 
-    @Test func swapLatchTurnsOnOnlyWhenTheRateExceedsTheHoldRate() {
-        #expect(BudgetSwapLatch.initial.advanced(swapMbPerSecond: 20.0, at: at(0)) == .initial)
+    @Test func criticalLatchHoldsTenSecondsAfterTheLastSampleThatFiredIt() {
+        let fired = BudgetCriticalLatch.initial.advanced(pressureLevel: 4, swapMbPerSecond: 12, at: at(0))
+        #expect(fired == BudgetCriticalLatch(heldUntil: at(10), pressureLevel: 4, swapMbPerSecond: 12))
+        #expect(fired.isOn)
+
+        #expect(fired.advanced(pressureLevel: 1, swapMbPerSecond: 0, at: at(9.9)) == fired)
+        #expect(fired.advanced(pressureLevel: 1, swapMbPerSecond: 0, at: at(9.9)).isOn)
+        #expect(fired.advanced(pressureLevel: 1, swapMbPerSecond: 0, at: at(10)) == .initial)
+        #expect(!fired.advanced(pressureLevel: 1, swapMbPerSecond: 0, at: at(10)).isOn)
+        #expect(BudgetCriticalLatch.initial.advanced(pressureLevel: nil, swapMbPerSecond: nil, at: at(0)) == .initial)
+    }
+
+    @Test func theLatchFiresOnPressureLevelFourOrSwapOverTheCriticalRate() {
+        let byPressure = BudgetCriticalLatch.initial.advanced(pressureLevel: 4, swapMbPerSecond: nil, at: at(0))
+        #expect(byPressure == BudgetCriticalLatch(heldUntil: at(10), pressureLevel: 4))
+
+        let bySwap = BudgetCriticalLatch.initial.advanced(pressureLevel: 1, swapMbPerSecond: 150.1, at: at(0))
+        #expect(bySwap == BudgetCriticalLatch(heldUntil: at(10), pressureLevel: 1, swapMbPerSecond: 150.1))
+
         #expect(
-            BudgetSwapLatch.initial.advanced(swapMbPerSecond: 20.1, at: at(0))
+            BudgetCriticalLatch.initial.advanced(pressureLevel: 2, swapMbPerSecond: 150.0, at: at(0)) == .initial)
+    }
+
+    @Test func aCriticalSampleDuringTheHoldRestartsTheHoldAndReplacesTheFiringReadings() {
+        let fired = BudgetCriticalLatch.initial.advanced(pressureLevel: 4, swapMbPerSecond: 12, at: at(0))
+        let renewed = fired.advanced(pressureLevel: 1, swapMbPerSecond: 200, at: at(6))
+        #expect(renewed == BudgetCriticalLatch(heldUntil: at(16), pressureLevel: 1, swapMbPerSecond: 200))
+        #expect(renewed.advanced(pressureLevel: 1, swapMbPerSecond: 0, at: at(15.9)) == renewed)
+        #expect(renewed.advanced(pressureLevel: 1, swapMbPerSecond: 0, at: at(16)) == .initial)
+        #expect(
+            fired.advanced(pressureLevel: 4, swapMbPerSecond: nil, at: at(12))
+                == BudgetCriticalLatch(heldUntil: at(22), pressureLevel: 4))
+    }
+
+    @Test func swapLatchTurnsOnOnlyWhenTheRateExceedsTheHoldRate() {
+        #expect(BudgetSwapLatch.initial.advanced(swapMbPerSecond: 50.0, at: at(0)) == .initial)
+        #expect(
+            BudgetSwapLatch.initial.advanced(swapMbPerSecond: 50.1, at: at(0))
                 == BudgetSwapLatch(isOn: true, lastOverAt: at(0)))
     }
 
     @Test func swapLatchHoldsThroughQuietSamplesUntilTheQuietWindowPasses() {
         let on = BudgetSwapLatch(isOn: true, lastOverAt: at(0))
-        #expect(on.advanced(swapMbPerSecond: 5, at: at(30)) == on)
-        #expect(on.advanced(swapMbPerSecond: 20, at: at(89.9)) == on)
-        #expect(on.advanced(swapMbPerSecond: 5, at: at(90)) == .initial)
+        #expect(on.advanced(swapMbPerSecond: 5, at: at(15)) == on)
+        #expect(on.advanced(swapMbPerSecond: 50, at: at(29.9)) == on)
+        #expect(on.advanced(swapMbPerSecond: 5, at: at(30)) == .initial)
     }
 
     @Test func aSwapOverSampleDuringTheHoldRestartsTheQuietWindow() {
         let on = BudgetSwapLatch(isOn: true, lastOverAt: at(0))
-        let renewed = on.advanced(swapMbPerSecond: 60, at: at(80))
-        #expect(renewed == BudgetSwapLatch(isOn: true, lastOverAt: at(80)))
-        #expect(renewed.advanced(swapMbPerSecond: 5, at: at(169.9)) == renewed)
-        #expect(renewed.advanced(swapMbPerSecond: 5, at: at(170)) == .initial)
+        let renewed = on.advanced(swapMbPerSecond: 60, at: at(25))
+        #expect(renewed == BudgetSwapLatch(isOn: true, lastOverAt: at(25)))
+        #expect(renewed.advanced(swapMbPerSecond: 5, at: at(54.9)) == renewed)
+        #expect(renewed.advanced(swapMbPerSecond: 5, at: at(55)) == .initial)
     }
 
     @Test func aSwapSampleWithNoRateCountsAsQuietButStillLetsTheHoldExpire() {
         let on = BudgetSwapLatch(isOn: true, lastOverAt: at(0))
         #expect(BudgetSwapLatch.initial.advanced(swapMbPerSecond: nil, at: at(0)) == .initial)
-        #expect(on.advanced(swapMbPerSecond: nil, at: at(30)) == on)
-        #expect(on.advanced(swapMbPerSecond: nil, at: at(90)) == .initial)
+        #expect(on.advanced(swapMbPerSecond: nil, at: at(15)) == on)
+        #expect(on.advanced(swapMbPerSecond: nil, at: at(30)) == .initial)
     }
 
     @Test func swapLatchReadsTimestampsSoIrregularSpacingChangesNothing() {
@@ -169,7 +226,7 @@ private let mb = 1_048_576 as UInt64
         #expect(on.advanced(swapMbPerSecond: 0, at: at(200)) == .initial)
 
         var rapid = on
-        for step in 1...100 {
+        for step in 1...59 {
             rapid = rapid.advanced(swapMbPerSecond: 0, at: at(Double(step) * 0.5))
         }
         #expect(rapid == on)
@@ -204,13 +261,15 @@ private let mb = 1_048_576 as UInt64
         #expect(latch.advanced(cpuIdlePercent: 30, at: at(51)).isSpare)
     }
 
-    @Test func cpuLatchCountsASampleWithNoReadingAsSpare() {
-        let missing = BudgetCpuLatch.initial.advanced(cpuIdlePercent: nil, at: at(0))
-        #expect(missing == BudgetCpuLatch(aboveSince: nil, isSpare: true))
-        #expect(missing.advanced(cpuIdlePercent: 10, at: at(1)) == .initial)
-        #expect(
-            missing.advanced(cpuIdlePercent: 30, at: at(1))
-                == BudgetCpuLatch(aboveSince: at(1), isSpare: true))
+    @Test func cpuLatchLeavesItsStateAloneForASampleWithNoReading() {
+        #expect(BudgetCpuLatch.initial.advanced(cpuIdlePercent: nil, at: at(0)) == .initial)
+
+        let counting = BudgetCpuLatch(aboveSince: at(0), isSpare: false)
+        #expect(counting.advanced(cpuIdlePercent: nil, at: at(40)) == counting)
+        #expect(counting.advanced(cpuIdlePercent: nil, at: at(20)).advanced(cpuIdlePercent: 30, at: at(30)).isSpare)
+
+        let spare = BudgetCpuLatch(aboveSince: at(0), isSpare: true)
+        #expect(spare.advanced(cpuIdlePercent: nil, at: at(40)) == spare)
     }
 
     @Test func cpuLatchReadsTimestampsSoIrregularSpacingChangesNothing() {
@@ -252,8 +311,7 @@ private let mb = 1_048_576 as UInt64
         let lone = readings([(0, 1_000)])
         #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(2), readings: lone, startedAt: t0) == nil)
 
-        let none = readings([(0, 1_000)])
-        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(2.5), readings: none, startedAt: t0) == nil)
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(2.5), readings: [], startedAt: t0) == nil)
 
         let pair = readings([(0, 1_000), (2, 1_000)])
         #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(2), readings: pair, startedAt: t0) == .stable)
@@ -278,11 +336,11 @@ private let mb = 1_048_576 as UInt64
     }
 
     @Test func warmupEndsCappedWhenTheLanesCapPassesBeforeReadingsSettle() {
-        let swinging = readings((0...10).map { (Double($0), $0 % 2 == 0 ? 800 : 2_000) })
+        let swinging = readings((0...30).map { (Double($0), $0 % 2 == 0 ? 800 : 2_000) })
         #expect(
             BudgetPolicy.warmupEnd(
-                lane: .fast, now: at(9.9), readings: Array(swinging.prefix(10)), startedAt: t0) == nil)
-        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(10), readings: swinging, startedAt: t0) == .capped)
+                lane: .fast, now: at(29.9), readings: Array(swinging.prefix(30)), startedAt: t0) == nil)
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(30), readings: swinging, startedAt: t0) == .capped)
 
         let slow = readings((0...60).map { (Double($0), $0 % 2 == 0 ? 2_000 : 4_000) })
         #expect(
@@ -293,8 +351,8 @@ private let mb = 1_048_576 as UInt64
     }
 
     @Test func aStableWindowBeatsTheCapWhenBothHoldAtOnce() {
-        let steady = readings((0...10).map { (Double($0), 1_500) })
-        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(10), readings: steady, startedAt: t0) == .stable)
+        let steady = readings((0...30).map { (Double($0), 1_500) })
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(30), readings: steady, startedAt: t0) == .stable)
     }
 
     @Test func defaultAndIdleLanesNeedATenSecondWindowToSettle() {
@@ -307,7 +365,7 @@ private let mb = 1_048_576 as UInt64
     @Test func anEmptyTreeNeverCountsAsStable() {
         let emptied = readings([(0, 1_000), (1, 0), (2, 0), (3, 0), (4, 0)])
         #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(4), readings: emptied, startedAt: t0) == nil)
-        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(10), readings: emptied, startedAt: t0) == .capped)
+        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(30), readings: emptied, startedAt: t0) == .capped)
     }
 
     @Test func aLeaseThatEndsWhileStillWarmingEndsItsWarmupAsEnded() {
@@ -322,8 +380,52 @@ private let mb = 1_048_576 as UInt64
             BudgetPolicy.warmupEnd(lane: .fast, leaseEnded: true, now: at(2), readings: steady, startedAt: t0)
                 == .stable)
         #expect(
-            BudgetPolicy.warmupEnd(lane: .fast, leaseEnded: true, now: at(10), readings: swinging, startedAt: t0)
+            BudgetPolicy.warmupEnd(lane: .fast, leaseEnded: true, now: at(30), readings: swinging, startedAt: t0)
                 == .capped)
+    }
+
+    @Test func retainedReadingsKeepTheOpeningReadingAndTheTrailingWindow() {
+        let series = readings([(0, 100), (1, 600), (2, 2_000), (3, 800), (8, 2_000), (9, 800), (10, 2_000)])
+
+        #expect(
+            BudgetPolicy.retainedWarmupReadings(lane: .fast, now: at(10), readings: series)
+                == readings([(1, 600), (8, 2_000), (9, 800), (10, 2_000)]))
+        #expect(
+            BudgetPolicy.retainedWarmupReadings(lane: .fast, now: at(2), readings: Array(series.prefix(3)))
+                == readings([(0, 100), (1, 600), (2, 2_000)]))
+        #expect(
+            BudgetPolicy.retainedWarmupReadings(lane: .default, now: at(11), readings: series)
+                == readings([(1, 600), (2, 2_000), (3, 800), (8, 2_000), (9, 800), (10, 2_000)]))
+    }
+
+    @Test func retainedReadingsKeepOnlyTheWindowWhileNoReadingReachesTheFloor() {
+        let low = readings([(0, 100), (1, 200), (2, 300), (3, 400), (4, 500)])
+        #expect(
+            BudgetPolicy.retainedWarmupReadings(lane: .fast, now: at(4), readings: low)
+                == readings([(2, 300), (3, 400), (4, 500)]))
+        #expect(BudgetPolicy.retainedWarmupReadings(lane: .fast, now: at(4), readings: []) == [])
+    }
+
+    @Test func warmupEndIsTheSameOverRetainedReadingsAsOverTheWholeSeries() {
+        let series = readings(
+            [(0, 100), (1, 600)] + (2...14).map { (Double($0), $0 % 2 == 0 ? 2_000 : 800) }
+                + (15...25).map { (Double($0), 1_000) })
+        var carried: [BudgetFootprintReading] = []
+        var ends: [BudgetWarmupEnd?] = []
+
+        for (index, reading) in series.enumerated() {
+            let now = reading.at
+            carried = BudgetPolicy.retainedWarmupReadings(lane: .fast, now: now, readings: carried + [reading])
+            let wholeSeries = BudgetPolicy.warmupEnd(
+                lane: .fast, now: now, readings: Array(series.prefix(index + 1)), startedAt: t0)
+            #expect(
+                BudgetPolicy.warmupEnd(lane: .fast, now: now, readings: carried, startedAt: t0) == wholeSeries,
+                "at \(now.timeIntervalSince(t0)) s")
+            ends.append(wholeSeries)
+        }
+        #expect(ends.first == .some(nil))
+        #expect(ends.last == .some(.stable))
+        #expect(carried.count < series.count)
     }
 
     @Test func aWarmingLeaseChargesTheLargerOfItsLanePlaceholderAndRunningPeak() {
@@ -350,29 +452,56 @@ private let mb = 1_048_576 as UInt64
         BudgetLeaseMeter(lane: .default, peakMb: 1_000, readingMb: 1_000, warming: true),
     ]
 
-    @Test func roomIsTheSmallerOfShareThresholdLessGovernedAndHeadroom() {
-        let shareBound = BudgetPolicy.room(
+    @Test func thresholdIsTheClampedSharePercentOfPhysicalMemory() {
+        #expect(BudgetPolicy.thresholdMb(physicalMb: 32_768, sharePercent: 75) == 24_576)
+        #expect(BudgetPolicy.thresholdMb(physicalMb: 32_768, sharePercent: 10) == 3_276)
+        #expect(BudgetPolicy.thresholdMb(physicalMb: 32_768, sharePercent: 95) == 31_129)
+        #expect(BudgetPolicy.thresholdMb(physicalMb: 32_768, sharePercent: 5) == 3_276)
+        #expect(BudgetPolicy.thresholdMb(physicalMb: 32_768, sharePercent: 200) == 31_129)
+    }
+
+    @Test func roomIsTheShareThresholdLessGovernedAndHeadroomIsOnlyAFigure() {
+        let calm = BudgetPolicy.room(
             devServerMb: 1_500, leases: roomLeases, sample: roomSample(occupiedMb: 10_000), sharePercent: 75)
         #expect(
-            shareBound
+            calm
                 == BudgetRoom(
                     governedMb: 11_596, headroomMb: 16_396, pendingMb: 3_096, roomMb: 12_980, thresholdMb: 24_576))
 
-        let headroomBound = BudgetPolicy.room(
+        let crowded = BudgetPolicy.room(
             devServerMb: 1_500, leases: roomLeases, sample: roomSample(occupiedMb: 25_000), sharePercent: 75)
         #expect(
-            headroomBound
+            crowded
                 == BudgetRoom(
-                    governedMb: 11_596, headroomMb: 1_396, pendingMb: 3_096, roomMb: 1_396, thresholdMb: 24_576))
+                    governedMb: 11_596, headroomMb: 1_396, pendingMb: 3_096, roomMb: 12_980, thresholdMb: 24_576))
+
+        let overOccupied = BudgetPolicy.room(
+            devServerMb: 1_500, leases: roomLeases, sample: roomSample(occupiedMb: 40_000), sharePercent: 75)
+        #expect(overOccupied.headroomMb == -13_604)
+        #expect(overOccupied.roomMb == 12_980)
     }
 
-    @Test func roomIgnoresHeadroomWhenTheMemoryReadFailed() {
+    @Test func roomReadsTheSameWhenTheMemoryReadFailed() {
         let room = BudgetPolicy.room(
             devServerMb: 1_500, leases: roomLeases, sample: roomSample(occupiedMb: nil), sharePercent: 75)
         #expect(
             room
                 == BudgetRoom(
                     governedMb: 11_596, headroomMb: nil, pendingMb: 3_096, roomMb: 12_980, thresholdMb: 24_576))
+    }
+
+    @Test func roomIsZeroAtTheThresholdAndNegativeOneMegabyteOver() {
+        let atThreshold = BudgetPolicy.room(
+            devServerMb: 24_576, leases: [], sample: roomSample(occupiedMb: nil), sharePercent: 75)
+        #expect(atThreshold.roomMb == 0)
+
+        let over = BudgetPolicy.room(
+            devServerMb: 24_577, leases: [], sample: roomSample(occupiedMb: nil), sharePercent: 75)
+        #expect(over.roomMb == -1)
+
+        let under = BudgetPolicy.room(
+            devServerMb: 24_575, leases: [], sample: roomSample(occupiedMb: nil), sharePercent: 75)
+        #expect(under.roomMb == 1)
     }
 
     @Test func roomGoesNegativeWhenGovernedWorkPassesTheThreshold() {
@@ -411,6 +540,7 @@ private let mb = 1_048_576 as UInt64
         let sample = BudgetMachineSample(at: t0, freeDiskMb: 50_000, physicalMb: 32_768, pressureLevel: 2)
         let calm = BudgetSchedulerSignals(
             cpuLatch: BudgetCpuLatch(aboveSince: nil, isSpare: true),
+            criticalLatch: .initial,
             room: room,
             sample: sample,
             signals: BudgetSignals(cpuIdlePercent: 80, swapMbPerSecond: 4),
@@ -422,34 +552,72 @@ private let mb = 1_048_576 as UInt64
                     cpuSpare: true,
                     critical: false,
                     freeDiskMb: 50_000,
-                    pressureLevel: 2,
                     roomMb: 7_000,
                     swapMbPerSecond: 4,
                     swapping: false))
 
         let strained = BudgetSchedulerSignals(
             cpuLatch: .initial,
+            criticalLatch: BudgetCriticalLatch(heldUntil: at(10), pressureLevel: 4, swapMbPerSecond: 200),
             room: room,
             sample: BudgetMachineSample(at: t0, physicalMb: 32_768, pressureLevel: 4),
-            signals: BudgetSignals(swapMbPerSecond: 200),
+            signals: BudgetSignals(cpuIdlePercent: 10, swapMbPerSecond: 200),
             swapLatch: BudgetSwapLatch(isOn: true, lastOverAt: t0))
         #expect(
             strained
                 == BudgetSchedulerSignals(
+                    cpuIdlePercent: 10,
                     cpuSpare: false,
                     critical: true,
-                    pressureLevel: 4,
+                    criticalPressureLevel: 4,
+                    criticalSwapMbPerSecond: 200,
                     roomMb: 7_000,
                     swapMbPerSecond: 200,
                     swapping: true))
+    }
 
-        let overRate = BudgetSchedulerSignals(
-            cpuLatch: .initial,
-            room: room,
-            sample: BudgetMachineSample(at: t0, physicalMb: 32_768, pressureLevel: 1),
-            signals: BudgetSignals(swapMbPerSecond: 150.1),
+    @Test func aQuietSampleInsideTheCriticalHoldKeepsCriticalOnWithTheFiringSamplesReadings() {
+        let room = BudgetRoom(governedMb: 0, headroomMb: nil, pendingMb: 0, roomMb: 50_000, thresholdMb: 0)
+        let fired = BudgetCriticalLatch.initial.advanced(pressureLevel: 1, swapMbPerSecond: 180, at: at(0))
+        let held = fired.advanced(pressureLevel: 1, swapMbPerSecond: 3, at: at(4))
+
+        let signals = BudgetSchedulerSignals(
+            cpuLatch: .initial, criticalLatch: held, room: room,
+            sample: BudgetMachineSample(at: at(4), physicalMb: 32_768, pressureLevel: 1),
+            signals: BudgetSignals(swapMbPerSecond: 3), swapLatch: .initial)
+        #expect(signals.critical)
+        #expect(signals.swapMbPerSecond == 3)
+
+        let result = run(queue: [waiter("w", .fast)], signals: signals)
+        #expect(result.admissions.isEmpty)
+        #expect(
+            result.waiting["w"] == BudgetWaitReason(pressureLevel: 1, reason: .critical, swapMbPerSecond: 180))
+    }
+
+    @Test func schedulerSignalsReadCriticalFromTheLatchNotFromTheSampleAlone() {
+        let room = BudgetRoom(governedMb: 0, headroomMb: nil, pendingMb: 0, roomMb: 7_000, thresholdMb: 0)
+        let released = BudgetSchedulerSignals(
+            cpuLatch: .initial, criticalLatch: .initial, room: room,
+            sample: BudgetMachineSample(at: at(4), physicalMb: 32_768, pressureLevel: 4),
+            signals: BudgetSignals(swapMbPerSecond: 200), swapLatch: .initial)
+        #expect(!released.critical)
+    }
+
+    @Test func aSampleWithNoCpuReadingCountsAsSpareForThatSampleOnly() {
+        let room = BudgetRoom(governedMb: 0, headroomMb: nil, pendingMb: 0, roomMb: 7_000, thresholdMb: 0)
+        let sample = BudgetMachineSample(at: t0, physicalMb: 32_768)
+        let counting = BudgetCpuLatch(aboveSince: at(-10), isSpare: false)
+
+        let unread = BudgetSchedulerSignals(
+            cpuLatch: counting, criticalLatch: .initial, room: room, sample: sample, signals: BudgetSignals(),
             swapLatch: .initial)
-        #expect(overRate.critical)
+        #expect(unread.cpuSpare)
+        #expect(counting.advanced(cpuIdlePercent: nil, at: t0) == counting)
+
+        let read = BudgetSchedulerSignals(
+            cpuLatch: counting, criticalLatch: .initial, room: room, sample: sample,
+            signals: BudgetSignals(cpuIdlePercent: 10), swapLatch: .initial)
+        #expect(!read.cpuSpare)
     }
 
     @Test func everyLaneAdmitsWhenNoGateIsClosedAndRoomCoversItsPlaceholder() {
@@ -475,12 +643,13 @@ private let mb = 1_048_576 as UInt64
 
     @Test func theCriticalGateBlocksEveryLaneEvenWithNoLeaseLive() {
         for lane in BudgetLane.allCases {
-            for leases in [liveLeases(), []] {
+            for liveLeaseCount in [1, 0] {
                 let result = run(
-                    leases: leases,
+                    liveLeaseCount: liveLeaseCount,
                     queue: [waiter("w", lane)],
                     signals: BudgetSchedulerSignals(
-                        critical: true, pressureLevel: 4, roomMb: 50_000, swapMbPerSecond: 12))
+                        critical: true, criticalPressureLevel: 4, criticalSwapMbPerSecond: 12, roomMb: 50_000,
+                        swapMbPerSecond: 3))
                 #expect(result.admissions.isEmpty)
                 #expect(
                     result.waiting["w"]
@@ -531,8 +700,8 @@ private let mb = 1_048_576 as UInt64
 
     @Test func combinedGatesReportTheFirstClosedOneInCriticalDiskRoomSwappingCpuOrder() {
         let allClosed = BudgetSchedulerSignals(
-            cpuIdlePercent: 5, cpuSpare: false, critical: true, freeDiskMb: 100, pressureLevel: 4,
-            roomMb: 10, swapMbPerSecond: 200, swapping: true)
+            cpuIdlePercent: 5, cpuSpare: false, critical: true, criticalPressureLevel: 4,
+            criticalSwapMbPerSecond: 200, freeDiskMb: 100, roomMb: 10, swapMbPerSecond: 200, swapping: true)
         let queue = [waiter("w", .idle)]
         #expect(run(queue: queue, signals: allClosed).waiting["w"]?.reason == .critical)
 
@@ -597,34 +766,35 @@ private let mb = 1_048_576 as UInt64
         let strained = BudgetSchedulerSignals(
             cpuSpare: false, freeDiskMb: 500, roomMb: -2_000, swapMbPerSecond: 60, swapping: true)
         for lane in BudgetLane.allCases {
-            let result = run(leases: [], queue: [waiter("w", lane)], signals: strained)
+            let result = run(liveLeaseCount: 0, queue: [waiter("w", lane)], signals: strained)
             #expect(result.admissions == [BudgetAdmission(lane: lane, waiterId: "w")])
         }
     }
 
     @Test func aLoneRunNeverPassesTheCriticalGate() {
         let result = run(
-            leases: [],
+            liveLeaseCount: 0,
             queue: [waiter("w", .fast)],
-            signals: BudgetSchedulerSignals(critical: true, pressureLevel: 4, roomMb: 50_000))
+            signals: BudgetSchedulerSignals(critical: true, criticalPressureLevel: 4, roomMb: 50_000))
         #expect(result.admissions.isEmpty)
     }
 
     @Test func theLoneRunExceptionGoesToTheHighestPriorityHeadAndEndsOnceItIsAdmitted() {
         let strained = BudgetSchedulerSignals(cpuSpare: false, roomMb: 0)
         let ordered = run(
-            leases: [], queue: [waiter("i", .idle), waiter("d", .default)], signals: strained)
+            liveLeaseCount: 0, queue: [waiter("i", .idle), waiter("d", .default)], signals: strained)
         #expect(ordered.admissions.map(\.waiterId) == ["d"])
         #expect(ordered.waiting["i"] == BudgetWaitReason(reason: .room, roomMb: -4_096))
 
-        let same = run(leases: [], queue: [waiter("a", .fast), waiter("b", .fast)], signals: strained)
+        let same = run(
+            liveLeaseCount: 0, queue: [waiter("a", .fast), waiter("b", .fast)], signals: strained)
         #expect(same.admissions.map(\.waiterId) == ["a"])
         #expect(same.waiting["b"] == BudgetWaitReason(reason: .room, roomMb: -2_048))
     }
 
-    @Test func aLiveLeaseOfAnyKindEndsTheLoneRunException() {
+    @Test func aLiveLeaseEndsTheLoneRunException() {
         let result = run(
-            leases: [BudgetScheduledLease(lane: .idle, leaseId: "warming")],
+            liveLeaseCount: 1,
             queue: [waiter("w", .fast)],
             signals: BudgetSchedulerSignals(roomMb: 0))
         #expect(result.admissions.isEmpty)
@@ -678,13 +848,13 @@ private let mb = 1_048_576 as UInt64
     @Test func anAgedDefaultHeadStillMeetsTheCriticalGate() {
         let result = run(
             queue: [waiter("d", .default, queuedAt: at(-400)), waiter("f", .fast)],
-            signals: BudgetSchedulerSignals(critical: true, pressureLevel: 4, roomMb: 50_000))
+            signals: BudgetSchedulerSignals(critical: true, criticalPressureLevel: 4, roomMb: 50_000))
         #expect(result.admissions.isEmpty)
     }
 
     @Test func anAgedDefaultHeadBlockedOnlyBySwappingTakesTheLoneRunException() {
         let result = run(
-            leases: [],
+            liveLeaseCount: 0,
             queue: [waiter("f", .fast), waiter("d", .default, queuedAt: at(-400))],
             signals: BudgetSchedulerSignals(roomMb: 50_000, swapping: true))
         #expect(result.admissions.map(\.waiterId) == ["d", "f"])
@@ -692,8 +862,8 @@ private let mb = 1_048_576 as UInt64
 
     @Test func waitingReasonsCarryOnlyTheReadingsBehindEachReason() {
         let signals = BudgetSchedulerSignals(
-            cpuIdlePercent: 11.5, cpuSpare: false, critical: true, freeDiskMb: 9_000, pressureLevel: 4,
-            roomMb: 100, swapMbPerSecond: 190, swapping: true)
+            cpuIdlePercent: 11.5, cpuSpare: false, critical: true, criticalPressureLevel: 4,
+            criticalSwapMbPerSecond: 190, freeDiskMb: 9_000, roomMb: 100, swapMbPerSecond: 190, swapping: true)
         #expect(
             run(queue: [waiter("w", .idle)], signals: signals).waiting["w"]
                 == BudgetWaitReason(pressureLevel: 4, reason: .critical, swapMbPerSecond: 190))
@@ -741,10 +911,6 @@ private let mb = 1_048_576 as UInt64
         #expect(BudgetPolicy.formatTenths(3) == "3.0")
         #expect(BudgetPolicy.formatTenths(33.33) == "33.3")
         #expect(BudgetPolicy.formatTenths(-0.5) == "-0.5")
-        #expect(BudgetPolicy.pressureName(level: 1) == "normal")
-        #expect(BudgetPolicy.pressureName(level: 2) == "warning")
-        #expect(BudgetPolicy.pressureName(level: 4) == "critical")
-        #expect(BudgetPolicy.pressureName(level: 3) == "level 3")
     }
 
     private func waitingEvent(
@@ -802,11 +968,11 @@ private let mb = 1_048_576 as UInt64
             ),
             (
                 .idle, BudgetWaitReason(reason: .swapping, swapMbPerSecond: 35.5),
-                #"directa budget: waiting to run test "t" (idle lane): the Mac is swapping (35.5 MB/s), and this lane waits until swap traffic stays quiet for 90 seconds."#
+                #"directa budget: waiting to run test "t" (idle lane): the Mac is swapping (35.5 MB/s), and this lane waits until swap traffic stays quiet for 30 seconds."#
             ),
             (
                 .default, BudgetWaitReason(reason: .swapping),
-                #"directa budget: waiting to run test "t" (default lane): the Mac is swapping, and this lane waits until swap traffic stays quiet for 90 seconds."#
+                #"directa budget: waiting to run test "t" (default lane): the Mac is swapping, and this lane waits until swap traffic stays quiet for 30 seconds."#
             ),
             (
                 .idle, BudgetWaitReason(cpuIdlePercent: 12.3, reason: .cpuBusy),
@@ -921,7 +1087,7 @@ private let mb = 1_048_576 as UInt64
                 Load: swap unmeasured · CPU unmeasured · critical
                 Disk: unreadable
                 Leases: none
-                Queue:  empty
+                Queue: empty
                 """)
     }
 }
