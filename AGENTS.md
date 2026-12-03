@@ -66,7 +66,7 @@ Codebase map (depth: docs/architecture.md)
 
 Commands
 - make build: release build of the three products (directa, ddirecta, DirectaApp).
-- make test: the unit suites, always through make (never a bare swift test), as CI does; budget under 30s, the run prints the live timing. Needs Swift 6.3 or later: an older toolchain silently ignores the Makefile's TEST_PARALLEL_WIDTH cap, and the suites' deadlines then flake (CI's Toolchain step fails below 6.3).
+- make test [FILTER=<swift-testing filter>] [TEST_DEADLINE_SECONDS=<n>]: the unit suites, always through make (never a bare swift test; a narrowed run is `make test FILTER=...`), as CI does; budget under 30s, the run prints the live timing. A run past the deadline (default 240s) is killed and names the tests still running (docs/standards/testing.md). Needs Swift 6.3 or later: an older toolchain silently ignores the Makefile's TEST_PARALLEL_WIDTH cap, and the suites' deadlines then flake (CI's Toolchain step fails below 6.3).
 - scripts/test-narrow-pool.sh [swift-testing args | --self-test]: the unit suites on a pool narrowed to a CI runner's size, failing when a pool thread stays blocked. Run after adding a test that waits on a process, semaphore, or timer, or after touching a blocking helper; --self-test after editing scripts/narrow-pool/narrow-pool.c.
 - make dead-code: the unused-code gate, failing on any finding. Run only through the script (scripts/dead-code.sh), never a bare `periphery scan`. Run after deleting or moving code. CI does not run it; it needs Periphery at the version the script pins, installed locally (https://github.com/peripheryapp/periphery).
 - scripts/smoke.sh: the end-to-end gate, a zsh script run directly, never through bash. Run after touching the supervisor, wire protocol, CLI, or deep links.
@@ -101,6 +101,7 @@ Correctness and types
 Testing
 - Tests ship with every feature and cover logic and headlessly-verifiable behavior, never visuals (how the app looks is judged by rendering and viewing). Coverage stays above 80% of lines on DirectaKit and DirectaDaemonCore (how to measure: docs/standards/testing.md).
 - Tests use Swift Testing (@Test, #expect, #require), not XCTest. Suites run in parallel by default; anything sharing a daemon, socket, or port uses @Suite(.serialized).
+- A test run is always bounded by the deadline (scripts/run-tests.sh, the one home, used by make test, CI, and scripts/test-narrow-pool.sh). A hung test is a bug fixed at its cause, never a reason to raise TEST_DEADLINE_SECONDS.
 - Code-produced text (JSON, CLI output, error and hint lines, log lines, generated files) is asserted whole with ==, never by contains, prefix, or regex; app UI copy is never asserted verbatim (assert which message the code picked, and computed parts like counts and names whole). Validate a new test red then green; treat golden drift as a suspected regression before updating the golden.
 - A test guards a workflow: a decoration (a glyph, a color, a label) that moves no workflow gets no new test. Each test sits at the cheapest layer that proves its behavior.
 - Derive a test's expected value from what the code should do; never build it by transforming the observed output until the two match.

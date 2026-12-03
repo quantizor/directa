@@ -8,6 +8,10 @@ The bar: above 80% of lines on DirectaKit and DirectaDaemonCore.
 
 Measure with `swift test --enable-code-coverage`, which prints nothing itself, then `xcrun llvm-cov report` against `.build/debug/DirectaKitTests.xctest/Contents/MacOS/DirectaKitTests` plus `-object` for the DirectaDaemonCoreTests and DirectaCLITests binaries at the same layout (Swift Build writes one bundle per test target), with `-instr-profile=.build/out/Products/Debug/codecov/default.profdata` and `-ignore-filename-regex='(Tests|checkouts|\.build)/'`; read the Lines column, because the toolchain emits no branch data at all and every Branches row is zero.
 
+## Reading a run that hit the deadline
+
+`error: test run exceeded <N>s; tests still running:` lists each test (as `Target.Suite/name()`) whose Swift Testing `testStarted` event has no `testEnded`, `testSkipped`, or `testCancelled` event; a parameterized test is listed once, and a `(none: ...)` line means the hang sits outside any test body or before the first test.
+
 ## Test targets and helpers
 
 - Targets: DirectaKitTests is the unit-test target of record and holds the schema goldens; DirectaDaemonCoreTests drives a real Router over temp paths; DirectaCLITests covers CLI-only behavior with @testable import of the executable (argument parsing, lock notices, identity verdict).
