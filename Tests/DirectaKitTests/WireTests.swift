@@ -1084,16 +1084,6 @@ import Testing
         #expect(try Self.encoded(BudgetConfigureParams()) == "{}")
     }
 
-    @Test func aConfigureRequestReadsTheShareFromEitherKeyOrNone() throws {
-        #expect(
-            try Self.decoded(BudgetConfigureParams.self, from: #"{"usablePercent":55}"#)
-                == BudgetConfigureParams(sharePercent: 55))
-        #expect(
-            try Self.decoded(BudgetConfigureParams.self, from: #"{"sharePercent":60,"usablePercent":60}"#)
-                == BudgetConfigureParams(sharePercent: 60))
-        #expect(try Self.decoded(BudgetConfigureParams.self, from: "{}") == BudgetConfigureParams())
-    }
-
     @Test(arguments: [Int(Int32.min), -1, 0, Int(Int32.max) + 1])
     func anAcquireWhosePidIsOutOfRangeIsRefused(pid: Int) {
         #expect(

@@ -1153,28 +1153,9 @@ public struct BudgetReleaseParams: Codable, Equatable, Sendable {
     }
 }
 
-public struct BudgetConfigureParams: Codable, Equatable, Sendable {
-    public var sharePercent: Int?
+public typealias BudgetConfigureParams = BudgetConfigFile
 
-    private enum CodingKeys: String, CodingKey {
-        case sharePercent
-        case usablePercent
-    }
-
-    public init(sharePercent: Int? = nil) {
-        self.sharePercent = sharePercent
-    }
-
-    public init(from decoder: any Decoder) throws {
-        sharePercent = try BudgetPolicy.decodedSharePercent(from: decoder)
-    }
-
-    public func encode(to encoder: any Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encodeIfPresent(sharePercent, forKey: .sharePercent)
-        try container.encodeIfPresent(sharePercent, forKey: .usablePercent)
-    }
-
+extension BudgetConfigFile {
     public func refusal() -> WireError? {
         guard let sharePercent else { return nil }
         guard sharePercent >= BudgetPolicy.minSharePercent,

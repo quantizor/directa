@@ -5,6 +5,7 @@ public struct BudgetConfigFile: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case sharePercent
+        case usablePercent
     }
 
     public init(sharePercent: Int? = nil) {
@@ -12,12 +13,16 @@ public struct BudgetConfigFile: Codable, Equatable, Sendable {
     }
 
     public init(from decoder: any Decoder) throws {
-        sharePercent = try BudgetPolicy.decodedSharePercent(from: decoder)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sharePercent =
+            try container.decodeIfPresent(Int.self, forKey: .sharePercent)
+            ?? container.decodeIfPresent(Int.self, forKey: .usablePercent)
     }
 
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encodeIfPresent(sharePercent, forKey: .sharePercent)
+        try container.encodeIfPresent(sharePercent, forKey: .usablePercent)
     }
 }
 
@@ -332,6 +337,7 @@ public enum BudgetPolicy {
     public static let waitLinePrefix = "directa budget:"
     public static let warmFloorPercent = 25
 
+    private static let agedLaneOrder: [BudgetLane] = [.default, .fast, .idle]
     private static let bytesPerMb = 1_048_576.0
     private static let mbPerGb = 1_024.0
 
@@ -375,17 +381,6 @@ public enum BudgetPolicy {
         }.map { roundedToTenths($0 * 100) }
 
         return BudgetSignals(cpuIdlePercent: cpuIdlePercent, hasRates: true, swapMbPerSecond: swapMbPerSecond)
-    }
-
-    static func decodedSharePercent(from decoder: any Decoder) throws -> Int? {
-        let container = try decoder.container(keyedBy: OlderShareKeys.self)
-        return try container.decodeIfPresent(Int.self, forKey: .sharePercent)
-            ?? container.decodeIfPresent(Int.self, forKey: .usablePercent)
-    }
-
-    private enum OlderShareKeys: String, CodingKey {
-        case sharePercent
-        case usablePercent
     }
 
     public static func isCritical(pressureLevel: Int?, swapMbPerSecond: Double?) -> Bool {
@@ -487,15 +482,15 @@ public enum BudgetPolicy {
         admitting: while true {
             let defaultHeadAged =
                 waitingByLane[.default]?.first.map { now.timeIntervalSince($0.queuedAt) >= agingSeconds } ?? false
-            let order = defaultHeadAged ? [BudgetLane.default, .fast, .idle] : laneOrder
-            var isHighestPriority = true
+            let order = defaultHeadAged ? agedLaneOrder : laneOrder
+            var noHeadSeenYet = true
 
             for lane in order {
                 guard let head = waitingByLane[lane]?.first else { continue }
 
                 let closed = closedGates(lane: lane, roomMb: roomMb, signals: signals)
-                let loneRun = isHighestPriority && liveCount == 0 && !closed.contains(.critical)
-                isHighestPriority = false
+                let loneRun = noHeadSeenYet && liveCount == 0 && !closed.contains(.critical)
+                noHeadSeenYet = false
 
                 if (closed.isEmpty && signals.hasRates) || loneRun {
                     admissions.append(BudgetAdmission(lane: lane, waiterId: head.waiterId))
@@ -504,7 +499,9 @@ public enum BudgetPolicy {
                     liveCount += 1
                     continue admitting
                 }
-                if defaultHeadAged, lane == .default, closed == [.swapping] { continue }
+
+                let agedDefaultBlockedOnlyBySwapping = defaultHeadAged && lane == .default && closed == [.swapping]
+                if agedDefaultBlockedOnlyBySwapping { continue }
                 break
             }
             break
@@ -512,10 +509,11 @@ public enum BudgetPolicy {
 
         var waiting: [String: BudgetWaitReason] = [:]
         for lane in laneOrder {
-            for waiter in waitingByLane[lane] ?? [] {
-                let closed = closedGates(lane: lane, roomMb: roomMb, signals: signals)
-                waiting[waiter.waiterId] = waitReason(closed.first ?? .turn, roomMb: roomMb, signals: signals)
-            }
+            guard let waiters = waitingByLane[lane], !waiters.isEmpty else { continue }
+
+            let closed = closedGates(lane: lane, roomMb: roomMb, signals: signals)
+            let reason = waitReason(closed.first ?? .turn, roomMb: roomMb, signals: signals)
+            for waiter in waiters { waiting[waiter.waiterId] = reason }
         }
         return BudgetScheduleResult(admissions: admissions, waiting: waiting)
     }
@@ -589,11 +587,10 @@ public enum BudgetPolicy {
     }
 
     public static func formatTenths(_ value: Double) -> String {
-        let scaled = Int((value * 10).rounded())
+        let scaled = Int((roundedToTenths(value) * 10).rounded())
         let sign = scaled < 0 ? "-" : ""
         return "\(sign)\(abs(scaled) / 10).\(abs(scaled) % 10)"
     }
-
 }
 
 public enum BudgetWaitLine {
@@ -665,11 +662,13 @@ public enum BudgetStatusFormatter {
     public static func format(_ status: BudgetStatusResult, now: Date = Date()) -> String {
         var lines: [String] = []
 
-        let occupied = status.occupiedMb.map { BudgetPolicy.formatGb(mb: $0) } ?? "unreadable"
+        let physicalGb = BudgetPolicy.formatGb(mb: status.physicalMb)
+        let inUse =
+            status.occupiedMb.map { "\(BudgetPolicy.formatGb(mb: $0)) of \(physicalGb) GB in use" }
+            ?? "\(physicalGb) GB installed, use unreadable"
         let pressure =
             status.pressureLevel.map { SystemSample.pressureName(level: Int32(clamping: $0)) } ?? "unreadable"
-        lines.append(
-            "Memory: \(occupied) of \(BudgetPolicy.formatGb(mb: status.physicalMb)) GB in use · pressure \(pressure)")
+        lines.append("Memory: \(inUse) · pressure \(pressure)")
 
         lines.append(
             "Governed: \(BudgetPolicy.formatGb(mb: status.governedMb)) of \(BudgetPolicy.formatGb(mb: status.thresholdMb)) GB (\(status.sharePercent)% of RAM) · \(BudgetPolicy.formatGb(mb: status.devServerMb)) GB dev servers · \(BudgetPolicy.formatGb(mb: status.pendingMb)) GB pending · room \(BudgetPolicy.formatGb(mb: status.roomMb)) GB"

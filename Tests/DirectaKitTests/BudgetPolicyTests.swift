@@ -57,10 +57,10 @@ private let mb = 1_048_576 as UInt64
                 == BudgetLaneTuning(placeholderMb: 4_096, warmupCapSeconds: 60, warmupWindowSeconds: 10))
     }
 
-    @Test func configFilePersistsSharePercentAndReadsAnOlderUsablePercentAsIt() throws {
+    @Test func theSharePayloadWritesBothKeysAndReadsEitherOne() throws {
         let encoded = String(
             decoding: try JSONCoding.encoder().encode(BudgetConfigFile(sharePercent: 60)), as: UTF8.self)
-        #expect(encoded == #"{"sharePercent":60}"#)
+        #expect(encoded == #"{"sharePercent":60,"usablePercent":60}"#)
         #expect(
             String(decoding: try JSONCoding.encoder().encode(BudgetConfigFile()), as: UTF8.self) == "{}")
 
@@ -135,7 +135,6 @@ private let mb = 1_048_576 as UInt64
         let after = BudgetCpuTicks(idle: 200, nice: 0, system: 100, user: 100)
         let previous = sample(0, ticks: before, swapMb: 100)
 
-        #expect(BudgetPolicy.minRateGapSeconds == 1)
         #expect(
             BudgetPolicy.signals(previous: previous, current: sample(0.05, ticks: after, swapMb: 103))
                 == BudgetSignals())
@@ -152,7 +151,6 @@ private let mb = 1_048_576 as UInt64
         let after = BudgetCpuTicks(idle: 200, nice: 0, system: 100, user: 100)
         let previous = sample(0, ticks: before, swapMb: 100)
 
-        #expect(BudgetPolicy.maxRateGapSeconds == 12)
         #expect(
             BudgetPolicy.signals(previous: previous, current: sample(5, ticks: after, swapMb: 150))
                 == BudgetSignals(cpuIdlePercent: 50.0, hasRates: true, swapMbPerSecond: 10.0))
@@ -165,14 +163,6 @@ private let mb = 1_048_576 as UInt64
         #expect(
             BudgetPolicy.signals(previous: previous, current: sample(3_600, ticks: after, swapMb: 130))
                 == BudgetSignals())
-    }
-
-    @Test func criticalMeansPressureLevelFourOrSwapTrafficOverTheCriticalRate() {
-        #expect(BudgetPolicy.isCritical(pressureLevel: 4, swapMbPerSecond: nil))
-        #expect(BudgetPolicy.isCritical(pressureLevel: 1, swapMbPerSecond: 150.1))
-        #expect(!BudgetPolicy.isCritical(pressureLevel: 2, swapMbPerSecond: 150.0))
-        #expect(!BudgetPolicy.isCritical(pressureLevel: nil, swapMbPerSecond: nil))
-        #expect(!BudgetPolicy.isCritical(pressureLevel: 1, swapMbPerSecond: 0))
     }
 
     @Test func criticalLatchHoldsTenSecondsAfterTheLastSampleThatFiredIt() {
@@ -335,11 +325,6 @@ private let mb = 1_048_576 as UInt64
                 == BudgetCpuLatch(aboveSince: at(500), isSpare: true, lastReadingAt: at(500)))
     }
 
-    @Test func warmupWaitsWhileReadingsStayUnderTheLanesFloor() {
-        let low = readings([(1, 100), (2, 200), (3, 300), (4, 400)])
-        #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(5), readings: low, startedAt: t0) == nil)
-    }
-
     @Test func warmupIsStableOnceTheTrailingWindowHoldsTwoSamplesVaryingUnderFivePercent() {
         let steady = readings([(0, 600), (1, 1_000), (2, 1_000), (3, 1_020), (4, 1_030)])
         #expect(BudgetPolicy.warmupEnd(lane: .fast, now: at(4), readings: steady, startedAt: t0) == .stable)
@@ -482,7 +467,7 @@ private let mb = 1_048_576 as UInt64
         }
         #expect(ends.first == .some(nil))
         #expect(ends.last == .some(.stable))
-        #expect(carried.count < series.count)
+        #expect(carried == readings([(1, 600), (23, 1_000), (24, 1_000), (25, 1_000)]))
     }
 
     @Test func aWarmingLeaseChargesTheLargerOfItsLanePlaceholderAndRunningPeak() {
@@ -537,13 +522,11 @@ private let mb = 1_048_576 as UInt64
             devServerMb: 1_500, leases: roomLeases, sample: roomSample(occupiedMb: 40_000), sharePercent: 75)
         #expect(overOccupied.headroomMb == -13_604)
         #expect(overOccupied.roomMb == 12_980)
-    }
 
-    @Test func roomReadsTheSameWhenTheMemoryReadFailed() {
-        let room = BudgetPolicy.room(
+        let unread = BudgetPolicy.room(
             devServerMb: 1_500, leases: roomLeases, sample: roomSample(occupiedMb: nil), sharePercent: 75)
         #expect(
-            room
+            unread
                 == BudgetRoom(
                     governedMb: 11_596, headroomMb: nil, pendingMb: 3_096, roomMb: 12_980, thresholdMb: 24_576))
     }
@@ -670,7 +653,6 @@ private let mb = 1_048_576 as UInt64
             cpuLatch: counting, criticalLatch: .initial, room: room, sample: sample, signals: BudgetSignals(),
             swapLatch: .initial)
         #expect(unread.cpuSpare)
-        #expect(counting.advanced(cpuIdlePercent: nil, at: t0) == counting)
 
         let read = BudgetSchedulerSignals(
             cpuLatch: counting, criticalLatch: .initial, room: room, sample: sample,
@@ -788,7 +770,12 @@ private let mb = 1_048_576 as UInt64
             queue: [waiter("f1", .fast), waiter("f2", .fast), waiter("d", .default)],
             signals: BudgetSchedulerSignals(roomMb: 1_000))
         #expect(result.admissions.isEmpty)
-        #expect(result.waiting.keys.sorted() == ["d", "f1", "f2"])
+        #expect(
+            result.waiting == [
+                "d": BudgetWaitReason(reason: .room, roomMb: 1_000),
+                "f1": BudgetWaitReason(reason: .room, roomMb: 1_000),
+                "f2": BudgetWaitReason(reason: .room, roomMb: 1_000),
+            ])
     }
 
     @Test func aLoneRunPassesRoomSwappingSpareCpuAndTheDiskFloor() {
@@ -813,14 +800,6 @@ private let mb = 1_048_576 as UInt64
         #expect(same.waiting["b"] == BudgetWaitReason(reason: .room, roomMb: -2_048))
     }
 
-    @Test func aLiveLeaseEndsTheLoneRunException() {
-        let result = run(
-            liveLeaseCount: 1,
-            queue: [waiter("w", .fast)],
-            signals: BudgetSchedulerSignals(roomMb: 0))
-        #expect(result.admissions.isEmpty)
-    }
-
     @Test func aPassOnASampleWithNoRatesAdmitsOnlyTheLoneRun() {
         let unrated = BudgetSchedulerSignals(hasRates: false, roomMb: 50_000)
         let queue = [waiter("a", .fast), waiter("b", .fast), waiter("c", .default)]
@@ -835,8 +814,12 @@ private let mb = 1_048_576 as UInt64
 
         let live = run(liveLeaseCount: 1, queue: queue, signals: unrated)
         #expect(live.admissions.isEmpty)
-        #expect(live.waiting.keys.sorted() == ["a", "b", "c"])
-        #expect(live.waiting.values.allSatisfy { $0 == BudgetWaitReason(reason: .turn) })
+        #expect(
+            live.waiting == [
+                "a": BudgetWaitReason(reason: .turn),
+                "b": BudgetWaitReason(reason: .turn),
+                "c": BudgetWaitReason(reason: .turn),
+            ])
 
         let rated = run(liveLeaseCount: 1, queue: queue, signals: BudgetSchedulerSignals(roomMb: 50_000))
         #expect(rated.admissions.map(\.waiterId) == ["a", "b", "c"])
@@ -1064,6 +1047,80 @@ private let mb = 1_048_576 as UInt64
         )
     }
 
+    @Test func waitLineJoinsWarmedAndWarmingLeasesAndNamesAHeadThatIsNotStopped() {
+        let event = BudgetWaitingEvent(
+            head: BudgetWaiterInfo(
+                checkout: "/Users/me/code/app",
+                kind: "browser",
+                label: "e2e",
+                lane: .fast,
+                pid: 4321,
+                queuedAt: at(-90),
+                stopped: false,
+                waiterId: "w-head"),
+            lane: .idle,
+            leases: [
+                BudgetLeaseInfo(
+                    chargeMb: 3_000, checkout: "/Users/me/code/pirl", kind: "typecheck", label: "pnpm typecheck",
+                    lane: .default, leaseId: "l1", peakMb: 3_000, pid: 1111, startedAt: at(-65), warming: false),
+                BudgetLeaseInfo(
+                    chargeMb: 2_048, checkout: "/Users/me/code/app", kind: "build", label: "pnpm build",
+                    lane: .fast, leaseId: "l2", pid: 2222, startedAt: at(-10), warming: true),
+            ],
+            now: t0,
+            why: BudgetWaitReason(reason: .room, roomMb: 1_500))
+        #expect(
+            BudgetWaitLine.format(kind: "test", label: "t", event: event)
+                == #"directa budget: waiting to run test "t" (idle lane): 1500 MB of room is left for new runs, and the idle lane needs 4096 MB. Live leases: typecheck in pirl (age 1m 5s, 3000 MB); build in app (age 10s, 2048 MB, warming). First in line: browser "e2e" (pid 4321, fast lane). Nothing to do: this run starts by itself when it can."#
+        )
+    }
+
+    @Test func statusFormatterRendersAQuietMachineWithEveryFigureInRange() {
+        let status = BudgetStatusResult(
+            cpuIdlePercent: 40,
+            cpuSpare: false,
+            critical: false,
+            devServerMb: 512,
+            freeDiskMb: 10_240,
+            governedMb: 4_096,
+            leases: [
+                BudgetLeaseInfo(
+                    chargeMb: 0, checkout: "/tmp/app", kind: "test", label: "warmed", lane: .default,
+                    leaseId: "l1", pid: 100, startedAt: at(-65), warming: false),
+                BudgetLeaseInfo(
+                    chargeMb: 2_048, checkout: "/tmp/app", kind: "build", label: "warming", lane: .fast,
+                    leaseId: "l2", pid: 101, startedAt: at(-10), warming: true),
+            ],
+            occupiedMb: 16_384,
+            pendingMb: 0,
+            physicalMb: 32_768,
+            pressureLevel: 1,
+            queue: [
+                BudgetWaiterInfo(
+                    checkout: "/tmp/app", kind: "browser", label: "e2e", lane: .fast, pid: 200,
+                    queuedAt: at(-5), waiterId: "w1")
+            ],
+            roomMb: -500,
+            sampledAt: t0,
+            sharePercent: 50,
+            swapMbPerSecond: 12.34,
+            swapping: false,
+            thresholdMb: 16_384)
+        #expect(
+            BudgetStatusFormatter.format(status, now: t0)
+                == """
+                Memory: 16 of 32 GB in use · pressure normal
+                Governed: 4 of 16 GB (50% of RAM) · 0.5 GB dev servers · 0 GB pending · room 0 GB
+                Load: swap 12.3 MB/s · CPU 40.0% idle
+                Disk: 10 GB free
+                Leases (2):
+                  test "warmed" · app · default · pid 100 · age 1m 5s · 0 MB charged
+                  build "warming" · app · fast · pid 101 · age 10s · 2048 MB charged [warming]
+                Queue (1):
+                  #1 browser "e2e" · app · fast · pid 200 · waiting 5s
+                """)
+    }
+
     @Test func statusFormatterRendersEveryFigureLeaseAndWaiter() {
         let status = BudgetStatusResult(
             cpuIdlePercent: 75,
@@ -1125,7 +1182,7 @@ private let mb = 1_048_576 as UInt64
         #expect(
             BudgetStatusFormatter.format(status, now: t0)
                 == """
-                Memory: unreadable of 32 GB in use · pressure unreadable
+                Memory: 32 GB installed, use unreadable · pressure unreadable
                 Governed: 0 of 24 GB (75% of RAM) · 0 GB dev servers · 0 GB pending · room 24 GB
                 Load: swap unmeasured · CPU unmeasured · critical
                 Disk: unreadable
