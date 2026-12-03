@@ -205,7 +205,11 @@ The codebase map in depth, the reasoning behind each command, and the mechanism 
   - the identity of an ancestor of the chosen root: a child run whose parent stripped `DIRECTA_BUDGET_LEASE` joins its parent's lease
   - unless the chosen root is none: the acquire joins no lease
 
-  A joining acquire's connection is bound to the lease it joined, including a restored lease with no bound connection, and its holder identity is appended to the lease's `joinedHolders`.
+  A joining acquire's connection is bound to the lease it joined, including a restored lease with no bound connection.
+
+  When an acquire joins a lease, `BudgetCoordinator` handles its holder identity:
+  - the identity reads (pid recordable, identity readable at join time), differs from the row's `holder`, and is not already in `joinedHolders`: appends it to `joinedHolders` and rewrites `budget-leases.json`
+  - any other identity: leaves the row unchanged and writes nothing
 
   A release or close by a bound connection unbinds that connection only. A holder watch exists only for a restored lease's recorded holder that has not re-acquired, until that holder exits. A lease ends once it has neither a bound connection nor a holder watch:
   - a lease admitted by this daemon: when its last bound connection is gone
