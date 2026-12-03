@@ -233,7 +233,9 @@ public actor BudgetCoordinator {
                 continue
             }
             let lane = row.lane ?? .default
-            let record = PersistedBudgetLease(holder: holder, lane: lane, lease: row.lease, root: row.root ?? holder)
+            let isUnmeasuredLease = row.lane != nil && row.root == nil
+            let root = isUnmeasuredLease ? nil : row.root ?? holder
+            let record = PersistedBudgetLease(holder: holder, lane: lane, lease: row.lease, root: root)
             leases.append(LiveLease(connectionId: nil, lane: lane, record: record, warming: false))
             armHolderWatch(leaseId: leaseId, pid: holder.pid)
 

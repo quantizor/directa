@@ -1020,6 +1020,68 @@ import Testing
         try await holders.end(holder.pid, root.pid)
     }
 
+    @Test func aRestoredLeaseWithALaneAndNoRootStaysUnmeasuredAndJoinsNothing() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-restore-unmeasured")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let holder = try holders.spawn()
+        let other = try holders.spawn()
+        try seed(
+            [restoredRow(holder: holder.identity, lane: .fast, leaseId: "unmeasured", pid: 1)], in: dir)
+        let probes = MutableProbes()
+        probes.state.withLock {
+            $0.running[holder.pid] = holder.identity
+            $0.megabytes[holder.pid] = 800
+        }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
+        defer { Task { await coordinator.stop() } }
+        await coordinator.restore()
+
+        let restored = try #require(await coordinator.status().leases.first)
+        #expect(restored.leaseId == "unmeasured")
+        #expect(restored.pid == 1)
+        #expect(restored.peakMb == nil)
+        #expect(restored.chargeMb == BudgetPolicy.tuning(for: .fast).placeholderMb)
+
+        let fromHoldersTree = try await admit(
+            coordinator, acquireParams(checkout: dir, holderPid: other.pid, label: "fresh", pid: holder.pid))
+        #expect(fromHoldersTree.joinedAncestorPid == nil)
+        #expect(await leaseLabels(coordinator) == ["unmeasured", "fresh"])
+
+        try await holders.end(holder.pid, other.pid)
+    }
+
+    @Test func aRestoredLeaseWithNeitherALaneNorARootRootsAtItsHolder() async throws {
+        let dir = try TemporaryTree.directory(named: "budget-restore-older-row")
+        let holders = Holders()
+        defer { holders.killRemaining() }
+        let holder = try holders.spawn()
+        let other = try holders.spawn()
+        try seed([restoredRow(holder: holder.identity, leaseId: "older", pid: 1)], in: dir)
+        let probes = MutableProbes()
+        probes.state.withLock {
+            $0.running[holder.pid] = holder.identity
+            $0.megabytes[holder.pid] = 800
+        }
+        let coordinator = directCoordinator(in: dir, probes: probes.makeProbes())
+        defer { Task { await coordinator.stop() } }
+        await coordinator.restore()
+
+        let restored = try #require(await coordinator.status().leases.first)
+        #expect(restored.lane == .default)
+        #expect(restored.peakMb == 800)
+        #expect(restored.chargeMb == 800)
+
+        let fromHoldersTree = try await admit(
+            coordinator, acquireParams(checkout: dir, holderPid: other.pid, label: "fresh", pid: holder.pid))
+        #expect(
+            fromHoldersTree
+                == BudgetAcquireResult(joinedAncestorPid: 1, lane: .default, leaseId: "older"))
+        #expect(await leaseLabels(coordinator) == ["older"])
+
+        try await holders.end(holder.pid, other.pid)
+    }
+
     @Test func fifoOverRealSocketsAdmitsLanesInPriorityOrderWhenAGateOpens() async throws {
         let logDir = try TemporaryTree.directory(named: "budget-socket-log")
         let probes = MutableProbes {
@@ -1058,6 +1120,8 @@ import Testing
         #expect(admitted.map(\.label) == ["fast-run", "default-run", "idle-run"])
         #expect(admitted.map(\.queueDepth) == [0, 0, 0])
         for client in clients { await client.close() }
+        let reclaimed = try await eventually(within: .seconds(3)) { await env.coordinator.status().leases.isEmpty }
+        #expect(reclaimed)
     }
 
     @Test func sigkillOfLeasedProcessImmediatelyReclaimsLeaseAndAdmitsWaiter() async throws {
