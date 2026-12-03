@@ -3,6 +3,7 @@ set -u
 zmodload zsh/datetime
 
 repository_root=${0:A:h:h}
+bundle_log_dir=
 bundles=()
 test_extra_env=()
 test_helper=
@@ -83,14 +84,35 @@ helper_on_bundle() {
     "$test_helper" --test-bundle-path "$bundle" "$@" "$bundle" --testing-library swift-testing --event-stream-output-path "$TEST_EVENT_STREAM_PATH"
 }
 
+helper_on_bundle_logged() {
+  local bundle=$1
+  shift
+  if [[ -z $bundle_log_dir ]]; then
+    helper_on_bundle "$bundle" "$@"
+    return
+  fi
+  helper_on_bundle "$bundle" "$@" 2>&1 | tee "$bundle_log_dir/${bundle:t}.log"
+  return ${pipestatus[1]}
+}
+
 run_bundles() {
   local bundle ran=0 result=0 bundle_status
   for bundle in $bundles; do
     : > "$TEST_EVENT_STREAM_PATH"
-    helper_on_bundle "$bundle" "$@"
+    helper_on_bundle_logged "$bundle" "$@"
     bundle_status=$?
-    if (( bundle_status == 69 )) && ! grep -q '"kind":"testStarted"' "$TEST_EVENT_STREAM_PATH"; then
-      echo "skipped ${bundle:t}: the filter matched no tests"
+    if (( bundle_status == 139 )); then
+      echo "error: the test process crashed (exit 139) in ${bundle:t}; its crash report is a swiftpm-testing-helper entry in ~/Library/Logs/DiagnosticReports" >&2
+    fi
+    if ! grep -q '"kind":"testStarted"' "$TEST_EVENT_STREAM_PATH"; then
+      if (( bundle_status == 69 && $# > 0 )); then
+        echo "skipped ${bundle:t}: the filter matched no tests"
+        continue
+      fi
+      echo "error: no test started in ${bundle:t} (exit $bundle_status, empty event stream); the bundle ran nothing, so a pass would prove nothing" >&2
+      echo "fix: read the helper output above for why ${bundle:t} ran no tests" >&2
+      ran=$(( ran + 1 ))
+      result=1
       continue
     fi
     ran=$(( ran + 1 ))
@@ -111,84 +133,84 @@ run_bounded() {
     return 2
   fi
 
-  local width
-  width=$(make --no-print-directory -s test-parallel-width) || width=
-  if [[ -z $width ]]; then
-    echo "error: cannot read TEST_PARALLEL_WIDTH from the Makefile" >&2
-    echo "fix: run from a checkout whose Makefile has the test-parallel-width target" >&2
+  if [[ -z ${TEST_PARALLEL_WIDTH:-} ]]; then
+    echo "error: TEST_PARALLEL_WIDTH is not set; the Makefile exports it, so this script runs only through make" >&2
+    echo "fix: make test (or make test-narrow-pool)" >&2
     return 1
   fi
 
-  local root
+  local root runner=
   root=$(mktemp -d "$(getconf DARWIN_USER_TEMP_DIR)directa-run.XXXXXX") || return 1
   echo $$ > "$root/.owner"
   local events=$root/.events status_file=$root/.status
   local limit=$(( EPOCHSECONDS + deadline_seconds ))
 
+  trap 'kill_tagged "$root" "$runner"; [[ -z $runner ]] || kill -KILL $runner 2>/dev/null; rm -rf "$root"; exit 130' INT TERM
+
   {
-    export DIRECTA_TEST_RUN_ID=$root DIRECTA_TEST_TEMP_ROOT=$root SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH=$width TEST_EVENT_STREAM_PATH=$events
-    (( ${#test_extra_env} == 0 )) || export "${test_extra_env[@]}"
-    "$@"
-    echo $? > "$status_file"
-  } &
-  local runner=$!
+    {
+      export DIRECTA_TEST_RUN_ID=$root DIRECTA_TEST_TEMP_ROOT=$root SWT_EXPERIMENTAL_MAXIMUM_PARALLELIZATION_WIDTH=$TEST_PARALLEL_WIDTH TEST_EVENT_STREAM_PATH=$events
+      (( ${#test_extra_env} == 0 )) || export "${test_extra_env[@]}"
+      "$@"
+      echo $? > "$status_file"
+    } &
+    runner=$!
 
-  trap 'kill_tagged "$root" "$runner"; kill -KILL $runner 2>/dev/null; rm -rf "$root"; exit 130' INT TERM
+    local expired=0
+    while [[ ! -e $status_file ]] && kill -0 $runner 2>/dev/null; do
+      if (( EPOCHSECONDS >= limit )); then
+        expired=1
+        break
+      fi
+      sleep 0.5
+    done
 
-  local expired=0
-  while [[ ! -e $status_file ]] && kill -0 $runner 2>/dev/null; do
-    if (( EPOCHSECONDS >= limit )); then
-      expired=1
-      break
+    if (( expired )); then
+      kill_tagged "$root" "$runner"
+      drain_runner $runner
+      echo "error: test run exceeded ${deadline_seconds}s; tests still running:" >&2
+      local unfinished
+      if grep -q '"kind":"testStarted"' "$events" 2>/dev/null; then
+        unfinished=$(unfinished_tests "$events")
+        echo "${unfinished:-  (none: every test that started has finished, so the run hung outside a test body)}" >&2
+      else
+        echo "  (none: no test started, so the run hung before its first test)" >&2
+      fi
+      echo "fix: find why each hung test never returns and fix that cause; raising TEST_DEADLINE_SECONDS only hides a hang" >&2
+      rm -rf "$root"
+      return 124
     fi
-    sleep 0.5
-  done
 
-  if (( expired )); then
-    kill_tagged "$root" "$runner"
     drain_runner $runner
-    trap - INT TERM
-    echo "error: test run exceeded ${deadline_seconds}s; tests still running:" >&2
-    local unfinished
-    if grep -q '"kind":"testStarted"' "$events" 2>/dev/null; then
-      unfinished=$(unfinished_tests "$events")
-      echo "${unfinished:-  (none: every test that started has finished, so the run hung outside a test body)}" >&2
-    else
-      echo "  (none: no test started, so the run hung before its first test)" >&2
+
+    local test_status=1
+    [[ -s $status_file ]] && test_status=$(<"$status_file")
+
+    local pids
+    pids=$(tagged_pids "$root" "$runner")
+    if [[ -n $pids ]]; then
+      echo "error: the test run left processes running for $root:" >&2
+      ps -o pid=,command= -p "${(j:,:)${(f)pids}}" >&2 || echo "$pids" >&2
+      kill -KILL ${=pids} 2>/dev/null
+      echo "fix: a test must stop every process it spawns before it returns; the processes above were killed" >&2
+      rm -rf "$root"
+      return 1
     fi
-    echo "fix: find why each hung test never returns and fix that cause; raising TEST_DEADLINE_SECONDS only hides a hang" >&2
+
+    local left
+    left=$(find "$root" -mindepth 1 -maxdepth 1 ! -name .owner ! -name .events ! -name .status)
+    if [[ -n $left ]]; then
+      echo "error: the test run left temporary trees in $root:" >&2
+      echo "$left" >&2
+      echo "fix: each test's tree must be gone when it returns; see Tests/DirectaTestSupport/TemporaryTree.swift" >&2
+      return 1
+    fi
+
     rm -rf "$root"
-    return 124
-  fi
-
-  drain_runner $runner
-  trap - INT TERM
-
-  local test_status=1
-  [[ -s $status_file ]] && test_status=$(<"$status_file")
-
-  local pids
-  pids=$(tagged_pids "$root" "$runner")
-  if [[ -n $pids ]]; then
-    echo "error: the test run left processes running for $root:" >&2
-    ps -o pid=,command= -p "${(j:,:)${(f)pids}}" >&2 || echo "$pids" >&2
-    kill -KILL ${=pids} 2>/dev/null
-    echo "fix: a test must stop every process it spawns before it returns; the processes above were killed" >&2
-    rm -rf "$root"
-    return 1
-  fi
-
-  local left
-  left=$(find "$root" -mindepth 1 -maxdepth 1 ! -name .owner ! -name .events ! -name .status)
-  if [[ -n $left ]]; then
-    echo "error: the test run left temporary trees in $root:" >&2
-    echo "$left" >&2
-    echo "fix: each test's tree must be gone when it returns; see Tests/DirectaTestSupport/TemporaryTree.swift" >&2
-    return 1
-  fi
-
-  rm -rf "$root"
-  return $test_status
+    return $test_status
+  } always {
+    trap - INT TERM
+  }
 }
 
 main() {

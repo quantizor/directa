@@ -41,24 +41,15 @@ fi
 prepare_bundles || exit 1
 
 run=$(mktemp -d "$(getconf DARWIN_USER_TEMP_DIR)directa-narrow.XXXXXX") || exit 1
+bundle_log_dir=$run
 test_extra_env=(DYLD_INSERT_LIBRARIES="$library" NARROW_POOL_SAMPLE_DIR="$run")
 
-result=0
-ran=0
+run_bounded run_bundles "$@"
+result=$?
+
 for bundle in $bundles; do
   log=$run/${bundle:t}.log
-
-  run_bounded helper_on_bundle "$bundle" "$@" 2>&1 | tee "$log"
-  test_status=${pipestatus[1]}
-  if (( test_status == 69 )) && ! grep -q 'Test run started' "$log"; then
-    echo "skipped ${bundle:t}: the filter matched no tests"
-  else
-    ran=$(( ran + 1 ))
-    (( test_status == 0 )) || result=1
-  fi
-  if (( test_status == 139 )); then
-    echo "error: the test process crashed (exit 139) in ${bundle:t}; a crash inside the narrow-pool watcher shows up as a swiftpm-testing-helper crash report in ~/Library/Logs/DiagnosticReports" >&2
-  fi
+  [[ -e $log ]] || continue
 
   if ! grep -q '^\[narrow-pool\] cooperative pool narrowed' "$log"; then
     echo "error: the pool was never narrowed for ${bundle:t} (the library did not load into the test process)" >&2
@@ -73,8 +64,4 @@ for bundle in $bundles; do
   fi
   echo "run log: $log"
 done
-if (( ran == 0 )); then
-  echo "error: nothing matched ($*): no test in any test bundle matched those arguments; check the spelling of --filter" >&2
-  result=1
-fi
 exit $result

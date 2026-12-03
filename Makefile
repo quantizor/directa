@@ -1,7 +1,7 @@
 PREFIX ?= $(HOME)/.local
 SIGN_IDENTITY ?= $(shell scripts/signing-identity.sh)
 
-.PHONY: build test test-parallel-width dead-code sweep-test-temp sweep-swift-temp app dmg release-dmg install clean icon
+.PHONY: build test test-narrow-pool dead-code sweep-test-temp sweep-swift-temp app dmg release-dmg install clean icon
 
 build: sweep-swift-temp
 	swift build -c release --product directa
@@ -17,13 +17,13 @@ sweep-test-temp:
 sweep-swift-temp:
 	@scripts/sweep-swift-temp.sh
 
-TEST_PARALLEL_WIDTH := 16
+export TEST_PARALLEL_WIDTH := 16
 
 test: sweep-test-temp sweep-swift-temp
 	@scripts/run-tests.sh
 
-test-parallel-width:
-	@echo $(TEST_PARALLEL_WIDTH)
+test-narrow-pool: sweep-test-temp sweep-swift-temp
+	@scripts/test-narrow-pool.sh $(ARGS)
 
 app: build
 	scripts/make-app-bundle.sh "$(SIGN_IDENTITY)"
