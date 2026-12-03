@@ -82,7 +82,7 @@ The codebase map in depth, the reasoning behind each command, and the mechanism 
 
   Constants (`BudgetPolicy` holds each one in code; the sampling cadence is `BudgetCadence`, below):
   - `systemReserveMb`: max(2048, 10% of `physicalMb`)
-  - lane tuning, as `placeholderMb`, warm-up window, `warmupCapSeconds`: fast 2048 MB, 2 s, 30 s; default and idle 4096 MB, 10 s, 60 s
+  - lane tuning, as `placeholderMb`, warm-up window, `warmupCapSeconds`: fast 2048 MB, 2 s, 30 s; default 2048 MB, 10 s, 60 s; idle 4096 MB, 10 s, 60 s
   - `warmFloorPercent` 25, `stablePercent` 5
   - `swapHoldMbPerSecond` 50, `swapQuietSeconds` 30
   - `swapCriticalMbPerSecond` 150, `criticalPressureLevel` 4, `criticalHoldSeconds` 10
