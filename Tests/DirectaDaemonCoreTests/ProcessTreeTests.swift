@@ -83,11 +83,25 @@ import Testing
         #expect(owners == [10: 10, 11: 10, 12: 10])
     }
 
-    @Test func partitionByRootChargesALiveChildToItsRoot() async throws {
-        let root = try spawnReapedSessionLeader(["/bin/sleep", "30"])
-        defer { kill(root, SIGKILL) }
+    @Test func partitionByRootChargesALiveChildToItsRoot() throws {
+        let output = try makeOutputPipe()
+        defer { close(output.read) }
+        let spawned = Result {
+            try spawnReapedSessionLeader(
+                ["/bin/sh", "-c", "sleep 30 & echo \"child pid $!\"; wait"], stdoutFD: output.write)
+        }
+        close(output.write)
+        let root = try spawned.get()
+        let child = readPrintedPid("child", from: output.read)
+        defer {
+            kill(root, SIGKILL)
+            if let child { kill(child, SIGKILL) }
+        }
+        let childPid = try #require(child, "the root never reported its child")
+
         let owners = try #require(ProcessTree.partitionByRoot(of: [root, getpid()]))
         #expect(owners[root] == root)
+        #expect(owners[childPid] == root)
         #expect(owners[getpid()] == getpid())
     }
 

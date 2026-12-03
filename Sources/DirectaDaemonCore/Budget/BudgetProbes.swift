@@ -156,19 +156,24 @@ public struct BudgetProbes: Sendable {
             swapTrafficBytes: memory?.swapTrafficBytes)
     }
 
+    private static let hostPort = mach_host_self()
+
+    private static let pageBytes: vm_size_t? = {
+        var pageBytes: vm_size_t = 0
+        guard host_page_size(hostPort, &pageBytes) == KERN_SUCCESS, pageBytes > 0 else { return nil }
+        return pageBytes
+    }()
+
     static func readVirtualMemory() -> BudgetVirtualMemory? {
         var info = vm_statistics64_data_t()
         var count = mach_msg_type_number_t(
             MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
         let result = withUnsafeMutablePointer(to: &info) {
             $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+                host_statistics64(hostPort, HOST_VM_INFO64, $0, &count)
             }
         }
-        var pageBytes: vm_size_t = 0
-        guard result == KERN_SUCCESS, host_page_size(mach_host_self(), &pageBytes) == KERN_SUCCESS,
-            pageBytes > 0
-        else { return nil }
+        guard result == KERN_SUCCESS, let pageBytes else { return nil }
         return BudgetVirtualMemory(
             compressorPages: UInt64(info.compressor_page_count),
             internalPages: UInt64(info.internal_page_count),
@@ -185,7 +190,7 @@ public struct BudgetProbes: Sendable {
             MemoryLayout<host_cpu_load_info_data_t>.size / MemoryLayout<integer_t>.size)
         let result = withUnsafeMutablePointer(to: &info) {
             $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, $0, &count)
+                host_statistics(hostPort, HOST_CPU_LOAD_INFO, $0, &count)
             }
         }
         guard result == KERN_SUCCESS else { return nil }
@@ -204,10 +209,6 @@ public struct BudgetProbes: Sendable {
         return Int(bytes / 1_048_576)
     }
 
-    /** One pass over the process table: the `phys_footprint` of every process
-        charged to a dev server root or a lease root (`ProcessTree.partition`),
-        summed per root, and the identity of each running lease root (a dev
-        server root's identity is the supervisor's, so it is not read here). */
     static func readFootprints(devServerRoots: [pid_t], leaseRoots: [pid_t]) -> BudgetFootprints {
         var identities: [pid_t: ProcessIdentity] = [:]
         for root in leaseRoots where root > 0 {
