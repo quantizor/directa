@@ -561,25 +561,21 @@ final class DelayedSpawnLauncher: NeverAdopts {
 
 // MARK: - Ports
 
-/** The block of ports this test process binds. Two `swift test` runs at once
-    (two worktrees, or a run beside a debugger session) would otherwise bind
-    the same literal ports and fail each other with `port-held`, so each run
-    leases one block of `span` ports under an exclusive `flock` on a per-block
-    file in /tmp (machine-wide, like the ports themselves) and holds it for
-    the life of the process; the kernel drops the lock when the process
-    exits, however it exits. A run finding every block leased waits for one
-    to free. Every block stays clear of each range scripts/smoke.sh draws
-    from, which `theSuitePortBlocksAvoidEverySmokeRange` checks against the
-    script itself. A test names its port as an offset into the block
-    (`TestPorts.port(111)`), never as an absolute number. */
 enum TestPorts {
     static let bases = [45000, 46000, 47000, 48000]
     static let span = 1000
+    static let leaseDeadline = Duration.seconds(120)
+    static let leaseRetryMicroseconds: useconds_t = 100_000
+    static let probeTimeoutMs = 50
 
-    /** Leased on first use. */
+    struct BlockChoice: Equatable {
+        var heldPorts: [Int]
+        var leased: Range<Int>?
+        var leasedByOtherRuns: [Int]
+    }
+
     static let range: Range<Int> = lease()
 
-    /** Every port any run may lease, for the checks against smoke's ranges. */
     static var reserved: Range<Int> {
         (bases.min() ?? 0)..<((bases.max() ?? 0) + span)
     }
@@ -588,19 +584,62 @@ enum TestPorts {
 
     static func lockPath(base: Int) -> String { "/tmp/directa-test-ports-\(base).lock" }
 
-    private static func lease() -> Range<Int> {
-        while true {
-            for base in bases {
-                let descriptor = open(lockPath(base: base), O_RDONLY | O_CREAT | O_CLOEXEC, 0o644)
-                guard descriptor >= 0 else { continue }
-                if flock(descriptor, LOCK_EX | LOCK_NB) == 0 {
-                    /** Held open for the life of the process; closing it
-                        would release the lease. */
-                    return base..<(base + span)
-                }
-                close(descriptor)
+    static func chooseBlock(
+        bases: [Int], span: Int, tryLock: (Int) -> Bool, unlock: (Int) -> Void, isHeld: (Int) -> Bool
+    ) -> BlockChoice {
+        var choice = BlockChoice(heldPorts: [], leased: nil, leasedByOtherRuns: [])
+        for base in bases {
+            guard tryLock(base) else {
+                choice.leasedByOtherRuns.append(base)
+                continue
             }
-            usleep(100_000)
+            let held = (base..<(base + span)).filter(isHeld)
+            guard held.isEmpty else {
+                unlock(base)
+                choice.heldPorts.append(contentsOf: held)
+                continue
+            }
+            choice.leased = base..<(base + span)
+            return choice
+        }
+        return choice
+    }
+
+    static func exhaustedMessage(_ choice: BlockChoice, waited: Duration) -> String {
+        let held = choice.heldPorts.map(String.init).joined(separator: ", ")
+        let others = choice.leasedByOtherRuns.map(String.init).joined(separator: ", ")
+        return
+            "no test port block became free in \(waited): ports held by other programs: [\(held)]; blocks leased by other test runs: [\(others)]. Name a port's owner with `lsof -nP -iTCP:<port> -sTCP:LISTEN` and ask them to stop it, or wait for the other test runs to end."
+    }
+
+    private static func lease() -> Range<Int> {
+        let clock = ContinuousClock()
+        let started = clock.now
+        while true {
+            var descriptors: [Int: Int32] = [:]
+            let choice = chooseBlock(
+                bases: bases, span: span,
+                tryLock: { base in
+                    let descriptor = open(lockPath(base: base), O_RDONLY | O_CREAT | O_CLOEXEC, 0o644)
+                    guard descriptor >= 0 else { return false }
+                    guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+                        close(descriptor)
+                        return false
+                    }
+                    descriptors[base] = descriptor
+                    return true
+                },
+                unlock: { base in
+                    if let descriptor = descriptors.removeValue(forKey: base) { close(descriptor) }
+                },
+                isHeld: { port in
+                    let outcome = LoopbackProbe.probe(port: port, timeoutMs: probeTimeoutMs)
+                    return outcome == .listening || outcome == .timedOut
+                })
+            if let leased = choice.leased { return leased }
+            let waited = clock.now - started
+            if waited >= leaseDeadline { fatalError(exhaustedMessage(choice, waited: waited)) }
+            usleep(leaseRetryMicroseconds)
         }
     }
 }

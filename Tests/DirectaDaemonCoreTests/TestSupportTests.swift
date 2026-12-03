@@ -424,6 +424,52 @@ import os
         #expect(errno == EWOULDBLOCK)
     }
 
+    @Test func aBlockWithAPortSomeProgramHoldsIsSkippedAndReleased() {
+        var unlocked: [Int] = []
+        let choice = TestPorts.chooseBlock(
+            bases: [100, 200, 300], span: 10, tryLock: { _ in true }, unlock: { unlocked.append($0) },
+            isHeld: { $0 == 105 || $0 == 209 })
+
+        #expect(choice == TestPorts.BlockChoice(heldPorts: [105, 209], leased: 300..<310, leasedByOtherRuns: []))
+        #expect(unlocked == [100, 200])
+    }
+
+    @Test func aFreeFirstBlockIsLeasedWithoutTouchingTheOthers() {
+        var locked: [Int] = []
+        let choice = TestPorts.chooseBlock(
+            bases: [100, 200], span: 10, tryLock: { locked.append($0); return true }, unlock: { _ in },
+            isHeld: { _ in false })
+
+        #expect(choice == TestPorts.BlockChoice(heldPorts: [], leased: 100..<110, leasedByOtherRuns: []))
+        #expect(locked == [100])
+    }
+
+    @Test func aBlockAnotherTestRunHasLockedIsSkippedWithoutProbingItsPorts() {
+        var probed: [Int] = []
+        let choice = TestPorts.chooseBlock(
+            bases: [100, 200], span: 10, tryLock: { $0 != 100 }, unlock: { _ in },
+            isHeld: { probed.append($0); return false })
+
+        #expect(choice == TestPorts.BlockChoice(heldPorts: [], leased: 200..<210, leasedByOtherRuns: [100]))
+        #expect(probed == Array(200..<210))
+    }
+
+    @Test func whenEveryBlockIsTakenTheChoiceNamesWhoHoldsEach() {
+        let choice = TestPorts.chooseBlock(
+            bases: [100, 200, 300], span: 10, tryLock: { $0 != 300 }, unlock: { _ in }, isHeld: { $0 == 105 || $0 == 205 })
+
+        #expect(choice == TestPorts.BlockChoice(heldPorts: [105, 205], leased: nil, leasedByOtherRuns: [300]))
+    }
+
+    @Test func theExhaustedMessageNamesTheHeldPortsAndTheOtherRuns() {
+        let choice = TestPorts.BlockChoice(heldPorts: [45445, 45667], leased: nil, leasedByOtherRuns: [47000])
+
+        #expect(
+            TestPorts.exhaustedMessage(choice, waited: .seconds(120))
+                == "no test port block became free in 120.0 seconds: ports held by other programs: [45445, 45667]; blocks leased by other test runs: [47000]. Name a port's owner with `lsof -nP -iTCP:<port> -sTCP:LISTEN` and ask them to stop it, or wait for the other test runs to end."
+        )
+    }
+
     /** A test with two checkouts of one repository gets the second as a real
         directory beside the first, in the same scratch tree as the router's
         data and logs roots. */
