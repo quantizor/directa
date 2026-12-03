@@ -878,8 +878,6 @@ import Testing
 }
 
 @Suite struct BudgetWireTests {
-    private static let t0 = Date(timeIntervalSince1970: 1_752_868_000.000)
-
     private static let lease = BudgetLeaseInfo(
         chargeMb: 6_000,
         checkout: "/Users/me/code/app",
@@ -894,6 +892,8 @@ import Testing
 
     private static let leaseJson =
         #"{"chargeMb":6000,"checkout":"/Users/me/code/app","kind":"test","label":"pnpm test","lane":"default","leaseId":"lease-1","peakMb":5200,"pid":4242,"startedAt":"2025-07-18T19:46:40.000Z","warming":false}"#
+
+    private static let t0 = Date(timeIntervalSince1970: 1_752_868_000.000)
 
     private static let waiter = BudgetWaiterInfo(
         checkout: "/Users/me/code/app",
