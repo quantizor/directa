@@ -77,6 +77,7 @@ public actor BudgetCoordinator {
         /** nil for a lease restored from the file: no socket owns it until its
             holder re-acquires, and its holder's exit reclaims it. */
         var connectionId: UUID?
+        let lane: BudgetLane
         var peakMb: Int?
         var readingMb: Int?
         /** Only while warming: the opening reading and the trailing warm-up
@@ -86,8 +87,6 @@ public actor BudgetCoordinator {
         var warming: Bool
         var warmupEnd: BudgetWarmupEnd?
         var warmupSeconds: Double?
-
-        var lane: BudgetLane { record.lane ?? .default }
 
         var meter: BudgetLeaseMeter {
             BudgetLeaseMeter(lane: lane, peakMb: peakMb, readingMb: readingMb, warming: warming)
@@ -105,10 +104,6 @@ public actor BudgetCoordinator {
                 pid: record.lease.pid,
                 startedAt: record.lease.startedAt,
                 warming: warming)
-        }
-
-        var scheduled: BudgetScheduledLease {
-            BudgetScheduledLease(lane: lane, leaseId: record.lease.leaseId)
         }
     }
 
@@ -147,9 +142,10 @@ public actor BudgetCoordinator {
     }
 
     /** The latest machine sample with what carries from one sample to the
-        next: the rates it yields and the two latches. */
+        next: the rates it yields and the three latches. */
     private struct Observation {
         let cpuLatch: BudgetCpuLatch
+        let criticalLatch: BudgetCriticalLatch
         let devServerMb: Int
         let sample: BudgetMachineSample
         let signals: BudgetSignals
@@ -250,7 +246,7 @@ public actor BudgetCoordinator {
             }
             let record = PersistedBudgetLease(
                 holder: holder, lane: row.lane ?? .default, lease: row.lease, root: row.root ?? holder)
-            leases.append(LiveLease(connectionId: nil, record: record, warming: false))
+            leases.append(LiveLease(connectionId: nil, lane: record.lane ?? .default, record: record, warming: false))
             armHolderWatch(leaseId: leaseId, pid: holder.pid)
 
             /** The holder can exit between the identity read and the watch
@@ -612,12 +608,12 @@ public actor BudgetCoordinator {
         while true {
             let room = currentRoom(observation)
             let result = BudgetPolicy.schedule(
-                leases: leases.map(\.scheduled),
+                liveLeaseCount: leases.count,
                 now: now,
                 queue: queue.map(\.scheduled),
                 signals: BudgetSchedulerSignals(
-                    cpuLatch: observation.cpuLatch, room: room, sample: observation.sample,
-                    signals: observation.signals, swapLatch: observation.swapLatch))
+                    cpuLatch: observation.cpuLatch, criticalLatch: observation.criticalLatch, room: room,
+                    sample: observation.sample, signals: observation.signals, swapLatch: observation.swapLatch))
             lastWaiting = result.waiting
 
             skippedClosed = false
@@ -639,6 +635,7 @@ public actor BudgetCoordinator {
                 leases.append(
                     LiveLease(
                         connectionId: waiter.connectionId,
+                        lane: waiter.lane,
                         record: PersistedBudgetLease(
                             holder: recordableHolderIdentity(waiter.holderPid),
                             lane: waiter.lane,
@@ -916,6 +913,8 @@ public actor BudgetCoordinator {
         let current = Observation(
             cpuLatch: (observation?.cpuLatch ?? .initial).advanced(
                 cpuIdlePercent: signals.cpuIdlePercent, at: sample.at),
+            criticalLatch: (observation?.criticalLatch ?? .initial).advanced(
+                pressureLevel: sample.pressureLevel, swapMbPerSecond: signals.swapMbPerSecond, at: sample.at),
             devServerMb: devReadings.values.reduce(0, +),
             sample: sample,
             signals: signals,
@@ -941,12 +940,8 @@ public actor BudgetCoordinator {
             leases[index].readings = []
             return
         }
-        let tuning = BudgetPolicy.tuning(for: lane)
-        let floorMb = tuning.placeholderMb * BudgetPolicy.warmFloorPercent / 100
-        let windowStart = now.addingTimeInterval(-tuning.warmupWindowSeconds)
-        let readings = leases[index].readings
-        let opening = readings.first { $0.mb >= floorMb }
-        leases[index].readings = readings.filter { $0.at >= windowStart || $0 == opening }
+        leases[index].readings = BudgetPolicy.retainedWarmupReadings(
+            lane: lane, now: now, readings: leases[index].readings)
     }
 
     private func currentRoom(_ observation: Observation) -> BudgetRoom {
@@ -1065,9 +1060,7 @@ public actor BudgetCoordinator {
         return BudgetStatusResult(
             cpuIdlePercent: observation.signals.cpuIdlePercent,
             cpuSpare: observation.cpuLatch.isSpare,
-            critical: BudgetPolicy.isCritical(
-                pressureLevel: observation.sample.pressureLevel,
-                swapMbPerSecond: observation.signals.swapMbPerSecond),
+            critical: observation.criticalLatch.isOn,
             devServerMb: observation.devServerMb,
             freeDiskMb: observation.sample.freeDiskMb,
             governedMb: room.governedMb,

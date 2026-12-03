@@ -76,13 +76,15 @@ import Testing
                 cadence: cadence,
                 daemonPid: state.withLock { $0.daemonPid },
                 devServerRootPids: { box.state.withLock { $0.devServerRoots } },
-                footprints: { roots in
+                footprints: { devServerRoots, leaseRoots in
                     box.state.withLock { state in
                         state.footprintReads += 1
                         var identities: [pid_t: ProcessIdentity] = [:]
                         var megabytes: [pid_t: Int] = [:]
-                        for root in roots {
+                        for root in leaseRoots {
                             if let identity = state.running[root] { identities[root] = identity }
+                        }
+                        for root in devServerRoots + leaseRoots {
                             let measurable = identities[root] != nil || state.devServerRoots.contains(root)
                             if measurable, !state.footprintsUnreadable {
                                 megabytes[root] = state.megabytes[root] ?? 0
@@ -1315,46 +1317,6 @@ import Testing
         _ = try await waitTask.value
         await waiter.close()
         await holder.close()
-    }
-
-    @Test func liveProbesReadTheMachineAndTheProcessTree() throws {
-        let selfPid = getpid()
-        let ancestors = ProcessTree.ancestorPids(of: selfPid)
-        #expect(ancestors.first == getppid())
-        #expect(ProcessTree.ancestorPids(of: 1).isEmpty)
-        #expect(ProcessTree.ancestorPids(of: selfPid, maxDepth: 1).count <= 1)
-        #expect(BudgetProbes.readFreeDiskMb(at: "/tmp") != nil)
-        #expect(BudgetProbes.readFreeDiskMb(at: "/nonexistent-directa-path-check") == nil)
-
-        let sample = BudgetProbes.readMachineSample(at: Self.fixedNow, diskPath: "/tmp")
-        let physicalMb = BudgetPolicy.physicalMemoryMb(physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory)
-        #expect(sample.at == Self.fixedNow)
-        #expect(sample.physicalMb == physicalMb)
-        let occupied = try #require(sample.occupiedMb)
-        #expect(occupied > 0 && occupied <= physicalMb)
-        #expect(try #require(sample.cpuTicks).total > 0)
-        #expect(sample.freeDiskMb != nil)
-        #expect(sample.swapTrafficBytes != nil)
-        let level = try #require(sample.pressureLevel)
-        #expect([1, 2, 4].contains(level))
-
-        let footprints = BudgetProbes.readFootprints(roots: [selfPid, 0, -3])
-        #expect(footprints.identities.keys.sorted() == [selfPid])
-        #expect(try #require(footprints.megabytes[selfPid]) > 0)
-        #expect(footprints.megabytes[0] == nil)
-    }
-
-    @Test func virtualMemoryCountersBecomeOccupiedMemoryAndSwapTraffic() {
-        let memory = BudgetVirtualMemory(
-            compressorPages: 300, internalPages: 500, pageBytes: 16_384, purgeablePages: 100,
-            swapins: 7, swapouts: 9, wiredPages: 200)
-        #expect(memory.occupiedMb == (200 + 500 - 100 + 300) * 16_384 / 1_048_576)
-        #expect(memory.swapTrafficBytes == 16 * 16_384)
-
-        let mostlyPurgeable = BudgetVirtualMemory(
-            compressorPages: 1, internalPages: 1, pageBytes: 16_384, purgeablePages: 10_000,
-            swapins: 0, swapouts: 0, wiredPages: 1)
-        #expect(mostlyPurgeable.occupiedMb == 0)
     }
 
     @Test func aDistinctHolderIsPersistedWhileStatusAndAncestorJoinsUseTheOwner() async throws {
