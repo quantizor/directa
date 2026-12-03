@@ -89,7 +89,7 @@ The codebase map in depth, the reasoning behind each command, and the mechanism 
   - `swapHoldMbPerSecond` 50, `swapQuietSeconds` 30
   - `swapCriticalMbPerSecond` 150, `criticalPressureLevel` 4, `criticalHoldSeconds` 10
   - `cpuIdleAbovePercent` 25, `cpuSpareSeconds` 30
-  - `maxRateGapSeconds` 3
+  - `maxRateGapSeconds` 12
   - `agingSeconds` 180
   - disk floor (`diskWaitBelowMb`) 10 GB of free space
 
@@ -110,7 +110,7 @@ The codebase map in depth, the reasoning behind each command, and the mechanism 
   - `critical`: fires on `pressureLevel` 4 or on `swapMbPerSecond` over `swapCriticalMbPerSecond`, and stays on until `criticalHoldSeconds` pass after the last sample that fired it
   - `cpuSpare`: latches on once `cpuIdlePercent` stays above `cpuIdleAbovePercent` for `cpuSpareSeconds`; latches off at the first sample at or below it
 
-  `budget status` reports these figures, and its `critical`, `swapping`, and `cpuSpare` are the latches above. A rate (`swapMbPerSecond`, `cpuIdlePercent`) needs a previous sample taken at most `maxRateGapSeconds` earlier, so the first sample, every sample at the 5-second cadence, and the first sample after a system sleep carry no rates.
+  `budget status` reports these figures, and its `critical`, `swapping`, and `cpuSpare` are the latches above. A rate (`swapMbPerSecond`, `cpuIdlePercent`) needs a previous sample taken at most `maxRateGapSeconds` earlier, so only the first sample and the first sample after a longer gap (a system sleep, or an idle gap with no timer running) carry no rates. `budget.status` reports such a sample as it is and never takes a second sample.
 
   When a sample is missing a signal, `BudgetCoordinator`:
   - memory read failed: leaves `occupiedMb` and `headroomMb` absent
@@ -181,6 +181,8 @@ The codebase map in depth, the reasoning behind each command, and the mechanism 
   - `cpuSpare` off, idle lane: `cpu-busy`
   - every gate open, with another head going first: `turn`
   - unless no lease is live: the highest-priority head admits past every gate but `critical`
+
+  A `critical` wait reason carries the readings (`pressureLevel`, `swapMbPerSecond`) of the sample that last fired `critical`, so while the hold keeps `critical` on, the reason names the trouble that started it rather than the current, quieter sample.
 
   The waiter `BudgetPolicy.schedule` would admit next (the head of the first lane in the order above, the aging rule included) is the one a wait line names as first in line and the one checked for a stopped process (`T` state); `budget status` marks only that waiter's `stopped`.
 
