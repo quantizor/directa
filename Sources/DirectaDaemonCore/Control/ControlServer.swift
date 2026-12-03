@@ -510,16 +510,13 @@ public actor Router {
                 return try respond(id: head.id, result: try await groupUp(params))
             case .groupDown:
                 let params = try Self.decodeProjectScoped(GroupParams.self, from: line, using: decoder)
-                let result = try await groupDown(params)
-                await budgetForInvalidation()?.devServersChanged()
-                return try respond(id: head.id, result: result)
+                return try respond(id: head.id, result: try await groupDown(params))
             case .serverStop:
                 let target = try Self.decodeProjectScoped(
                     ServerTargetParams.self, from: line, using: decoder)
                 try await refuseWhileDeferred(project: target.project, name: target.name)
                 let supervisor = try await resolvedSupervisor(target)
                 let stopped = await supervisor.stop(reason: "requested by stop")
-                await budgetForInvalidation()?.devServersChanged()
                 DirectaLog.daemon.info("stop \(target.name)@\(target.project)")
                 return try respond(id: head.id, result: ServerResult(server: stopped))
             case .serverRestart:
@@ -773,18 +770,16 @@ public actor Router {
         boot restores what was running. A deferred survivor no supervisor owns
         is stopped too (`drainDeferredSurvivor`), so a shutdown or uninstall
         leaves no server running unsupervised. */
-    /** Called by `ControlServer` when a client socket closes, reclaiming any
-        machine budget leases or queued waiters bound to that connection. */
     public func connectionClosed(_ connectionId: UUID) async {
-        await budgetForInvalidation()?.connectionClosed(connectionId)
+        await liveBudget()?.connectionClosed(connectionId)
     }
 
-    private func budgetForInvalidation() -> BudgetCoordinator? {
+    private func liveBudget() -> BudgetCoordinator? {
         budgetOverride ?? budgetStorage
     }
 
     private func resolvedBudget() -> BudgetCoordinator {
-        if let existing = budgetOverride ?? budgetStorage {
+        if let existing = liveBudget() {
             return existing
         }
         let registry = self.registry
@@ -803,7 +798,8 @@ public actor Router {
                 },
                 isRegisteredProject: { path in
                     await registry.project(path) != nil
-                }))
+                }),
+            statusChanges: events.changes)
         budgetStorage = coordinator
         return coordinator
     }
