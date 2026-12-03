@@ -24,7 +24,7 @@ Identity and stack
 
 Codebase map (depth: docs/architecture.md)
 - Sources/DirectaKit: shared core, the unit-test target of record.
-  - Budget/BudgetPolicy.swift: machine-wide budget constants, budget/core math, health floors, fast-lane priority + pressure-gated burst scheduler with anti-starvation, worker scaling, persisted `BudgetConfigFile`, wait-line and status formatters.
+  - Budget/BudgetPolicy.swift: machine-wide budget constants, budget/core math, health floors, fast-lane priority + pressure-gated burst scheduler with anti-starvation, worker scaling, persisted `BudgetConfigFile`, wait-line and status formatters. Budget/BudgetLog.swift: `BudgetLogRecord` and `BudgetLogEvent` schema for `<logsDir>/daemon/budget.log`.
   - Model/Models.swift: specs, phases, ServerStatus. displayPort is the one home for which port field a human sees; ServerPhase.hasLiveRun(pid:) (surfaced as ServerStatus.hasLiveRun) for whether a process is alive; ServerStatus.heldPorts(claim:) for which ports a server holds. ServerSpec.validationErrors screens a registered spec like a committed one.
   - Protocol/Wire.swift: JSONCoding, typed request/response/event frames, NDJSON framing, stable error codes, ProjectScoped (conformed to by every project-scoped params struct so the Router canonicalizes at decode).
   - Client/DaemonClient.swift: the socket client actor the CLI and app share.
@@ -46,7 +46,7 @@ Codebase map (depth: docs/architecture.md)
   - Log/DirectaLog.swift (OSLog facade); Events/: DaemonRestartBurstCounter, EventDetailFormats (the one home for event detail strings a reader interprets).
   - Telemetry/: DaemonActivity, TelemetryRecords, TelemetryCadence, TelemetryLog, DaemonIncident (docs/macos-lifecycle.md "Daemon telemetry").
 - Sources/DirectaDaemonCore: daemon logic as a library.
-  - Budget/: BudgetCoordinator (actor owning leases, FIFO wait queue, coalesced probes, zero-idle-CPU ticker, persisted `budget.json` and `budget-leases.json`) and BudgetProbes (Darwin `sysctlbyname`, `statfs`, `PROC_PIDTBSDINFO`, single-pass dev-server footprint).
+  - Budget/: BudgetCoordinator (actor owning leases, FIFO wait queue, coalesced probes, zero-idle-CPU ticker, persisted `budget.json` and `budget-leases.json`, durable `daemon/budget.log`) and BudgetProbes (Darwin `sysctlbyname`, `statfs`, `PROC_PIDTBSDINFO`, single-pass dev-server footprint).
   - Supervisor/ServerSupervisor.swift: per-server actor (spawn, spool capture, phase machine, ensure/wait, teardown). RunTeardown owns signalRun, grace waits, and escalation as the one signalling path.
   - Supervisor/ProcessTree.swift: liveDescendants is the one home for the four-source descendant union; narrowed/isAlive for turning a pid read off disk or the wire into a kernel call.
   - Supervisor/ProcessLauncher.swift (LaunchdJobLauncher under the SMAppService agent; reports SpawnedProcess with root ProcessIdentity captured at spawn); Supervisor/ExitWatcher.swift, the one process-wide exit watcher.

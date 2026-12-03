@@ -791,6 +791,11 @@ public actor Router {
         let coordinator = BudgetCoordinator(
             configFile: paths.budgetConfigFile,
             leasesFile: paths.budgetLeasesFile,
+            log: TelemetryLog(
+                directory: paths.daemonTelemetryDir,
+                fileName: BudgetLogRecord.fileName,
+                keepRotated: BudgetLogRecord.keepRotated,
+                maxBytes: BudgetLogRecord.maxBytes),
             probes: BudgetProbes.live(
                 dataDir: paths.dataDir,
                 devServerRootPids: { [weak self] in
@@ -1192,9 +1197,7 @@ public actor Router {
                 ) { $0.phase = .stopped }
                 continue
             }
-            guard FileManager.default.fileExists(atPath: item.project),
-                await registry.isTrusted(project: item.project)
-            else { continue }
+            guard FileManager.default.fileExists(atPath: item.project) else { continue }
             let id = serverID(project: item.project, name: item.spec.name)
             let wasResident = supervisors[id] != nil
             let supervisor = await self.supervisor(project: item.project, spec: item.spec)
@@ -1205,12 +1208,12 @@ public actor Router {
                     target: ServerTargetParams(name: item.spec.name, project: item.project),
                     supervisor: supervisor, trigger: .autonomous(reason: reason))
             } catch let error as WireError {
-                if !wasResident { supervisors.removeValue(forKey: id) }
+                await evictIfIdle(id: id, supervisor: supervisor, wasResident: wasResident)
                 DirectaLog.daemon.error(
                     "\(reason) skip \(item.spec.name)@\(item.project): \(error.message)")
                 continue
             } catch {
-                if !wasResident { supervisors.removeValue(forKey: id) }
+                await evictIfIdle(id: id, supervisor: supervisor, wasResident: wasResident)
                 DirectaLog.daemon.error(
                     "\(reason) skip \(item.spec.name)@\(item.project): \(error.localizedDescription)")
                 continue
@@ -1219,6 +1222,15 @@ public actor Router {
             DirectaLog.daemon.info("recover start \(item.spec.name)@\(item.project)")
             _ = await supervisor.start()
         }
+    }
+
+    /** Drops a supervisor `startRecovered` just allocated when `prepareSpawn`
+        refused it, only if nothing else started a run on it while suspended. */
+    private func evictIfIdle(id: String, supervisor: ServerSupervisor, wasResident: Bool) async {
+        guard !wasResident, supervisors[id] === supervisor else { return }
+        let status = await supervisor.status()
+        guard !status.hasLiveRun, supervisors[id] === supervisor else { return }
+        supervisors.removeValue(forKey: id)
     }
 
     /** Decides every survivor boot restore deferred, once launchd's job list
@@ -1969,7 +1981,8 @@ public actor Router {
             let failure = await serverNotFound(name: target.name, project: target.project)
             throw failure
         }
-        if resolved.fileNames.contains(target.name) {
+        let hasLocalOverlay = LocalOverlay.load(project: target.project)?.servers?[target.name] != nil
+        if resolved.fileNames.contains(target.name) || hasLocalOverlay {
             let trusted = await registry.isTrusted(project: target.project)
             switch trigger {
             case .userCommand:
@@ -2760,7 +2773,8 @@ public actor Router {
         paused for a start that cannot come. */
     private func waitUnderLiveLock(project: String, spec: ServerSpec) async -> Bool {
         guard let merged = try? await mergedSpecs(project: project) else { return false }
-        if merged.fileNames.contains(spec.name) {
+        let hasLocalOverlay = LocalOverlay.load(project: project)?.servers?[spec.name] != nil
+        if merged.fileNames.contains(spec.name) || hasLocalOverlay {
             let trusted = await registry.isTrusted(project: project)
             if !trusted { return false }
         }

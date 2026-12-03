@@ -505,6 +505,39 @@ private final class LockedArray: Sendable {
         #expect(marks.last?.label == "line 199")
     }
 
+    @Test func customFileNameRotatesBesideTelemetryLogWithoutCollision() throws {
+        let directory = try temporaryDirectory()
+        let start = try date("2026-09-26T10:00:00.000Z")
+        let telemetry = TelemetryLog(directory: directory, keepRotated: 2, maxBytes: 1000)
+        telemetry.append(mark(0, at: start))
+        telemetry.close()
+
+        let budget = TelemetryLog(
+            directory: directory, fileName: BudgetLogRecord.fileName, keepRotated: 2, maxBytes: 1000)
+        for index in 0..<40 {
+            budget.append(
+                BudgetLogRecord(
+                    checkout: "/tmp/proj",
+                    event: .admitted,
+                    kind: "test",
+                    label: "run-\(index)",
+                    memoryMb: 1_024,
+                    pid: 100 + index,
+                    time: start.addingTimeInterval(Double(index))))
+        }
+        budget.close()
+
+        let names = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+        #expect(names == ["budget.log", "budget.log.1", "budget.log.2", "telemetry.log"])
+        let telemetryLines = try decoded(
+            TelemetryLog.lastLines(in: directory, count: 10, keepRotated: 2), as: TelemetryMark.self)
+        #expect(telemetryLines == [mark(0, at: start)])
+        let budgetLines = try decoded(
+            TelemetryLog.lastLines(in: directory, count: 100, fileName: BudgetLogRecord.fileName, keepRotated: 2),
+            as: BudgetLogRecord.self)
+        #expect(budgetLines.last?.label == "run-39")
+    }
+
     @Test func timesAreClampedMonotonicAcrossAReopen() throws {
         let directory = try temporaryDirectory()
         let later = try date("2026-09-26T10:00:05.000Z")

@@ -35,7 +35,7 @@ public enum AgentContext {
         repo whenever `ddirecta` is reachable, even when the repo has no
         `devservers.json` or is untrusted. Contains zero project-supplied text. */
     public static let budgetDirective =
-        "Machine budget: wrap heavy local runs (tests, typecheck, builds, browser suites) with `directa budget run --mb <N> -- <cmd>` (or `directa budget hold --mb <N> --json` for multi-command scripts; `directa budget status --json` to inspect) so parallel sessions share this Mac's RAM and CPU."
+        "Machine budget: wrap heavy local runs (tests, typecheck, builds, browser suites) with `directa budget run --mb <N> -- <cmd>` (or `directa budget hold --mb <N> --json` for multi-command scripts; `directa budget status --json` to inspect) so parallel sessions share this Mac's RAM and CPU. Size `--mb` to actual peak RAM (typical: 512-1024 lint or single-file test, 2048 typecheck or small build, 4000-8000 full test or browser suite); over-claiming fills the budget and loses fast-lane priority."
 
     /** Which agent harness is asking, so the monitor-tool line names a tool
         that harness actually has (Claude Code's Monitor, Grok Build's
@@ -122,9 +122,20 @@ public enum AgentContext {
             already produced one report naming a private project. */
         lines.append(
             "Report directa's own problems: if it misbehaves, surprises you, or a missing capability slows you down, flag it (a line in ~/code/directa/BACKLOG.md, or tell the user) rather than silently working around it. Report directa's behavior and how to reproduce it generically, never this project's name, paths, hosts, ports, or log lines: that file lives outside this project.")
-        lines.append(closingTag)
-        let text = lines.joined(separator: "\n")
-        return text.count > maxLength ? String(text.prefix(maxLength)) + "\n" + closingTag : text
+        let full = (lines + [closingTag]).joined(separator: "\n")
+        guard full.count > maxLength else { return full }
+        /** Truncate on whole-line boundaries so no line's trailing privacy or
+            safety clause can be sliced off mid-sentence. */
+        let limit = maxLength - closingTag.count - 1
+        var kept: [String] = []
+        var used = 0
+        for line in lines {
+            let added = kept.isEmpty ? line.count : line.count + 1
+            if used + added > limit { break }
+            kept.append(line)
+            used += added
+        }
+        return (kept + [closingTag]).joined(separator: "\n")
     }
 
     /** A server that warrants attention: broken outright, degraded, or running
