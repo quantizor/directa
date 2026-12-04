@@ -1,56 +1,5 @@
 import Foundation
 
-/** fixture-server: the test double for a real dev server. Modes compose:
-    --listen-tcp PORT      accept TCP connections (healthcheck target)
-    --exit-after SECONDS   terminate itself after a delay
-    --code N               exit code to use with --exit-after
-    --spawn-grandchild     spawn a `sleep 1000` child (group-kill verification).
-                           Foundation's Process puts it in its OWN process group,
-                           so a group-directed kill cannot reach it and only the
-                           daemon's descendant snapshot can find it
-    --grandchild-after S   delay that spawn (or the --setsid-listener spawn),
-                           which is what puts it past the supervisor's early
-                           snapshot and makes the teardown race deterministic
-                           instead of load-dependent
-    --setsid-listener PORT spawn a copy of this fixture listening on PORT in a
-                           session of its own (POSIX_SPAWN_SETSID), so neither
-                           the root's group nor its session can reach it and
-                           only a descendant snapshot taken while the root
-                           still parents it can. Prints `setsid listener pid N`
-    --exit-after-spawn     exit with --code the moment the setsid listener is
-                           spawned, so no snapshot refresh can land between the
-                           spawn and the root's exit
-    --orphan-grandchild    background a `sleep 1000` through a shell that then
-                           exits, so the sleep reparents away from this process
-                           but keeps its session. A parent-chain sweep can no
-                           longer find it; only a session sweep can. Prints
-                           `grandchild pid N` so a teardown test can verify it
-    --orphan-grandchild-ignterm
-                           same, but the shell traps SIGTERM to ignore, and the
-                           backgrounded sleep inherits that ignore: it answers
-                           the first SIGTERM pass by ignoring it, so only an
-                           escalation pass can reach it
-    --ignore-sigterm       install SIG_IGN for SIGTERM (escalation verification)
-    --emit-binary          write raw non-UTF8 bytes into stdout once
-    --err-lines N          write N lines to stderr at startup (error-tally fixture)
-    --flood                write lines as fast as possible, only while the
-                           process that started this one lives: a flood exits
-                           when that process exits, or at once if it is gone
-                           before the watch is armed (ppid already 1), so a
-                           test run killed part way never leaves one burning
-                           a core under launchd. No other mode is tied to its
-                           parent, since the teardown fixtures exist to
-                           outlive theirs
-    --print-file PATH      print `config: <first line>` of PATH once at startup,
-                           which is how a watch test proves the RESTARTED process
-                           read the new file rather than only that a pid changed
-    --touch-file PATH      rewrite PATH every 300ms (self-write loop fixture)
-    --quiet                print no heartbeats, for a test that writes the
-                           spool itself: the fixture's stdout keeps its own
-                           offset, so a heartbeat flushed later overwrites
-                           the test's bytes
-    Default behavior: print a heartbeat line every 200ms. */
-
 var listenPort: UInt16?
 var exitAfter: Double?
 var exitCode: Int32 = 0

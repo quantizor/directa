@@ -7,8 +7,6 @@ import os
 
 @testable import DirectaDaemonCore
 
-/** A `wait` started in the background, so a test can tell parked from
-    answered without sleeping: `result` stays nil until the wait returns. */
 private final class ParkedWait: Sendable {
     private let answer = OSAllocatedUnfairLock<AwaitChangeResult?>(initialState: nil)
 
@@ -31,8 +29,6 @@ private final class ParkedWait: Sendable {
     }
 }
 
-/** The generation half of a token, for a test that asserts how many times a
-    source bumped. Tokens are opaque to clients; only tests read this. */
 private func generation(of token: String) throws -> UInt64 {
     try #require(token.split(separator: "-").last.flatMap { UInt64($0) })
 }
@@ -99,6 +95,33 @@ struct StatusChangeSignalTests {
         #expect(await signal.wait(after: token, timeoutSeconds: 30).changed)
     }
 
+    @Test func aCancelledWaitAnswersNotChangedAtOnceWhetherParkedOrCancelledBeforeItStarted() async throws {
+        let signal = StatusChangeSignal()
+        let token = signal.token
+        let unchanged = AwaitChangeResult(changed: false, token: token)
+
+        let answer = OSAllocatedUnfairLock<AwaitChangeResult?>(initialState: nil)
+        let parked = Task {
+            let result = await signal.wait(after: token, timeoutSeconds: 30)
+            answer.withLock { $0 = result }
+        }
+        #expect(try await !eventually(within: .milliseconds(100)) { answer.withLock { $0 } != nil })
+        parked.cancel()
+        #expect(try await firstAnswer(within: .seconds(2)) { answer.withLock { $0 } } == unchanged)
+
+        let alreadyCancelled = Task {
+            while !Task.isCancelled { await Task.yield() }
+            return await signal.wait(after: token, timeoutSeconds: 30)
+        }
+        alreadyCancelled.cancel()
+        let settled = OSAllocatedUnfairLock<AwaitChangeResult?>(initialState: nil)
+        Task {
+            let result = await alreadyCancelled.value
+            settled.withLock { $0 = result }
+        }
+        #expect(try await firstAnswer(within: .seconds(2)) { settled.withLock { $0 } } == unchanged)
+    }
+
     @Test func wireTimeoutsClampToTheCapWithoutTrapping() {
         #expect(StatusChangeSignal.clampedWaitSeconds(1e30) == 60)
         #expect(StatusChangeSignal.clampedWaitSeconds(61) == 60)
@@ -133,10 +156,6 @@ struct StatusChangeSignalTests {
             paths: env.paths, projectPath: env.project, registry: Registry(paths: env.paths), spec: spec)
     }
 
-    /** `.stopping` posts no event (the stopped event comes when the process is
-        gone), so only the phase's own bump can release this wait. A server
-        that ignores SIGTERM holds the phase there until the grace window
-        ends. */
     @Test func aPhaseTransitionThatPostsNoEventStillReleasesAParkedWait() async throws {
         let fixture = try #require(fixtureServerExecutable())
         let port = TestPorts.port(727)
@@ -161,16 +180,9 @@ struct StatusChangeSignalTests {
         #expect(eventsDuring == eventsBefore)
     }
 
-    /** The scan that finds a server's first port runs after the healthy event
-        is written. It is held on a latch so the wait is parked before the port
-        arrives, and no event follows it, so only `recordObservedPort`'s bump
-        can release the wait. */
     @Test func aFirstObservedPortReleasesAParkedWaitWithNoNewEvent() async throws {
         let env = try makeRouterEnv(named: "changes-first-port")
         let events = EventStore(url: env.paths.eventsFile)
-        /** The override runs on a system lane thread, so it holds the scan
-            with a semaphore; the deadline frees the thread if the test fails
-            before opening it. */
         let scanned = DispatchSemaphore(value: 0)
         let port = TestPorts.port(728)
         let supervisor = supervisor(
@@ -228,7 +240,6 @@ struct StatusChangeSignalTests {
             return status.observedPort == port && status.lastHealthCheck != nil
         }
         try #require(settled)
-        /** Health probes keep running; a repeat of the same port must move nothing. */
         let token = events.changes.token
         #expect(try await !eventually(within: .milliseconds(500)) { events.changes.token != token })
         _ = await supervisor.stop(graceSeconds: 1, reason: "test cleanup")
@@ -363,10 +374,6 @@ struct StatusChangeSignalTests {
     }
 }
 
-/** `ControlServer.receiveLoop` counts each request in `DaemonActivity` so the
-    telemetry can name what is stuck. A parked `server.awaitChange` is meant to
-    wait, so it is left out. Needs the real socket path, below the typed
-    client, which blocks its caller. */
 @Suite(.temporaryTree) struct AwaitChangeActivityTests {
     private func connect(_ socketPath: String) throws -> Int32 {
         let sock = socket(AF_UNIX, SOCK_STREAM, 0)

@@ -7,58 +7,14 @@ import os
 
 @testable import DirectaDaemonCore
 
-/** Shared support for the daemon-core suites: raw spawns (`spawnBare` and
-    its wrappers), daemon-specific polling (`awaitPhase`; the generic waits
-    live in Tests/DirectaTestSupport/Polling.swift), a Router over scratch
-    paths (`makeRouterEnv`, `Router.call`/`attempt`), one-shot latches, fake
-    launchers, the per-run port block (`TestPorts`), and the fixture-server
-    lookup with its stray reaper. */
-
-// MARK: - Launchd jobs
-
-/** Every `LaunchdJobLauncher` a test runs carries this prefix instead of the
-    production `LaunchdJobs.childLabelPrefix`, so a job bootstrapped under
-    test is never matched by `LaunchdJobs.parseChildJobs`: the live daemon's
-    `doctor` and leftover-job reap both read the real gui domain through that
-    same parse, and a test job carrying the production prefix would be visible
-    to them, and to a concurrently running smoke.sh, as a real leftover. */
 let testLaunchdJobLabelPrefix = "dev.quantizor.directa.test-job."
 
-/** A kernel unique id no process ever carries: the kernel counts them up
-    from 1 each boot and never reuses one, so it never reaches this value.
-    A test that makes up the identity of a root other than the live one uses
-    it, since the lineage walk treats that root's unique id as a parent to
-    sweep: a neighbor of a real id (the real one plus 1) is whichever process
-    the machine created next, often a concurrent test's with children of its
-    own, which the walk would then find and a stop would signal. */
 let unissuedUniqueID = UInt64.max
 
-/** The one way a test builds a `LaunchdJobLauncher`;
-    `aLaunchdJobLauncherIsOnlyBuiltThroughTheTestFactory` fails any other
-    construction under Tests. */
 func testLaunchdJobLauncher() -> LaunchdJobLauncher {
     LaunchdJobLauncher(labelPrefix: testLaunchdJobLabelPrefix)
 }
 
-// MARK: - Raw spawns
-
-/** The one raw `posix_spawn` for tests that need spawn attributes Foundation's
-    `Process` cannot set (a new session, a Darwin SPI). The child inherits no
-    descriptor but stdin, stdout, and stderr, each on /dev/null unless
-    `stdoutFD` names the descriptor its stdout is duplicated from
-    (`POSIX_SPAWN_CLOEXEC_DEFAULT`, the flag `swift-subprocess` passes on
-    every spawn): a plain `posix_spawn` copies every descriptor the test
-    process has open at that instant, including the write end of any pipe a
-    concurrent test is draining, and that reader then waits for this child to
-    exit rather than for the process it started.
-
-    The child's signal mask is emptied and every disposition reset to default
-    (`POSIX_SPAWN_SETSIGMASK` / `POSIX_SPAWN_SETSIGDEF`, the same pair
-    `swift-subprocess` passes): the test runner's threads can have SIGTERM
-    blocked, and a child inheriting that mask never notices a stop's SIGTERM,
-    so a teardown test would pass or fail on which pool thread spawned it.
-    `flags` joins these defaults; `configure` sets any other attribute. The
-    caller owns reaping. */
 func spawnBare(
     _ argv: [String], flags: Int32 = 0, stdoutFD: Int32? = nil,
     configure: (inout posix_spawnattr_t?) throws -> Void = { _ in }
@@ -99,11 +55,6 @@ func spawnBare(
     return pid
 }
 
-/** `argv`'s whole stdout, read to end of file, with the child reaped by
-    `waitpid` rather than Foundation's `Process`, whose `waitUntilExit` spins a
-    run loop on the calling cooperative thread. Blocks its caller, so it is for
-    synchronous setup only (the stray reaper's `ps`); async code goes through
-    `TestProcess`. */
 func captureOutput(_ argv: [String]) throws -> String {
     let output = try makeOutputPipe()
     defer { close(output.read) }
@@ -123,28 +74,12 @@ func captureOutput(_ argv: [String]) throws -> String {
     return String(decoding: data, as: UTF8.self)
 }
 
-/** Spawns a bare, throwaway long-lived process to stand in for "a server pid a
-    prior daemon recorded", independent of any supervisor or registry (a test
-    that adopts it owns the only bookkeeping). `POSIX_SPAWN_SETSID` makes the
-    returned pid a session leader, `pgid == pid`, the same property
-    `SubprocessLauncher`'s `createSession` gives a real spawn: a group-directed
-    teardown in a test can then never reach outside this one process, in
-    particular never the test runner's own group. The process's lifetime is
-    not tied to the test process, so every caller must kill it explicitly. */
 func spawnSurvivor() throws -> pid_t {
     try spawnReapedSessionLeader(["/bin/sh", "-c", "sleep 30"])
 }
 
-/** `argv` as a session leader nothing supervises, reaped the moment it exits,
-    its stdout on `stdoutFD` when given (as `spawnBare`). The caller owns
-    killing it. */
 func spawnReapedSessionLeader(_ argv: [String], stdoutFD: Int32? = nil) throws -> pid_t {
     let pid = try spawnBare(argv, flags: POSIX_SPAWN_SETSID, stdoutFD: stdoutFD)
-    /** `swift-subprocess` reaps its own children as part of awaiting their
-        termination status; a bare `posix_spawn` here has no one else doing
-        that. Without a reaper, a test's `kill(pid, 0)` liveness check can
-        never observe the teardown it exists to prove: a zombie still answers
-        that call with success until something calls `waitpid` on it. */
     let reaper = Thread {
         var reapedStatus: Int32 = 0
         waitpid(pid, &reapedStatus, 0)
@@ -153,9 +88,6 @@ func spawnReapedSessionLeader(_ argv: [String], stdoutFD: Int32? = nil) throws -
     return pid
 }
 
-/** A pipe for a spawned root's stdout: the test reads the read end, passes
-    the write end as `stdoutFD`, and closes the write end once the spawn has
-    happened. Both ends are close-on-exec, so no other spawn inherits them. */
 func makeOutputPipe() throws -> (read: Int32, write: Int32) {
     var fds: [Int32] = [0, 0]
     try #require(pipe(&fds) == 0)
@@ -163,12 +95,6 @@ func makeOutputPipe() throws -> (read: Int32, write: Int32) {
     return (fds[0], fds[1])
 }
 
-/** The pid a fixture prints as a whole `<label> pid <n>` line (`grandchild`,
-    `setsid listener`), read from `fd`. Stops at that line rather than end of
-    file, since the fixture keeps the same stdout open for as long as it
-    lives; nil if every writer closes first or nothing arrives within
-    `limit`, so a fixture that holds stdout open without printing fails the
-    test rather than hanging it. */
 func readPrintedPid(_ label: String, from fd: Int32, within limit: Duration = .seconds(10)) -> pid_t? {
     let marker = "\(label) pid "
     let clock = ContinuousClock()
@@ -192,18 +118,10 @@ func readPrintedPid(_ label: String, from fd: Int32, within limit: Duration = .s
     }
 }
 
-/** `readPrintedPid` from async code: the read blocks until the fixture
-    prints, so it runs off the pool. Swift picks this form in any async
-    context, so a test that forgets `await` does not compile. */
 func readPrintedPid(_ label: String, from fd: Int32) async -> pid_t? {
     await offPool { readPrintedPid(label, from: fd) }
 }
 
-// MARK: - Polling
-
-/** The supervisor's status once its phase is `phase`, or its latest status
-    when `limit` elapses first, so the caller's own `#expect` names what it
-    saw. */
 func awaitPhase(
     _ supervisor: ServerSupervisor, _ phase: ServerPhase, within limit: Duration = .seconds(5)
 ) async throws -> ServerStatus {
@@ -215,9 +133,6 @@ func awaitPhase(
     return latest
 }
 
-/** The pid a fixture printed as a whole `<label> pid <n>` line (`grandchild`,
-    `setsid listener`) into the file at `url`, once it appears within
-    `limit`; a line still being written does not count. */
 func printedPid(_ label: String, in url: URL, within limit: Duration = .seconds(5)) async throws -> pid_t? {
     let marker = "\(label) pid "
     return try await firstAnswer(within: limit) {
@@ -230,24 +145,16 @@ func printedPid(_ label: String, in url: URL, within limit: Duration = .seconds(
     }
 }
 
-// MARK: - Router over scratch paths
-
 extension DirectaPaths {
-    /** A data and logs root side by side inside `base`. */
     static func scratch(in base: URL) -> DirectaPaths {
         DirectaPaths(dataDir: base.appending(path: "data"), logsDir: base.appending(path: "logs"))
     }
 }
 
-/** A data and logs root plus one project directory, all inside the current
-    test's `TemporaryTree`. */
 struct RouterEnv {
     let paths: DirectaPaths
-    /** A real directory: a spawned child chdirs into it. */
     let project: String
 
-    /** A second real directory named `name` beside `project`, for a test that
-        needs two checkouts of one repository. */
     func sibling(named name: String) throws -> String {
         let url = URL(fileURLWithPath: project).deletingLastPathComponent().appending(path: name)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
@@ -263,7 +170,6 @@ func makeRouterEnv(named name: String, project: String = "proj") throws -> Route
 }
 
 extension Router {
-    /** The decoded response to one wire request, exactly as a client reads it. */
     func response<P: Codable & Sendable, R: Codable & Sendable>(
         _ method: WireMethod, _ params: P, _: R.Type = R.self
     ) async throws -> WireResponse<R> {
@@ -272,16 +178,12 @@ extension Router {
         return try JSONCoding.decoder().decode(WireResponse<R>.self, from: data)
     }
 
-    /** The result of a request expected to succeed; a refusal throws its
-        `WireError`, so the failing test names the daemon's own reason. */
     func call<P: Codable & Sendable, R: Codable & Sendable>(
         _ method: WireMethod, _ params: P, _ expecting: R.Type = R.self
     ) async throws -> R {
         try await attempt(method, params, expecting).get()
     }
 
-    /** The result, or the `WireError` the daemon refused with, for a request
-        that may fail. */
     func attempt<P: Codable & Sendable, R: Codable & Sendable>(
         _ method: WireMethod, _ params: P, _ expecting: R.Type = R.self
     ) async throws -> Result<R, WireError> {
@@ -291,11 +193,6 @@ extension Router {
     }
 }
 
-/** The `stopped` events recorded for `project` once one carries `detail`
-    (any, when nil), or nil when none does within `limit`. A supervisor the
-    router already dropped posts this event after its last log write and has
-    its state write refused, so awaiting it is how a test whose stop gave up
-    makes sure nothing writes into its tree after it returns. */
 func awaitStoppedEvents(
     _ router: Router, project: String, detail: String? = nil, within limit: Duration = .seconds(5)
 ) async throws -> [EventRecord]? {
@@ -307,15 +204,6 @@ func awaitStoppedEvents(
     }
 }
 
-// MARK: - Latches
-
-/** A one-shot latch: `wait` suspends until `open`, then every waiter, and
-    every later `wait`, gets the opened value. A second `open` is ignored.
-    `open` is synchronous so a test can open every gate it holds a job on from
-    a `defer`: the scope's exit then cannot be stuck behind a job that waits on
-    the gate, however the test ends. Declare that `defer` after the `async let`
-    or `Task` that waits, because a scope tears down in reverse order and an
-    earlier `defer` would run after the implicit await on the job. */
 final class Latch<Value: Sendable>: Sendable {
     private struct State {
         var value: Value?
@@ -350,14 +238,8 @@ extension Latch where Value == Void {
     func open() { open(()) }
 }
 
-/** Holds a launcher's spawn report until the test opens it. */
 typealias SpawnGate = Latch<Void>
 
-/** Resolves every `outcome()` once `signal(_:)` is called (at once, for a call
-    made after), so a test controls exactly when a fake child "exits" without
-    tying that to a real process death. Counts calls so a test can tell
-    "waiting on the exit" apart from "never asked". `signal` is synchronous
-    (see `Latch`), so a test opens the gate from a `defer`. */
 actor AdoptGate {
     private(set) var callCount = 0
     private let called = Latch<Void>()
@@ -373,15 +255,11 @@ actor AdoptGate {
         exit.open(outcome)
     }
 
-    /** Returns once `outcome()` has been called at least once. */
     func awaitFirstCall() async {
         await called.wait()
     }
 }
 
-// MARK: - Fake launchers
-
-/** A fake whose `run` is a real spawn through `inner`. */
 protocol ForwardsRun: ProcessLauncher {
     var inner: any ProcessLauncher { get }
 }
@@ -398,7 +276,6 @@ extension ForwardsRun {
     }
 }
 
-/** A fake that refuses every adoption, so recovery bounces instead. */
 protocol NeverAdopts: ProcessLauncher {}
 
 extension NeverAdopts {
@@ -409,10 +286,6 @@ extension NeverAdopts {
     }
 }
 
-/** `run` spawns for real so the bounce+respawn fallback still has something
-    to start; `adopt` is fully test-controlled through `gate`, which is what
-    lets a test observe "adopted, not yet exited" independent of the real
-    process the adopted pid names. */
 struct FakeAdoptLauncher: ForwardsRun {
     let gate: AdoptGate
     let inner: any ProcessLauncher = SubprocessLauncher()
@@ -424,11 +297,6 @@ struct FakeAdoptLauncher: ForwardsRun {
     }
 }
 
-/** A launchd child job whose exit watch cannot be armed (the pid died between
-    the job listing and the arm, or the kernel refused the registration):
-    `prepareAdopt` refuses every pid, while `run` spawns for real so the
-    bounce+respawn fallback has something to start. Counts `prepareAdopt`
-    calls so a test can tell "refused" apart from "never asked". */
 final class UnwatchableAdoptLauncher: ForwardsRun {
     let inner: any ProcessLauncher = SubprocessLauncher()
     private let prepareCalls = OSAllocatedUnfairLock(initialState: 0)
@@ -446,17 +314,9 @@ final class UnwatchableAdoptLauncher: ForwardsRun {
     }
 }
 
-/** The launchd shape of a command that exits before its exit watch is armed,
-    without a live launchd job: writes `stderrText` to the capture, reports
-    the pid `reported` names through `onExitedBeforeWatch` (never `onSpawn`),
-    and returns the status-unknown outcome `LaunchdJobLauncher` reports for
-    that case. The narrow path never signals the pid, and neither case can
-    name a live process even if it did. */
 struct ExitedBeforeWatchLauncher: NeverAdopts {
     enum ReportedPid: CaseIterable, Sendable {
-        /** Past the kernel's pid range, so no process can have it. */
         case beyondThePidRange
-        /** The job launchd never showed a pid for. */
         case neverShown
 
         var pid: pid_t? {
@@ -485,17 +345,6 @@ struct ExitedBeforeWatchLauncher: NeverAdopts {
     }
 }
 
-/** `run` reports a real, killable pid through `onSpawn` (`signalRun`'s `kill`
-    calls need a real process to act on) and then blocks on `gate` exactly like
-    `FakeAdoptLauncher.adopt`, independent of whether that pid is still alive:
-    the deterministic stand-in for "the child exited but recordOutcome was
-    never told," which is what lets a bounded wait for that outcome be tested
-    without a real multi-second sleep or a race against how fast a flood
-    drains. `spawnRoot` picks the real process `run` reports, a long-lived
-    session leader by default. A gate stays open once signalled, so a test
-    where a stop clears and a fresh run begins names `laterRunsGate`: every
-    run after the first waits on it instead, and stays stuck until the test
-    signals it. */
 struct StuckRunLauncher: NeverAdopts {
     let gate: AdoptGate
     var laterRunsGate: AdoptGate?
@@ -522,11 +371,6 @@ struct StuckRunLauncher: NeverAdopts {
     }
 }
 
-/** The launchd shape of a job whose pid publishes a moment after the process
-    exists: the real process runs (through `SubprocessLauncher`) while
-    `onSpawn` is held behind `gate`, so the supervisor sits in `.starting` with
-    no pid. Records every spawned pid so a test can check (and clean up) the
-    process itself. */
 final class DelayedSpawnLauncher: NeverAdopts {
     let gate: SpawnGate
     private let inner: any ProcessLauncher = SubprocessLauncher()
@@ -553,33 +397,26 @@ final class DelayedSpawnLauncher: NeverAdopts {
             })
     }
 
-    /** The first pid `run` spawned, once it has, within `limit`. */
     func firstPid(within limit: Duration) async throws -> pid_t? {
         try await firstAnswer(within: limit) { pids.first }
     }
 }
 
-// MARK: - Ports
-
-/** The block of ports this test process binds. Two `swift test` runs at once
-    (two worktrees, or a run beside a debugger session) would otherwise bind
-    the same literal ports and fail each other with `port-held`, so each run
-    leases one block of `span` ports under an exclusive `flock` on a per-block
-    file in /tmp (machine-wide, like the ports themselves) and holds it for
-    the life of the process; the kernel drops the lock when the process
-    exits, however it exits. A run finding every block leased waits for one
-    to free. Every block stays clear of each range scripts/smoke.sh draws
-    from, which `theSuitePortBlocksAvoidEverySmokeRange` checks against the
-    script itself. A test names its port as an offset into the block
-    (`TestPorts.port(111)`), never as an absolute number. */
 enum TestPorts {
     static let bases = [45000, 46000, 47000, 48000]
     static let span = 1000
+    static let leaseDeadline = Duration.seconds(120)
+    static let leaseRetryMicroseconds: useconds_t = 100_000
+    static let probeTimeoutMs = 50
 
-    /** Leased on first use. */
+    struct BlockChoice: Equatable {
+        var heldPorts: [Int]
+        var leased: Range<Int>?
+        var leasedByOtherRuns: [Int]
+    }
+
     static let range: Range<Int> = lease()
 
-    /** Every port any run may lease, for the checks against smoke's ranges. */
     static var reserved: Range<Int> {
         (bases.min() ?? 0)..<((bases.max() ?? 0) + span)
     }
@@ -588,37 +425,76 @@ enum TestPorts {
 
     static func lockPath(base: Int) -> String { "/tmp/directa-test-ports-\(base).lock" }
 
-    private static func lease() -> Range<Int> {
-        while true {
-            for base in bases {
-                let descriptor = open(lockPath(base: base), O_RDONLY | O_CREAT | O_CLOEXEC, 0o644)
-                guard descriptor >= 0 else { continue }
-                if flock(descriptor, LOCK_EX | LOCK_NB) == 0 {
-                    /** Held open for the life of the process; closing it
-                        would release the lease. */
-                    return base..<(base + span)
-                }
-                close(descriptor)
+    static func chooseBlock(
+        bases: [Int], span: Int, tryLock: (Int) -> Bool, unlock: (Int) -> Void, isHeld: (Int) -> Bool
+    ) -> BlockChoice {
+        var choice = BlockChoice(heldPorts: [], leased: nil, leasedByOtherRuns: [])
+        for base in bases {
+            guard tryLock(base) else {
+                choice.leasedByOtherRuns.append(base)
+                continue
             }
-            usleep(100_000)
+            if let firstHeld = (base..<(base + span)).first(where: isHeld) {
+                unlock(base)
+                choice.heldPorts.append(firstHeld)
+                continue
+            }
+            choice.leased = base..<(base + span)
+            return choice
+        }
+        return choice
+    }
+
+    static func isHeld(_ outcome: LoopbackProbe.Outcome) -> Bool {
+        switch outcome {
+        case .listening, .timedOut: true
+        case .failed, .refused: false
+        }
+    }
+
+    static func exhaustedMessage(_ choice: BlockChoice, waited: Duration) -> String {
+        let held = choice.heldPorts.map(String.init).joined(separator: ", ")
+        let others = choice.leasedByOtherRuns.map(String.init).joined(separator: ", ")
+        return
+            "no test port block became free in \(waited): ports held by other programs: [\(held)]; blocks leased by other test runs: [\(others)]. Name a port's owner with `lsof -nP -iTCP:<port> -sTCP:LISTEN` and ask them to stop it, or wait for the other test runs to end."
+    }
+
+    private static func lease() -> Range<Int> {
+        let clock = ContinuousClock()
+        let started = clock.now
+        while true {
+            var descriptors: [Int: Int32] = [:]
+            let choice = chooseBlock(
+                bases: bases, span: span,
+                tryLock: { base in
+                    let descriptor = open(lockPath(base: base), O_RDONLY | O_CREAT | O_CLOEXEC, 0o644)
+                    guard descriptor >= 0 else { return false }
+                    guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+                        close(descriptor)
+                        return false
+                    }
+                    descriptors[base] = descriptor
+                    return true
+                },
+                unlock: { base in
+                    if let descriptor = descriptors.removeValue(forKey: base) { close(descriptor) }
+                },
+                isHeld: { port in
+                    isHeld(LoopbackProbe.probe(port: port, timeoutMs: probeTimeoutMs))
+                })
+            if let leased = choice.leased { return leased }
+            let waited = clock.now - started
+            if waited >= leaseDeadline { fatalError(exhaustedMessage(choice, waited: waited)) }
+            usleep(leaseRetryMicroseconds)
         }
     }
 }
 
-// MARK: - Fixture server
-
-/** Path to the built fixture-server, or nil when it has not been built.
-
-    Touching this also reaps strays exactly once per test process; see
-    `strayFixturesReaped`. Every suite that spawns a fixture goes through here,
-    so there is no separate step to forget. */
 func fixtureServerExecutable() -> String? {
     _ = strayFixturesReaped
     return fixtureServerBinaryPath()
 }
 
-/** The lookup on its own, with no reaping, so the reaper can find the binary it
-    is matching against without recursing back into itself. */
 private func fixtureServerBinaryPath() -> String? {
     let candidates = [
         URL(fileURLWithPath: #filePath)
@@ -632,31 +508,11 @@ private func fixtureServerBinaryPath() -> String? {
     return candidates.map(\.path).first { FileManager.default.isExecutableFile(atPath: $0) }
 }
 
-/** A Swift global initializes lazily and exactly once, which is the whole
-    mechanism: the first suite to ask for the fixture pays for the sweep and
-    every later one gets the cached value. */
 private let strayFixturesReaped: Bool = {
     reapStrayProcesses()
     return true
 }()
 
-/** Kills processes a run left behind when it was interrupted before it could
-    stop them: fixture-servers, and the shells and children a test spawned
-    inside its temporary tree.
-
-    A supervised child outliving its daemon is deliberate product behavior, not
-    a leak, so the cleanup belongs to whoever spawned it. When a run is killed
-    part way that owner is gone, and the next run to lease the block fails
-    somewhere unrelated with `port-held` naming a pid nothing is tracking.
-
-    Two rules, each requiring the parent to be gone (`ppid == 1`), so a process
-    some live parent still owns is left to it. A fixture is reaped when its
-    command line names a port in the block this process leased, and no other
-    live run can be using that block; smoke.sh's fixtures use their own ranges
-    and are deliberately orphaned by its daemon-kill assertions. A process is
-    reaped as run-tree leftover when its command line names a tree under a run
-    root whose owner is gone (see `runOwnerIsGone`). A live run's orphans, which
-    a test may orphan on purpose, are never in that set. */
 private func reapStrayProcesses() {
     let processes = runningProcesses()
     let binary = fixtureServerBinaryPath().map { ($0 as NSString).lastPathComponent }
@@ -671,10 +527,6 @@ private func reapStrayProcesses() {
         kill(candidate.pid, SIGKILL)
         killed.append(candidate.pid)
     }
-    /** Waits for the kernel to actually tear them down. SIGKILL returns
-        immediately but the listening socket outlives the call by a moment, and
-        a suite spawning straight afterwards would race it and fail with
-        `port-held` naming a pid this had just killed. */
     let reapedBy = ContinuousClock.now + .seconds(2)
     while !killed.isEmpty, ContinuousClock.now < reapedBy {
         killed = killed.filter { kill($0, 0) == 0 }
@@ -683,11 +535,6 @@ private func reapStrayProcesses() {
     }
 }
 
-/** The decision on its own, so both halves are testable without spawning
-    anything: the ones it must kill and, more importantly, the ones it must
-    not. A nil `binaryName` means no fixture binary was built, so the fixture
-    rule matches nothing. `deadRunRoots` holds run-root names (see
-    `runName(of:)`) whose owner is gone. */
 func shouldReapStray(
     command: String, parent: pid_t, binaryName: String?, ports: Range<Int>,
     deadRunRoots: Set<String> = []
@@ -698,30 +545,16 @@ func shouldReapStray(
 }
 
 private func isStrayFixture(command: String, binaryName: String?, ports: Range<Int>) -> Bool {
-    /** Matched by name rather than by absolute path: a fixture launched
-        through a relative path appears in `ps` exactly as invoked, so a
-        full-path match would skip it without a sound. */
     guard let binaryName, command.contains(binaryName) else { return false }
     return command.split(separator: " ").compactMap { Int($0) }.contains(where: ports.contains)
 }
 
-/** The name TemporaryTree gives every tree it creates. Mirrors the literal in
-    Tests/DirectaTestSupport/TemporaryTree.swift, which this file does not own. */
 private let temporaryTreePrefix = "directa-test-"
 
-/** The name `make test` gives each run's root (its `mktemp` template). */
 private let runRootPrefix = "directa-run."
 
-/** The file `make test` writes into a run's root with its own shell's pid. A
-    run whose pid is gone was killed, so its leftover processes are stray. */
 private let runOwnerFileName = ".owner"
 
-/** The name of the `make test` run root a tree path sits under, or nil for
-    anything else. The root must sit directly in the macOS per-user temporary
-    directory (its parent folder is `T`), so a look-alike folder in a user's own
-    files never matches. A tree under the default temporary directory (a run
-    without make) has no run root, so nothing proves its owner is gone, and it
-    is never reaped as a leftover. */
 func runName(of command: String) -> String? {
     guard let treeStart = command.range(of: "/" + temporaryTreePrefix) else { return nil }
     let components = command[..<treeStart.lowerBound].split(separator: "/")
@@ -736,9 +569,6 @@ private func namesDeadRunTree(command: String, deadRunRoots: Set<String>) -> Boo
     return deadRunRoots.contains(name)
 }
 
-/** True only when the run's owner pid names no live process. A missing or
-    unreadable owner file, or a pid this process may not signal, counts as
-    alive, so a run this check cannot prove dead is never reaped. */
 private func runOwnerIsGone(run name: String) -> Bool {
     guard let userTemp = darwinUserTempDirectory() else { return false }
     let file = URL(fileURLWithPath: userTemp, isDirectory: true).appending(path: name).appending(path: runOwnerFileName)
@@ -748,8 +578,6 @@ private func runOwnerIsGone(run name: String) -> Bool {
     return kill(owner, 0) == -1 && errno == ESRCH
 }
 
-/** The per-user temporary directory `make test` creates its run roots under, read
-    from the same `confstr` value Foundation uses on Darwin. */
 private func darwinUserTempDirectory() -> String? {
     var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
     guard confstr(_CS_DARWIN_USER_TEMP_DIR, &buffer, buffer.count) > 0 else { return nil }
@@ -763,12 +591,6 @@ private struct RunningProcess {
     let pid: pid_t
 }
 
-/** `ps` rather than the sysctl sweep in DirectaDaemonCore, because the full
-    command line is the thing being matched and `kinfo_proc` does not carry it.
-    A bare spawn reaped with `waitpid` rather than Foundation's `Process`,
-    whose `waitUntilExit` spins a run loop on whichever cooperative thread
-    first asks for the fixture. An empty list when `ps` cannot run, which only
-    means nothing is reaped. */
 private func runningProcesses() -> [RunningProcess] {
     guard let text = try? captureOutput(["/bin/ps", "-A", "-ww", "-o", "pid=,ppid=,command="]) else { return [] }
     return text.split(separator: "\n").compactMap { line in
@@ -780,17 +602,10 @@ private func runningProcesses() -> [RunningProcess] {
     }
 }
 
-// MARK: - Probe test doubles
-
-/** Answers every healthcheck as passing, whatever listens. */
 struct PassingProber: HealthProber {
     func probe(_ check: EffectiveHealthcheck) async -> HealthProbeOutcome { .pass }
 }
 
-/** A port probe that reports every port free and fires one status read through
-    the router per probe, so a read lands exactly where the probe is asked: in
-    a restart, between the stop and the spawn. A read's own probes (latent
-    conflict checks) do not fire another. */
 final class StatusReadingProbe: Sendable {
     private struct State {
         var armed = false
@@ -842,14 +657,6 @@ final class StatusReadingProbe: Sendable {
     }
 }
 
-/** The port probe of a stop-then-spawn test, scripted around the first run's
-    process: while that process is alive the ports read free (the pre-checks
-    pass), and once it is gone a stand-in listener holds them for
-    `pollsBeforeLeaving` probes (forever by default). `listenerInfo` names
-    the stand-in: the first run's own pid or a pid outside it. With
-    `listensFromWatch` the stand-in listens from the moment `watch` names the
-    first run, so it is already there before any stop: the shape of a process
-    that shares the port with the run. */
 final class LingeringListener: Sendable {
     enum Reported { case outsider, stoppedRun }
 
@@ -869,7 +676,6 @@ final class LingeringListener: Sendable {
         self.reports = reports
     }
 
-    /** Probes answered while the stand-in held the ports. */
     var polls: Int { state.withLock { $0.polls } }
 
     var probe: PortProbe {

@@ -521,7 +521,7 @@ private final class LockedArray: Sendable {
                     event: .admitted,
                     kind: "test",
                     label: "run-\(index)",
-                    memoryMb: 1_024,
+                    lane: .default,
                     pid: 100 + index,
                     time: start.addingTimeInterval(Double(index))))
         }
@@ -536,6 +536,64 @@ private final class LockedArray: Sendable {
             TelemetryLog.lastLines(in: directory, count: 100, fileName: BudgetLogRecord.fileName, keepRotated: 2),
             as: BudgetLogRecord.self)
         #expect(budgetLines.last?.label == "run-39")
+    }
+
+    @Test func budgetLogRecordsEncodePlainEnglishReadingsAndOmitAbsentOnes() throws {
+        let time = try date("2026-09-26T10:00:00.000Z")
+        let admitted = BudgetLogRecord(
+            checkout: "/tmp/proj",
+            cpuIdlePercent: 62.5,
+            event: .admitted,
+            freeDiskMb: 85_000,
+            governedMb: 7_576,
+            headroomMb: 9_000,
+            kind: "test",
+            label: "pnpm test",
+            lane: .fast,
+            leaseId: "lease-1",
+            occupiedMb: 21_000,
+            pid: 4_242,
+            pressureLevel: 2,
+            queueDepth: 3,
+            roomMb: 9_000,
+            swapMbPerSecond: 3.5,
+            swapping: false,
+            time: time,
+            waitSeconds: 1.25)
+        #expect(
+            String(decoding: try JSONCoding.encoder().encode(admitted), as: UTF8.self)
+                == #"{"checkout":"/tmp/proj","cpuIdlePercent":62.5,"event":"admitted","freeDiskMb":85000,"governedMb":7576,"headroomMb":9000,"kind":"test","label":"pnpm test","lane":"fast","leaseId":"lease-1","occupiedMb":21000,"pid":4242,"pressureLevel":2,"queueDepth":3,"roomMb":9000,"swapMbPerSecond":3.5,"swapping":false,"time":"2026-09-26T10:00:00.000Z","waitSeconds":1.25}"#
+        )
+
+        let released = BudgetLogRecord(
+            checkout: "/tmp/proj",
+            event: .released,
+            governedMb: 4_000,
+            holdSeconds: 42.5,
+            kind: "test",
+            label: "pnpm test",
+            lane: .idle,
+            leaseId: "lease-1",
+            peakMb: 3_100,
+            pid: 4_242,
+            queueDepth: 0,
+            time: time,
+            warmupEnd: .stable,
+            warmupSeconds: 11.5)
+        let releasedJson = String(decoding: try JSONCoding.encoder().encode(released), as: UTF8.self)
+        #expect(
+            releasedJson
+                == #"{"checkout":"/tmp/proj","event":"released","governedMb":4000,"holdSeconds":42.5,"kind":"test","label":"pnpm test","lane":"idle","leaseId":"lease-1","peakMb":3100,"pid":4242,"queueDepth":0,"time":"2026-09-26T10:00:00.000Z","warmupEnd":"stable","warmupSeconds":11.5}"#
+        )
+        #expect(try JSONCoding.decoder().decode(BudgetLogRecord.self, from: Data(releasedJson.utf8)) == released)
+
+        let reclaimed = BudgetLogRecord(
+            checkout: "/tmp/proj", event: .reclaimed, kind: "test", label: "x", lane: .default, pid: 9,
+            reason: .holderExit, time: time, warmupEnd: .ended)
+        #expect(
+            String(decoding: try JSONCoding.encoder().encode(reclaimed), as: UTF8.self)
+                == #"{"checkout":"/tmp/proj","event":"reclaimed","kind":"test","label":"x","lane":"default","pid":9,"reason":"holder-exit","time":"2026-09-26T10:00:00.000Z","warmupEnd":"ended"}"#
+        )
     }
 
     @Test func timesAreClampedMonotonicAcrossAReopen() throws {

@@ -875,139 +875,342 @@ import Testing
         #expect(AtomicFile.tempFilePid("registry.json.corrupt-2025-07-18T19-46-40.000Z") == nil)
         #expect(AtomicFile.tempFilePid(".registry.json.tmp-not-a-pid-abc") == nil)
     }
+}
 
-    @Test func budgetWireSchemasGoldenAndRefusals() throws {
-        let t0 = Date(timeIntervalSince1970: 1_752_868_000.000)
+@Suite struct BudgetWireTests {
+    private static let lease = BudgetLeaseInfo(
+        chargeMb: 6_000,
+        checkout: "/Users/me/code/app",
+        kind: "test",
+        label: "pnpm test",
+        lane: .default,
+        leaseId: "lease-1",
+        peakMb: 5_200,
+        pid: 4_242,
+        startedAt: t0,
+        warming: false)
+
+    private static let leaseJson =
+        #"{"chargeMb":6000,"checkout":"/Users/me/code/app","kind":"test","label":"pnpm test","lane":"default","leaseId":"lease-1","peakMb":5200,"pid":4242,"startedAt":"2025-07-18T19:46:40.000Z","warming":false}"#
+
+    private static let t0 = Date(timeIntervalSince1970: 1_752_868_000.000)
+
+    private static let waiter = BudgetWaiterInfo(
+        checkout: "/Users/me/code/app",
+        kind: "build",
+        label: "pnpm build",
+        lane: .default,
+        pid: 4_343,
+        queuedAt: t0,
+        stopped: true,
+        waiterId: "w-1")
+
+    private static let waiterJson =
+        #"{"checkout":"/Users/me/code/app","kind":"build","label":"pnpm build","lane":"default","pid":4343,"queuedAt":"2025-07-18T19:46:40.000Z","stopped":true,"waiterId":"w-1"}"#
+
+    private static func encoded<Value: Encodable>(_ value: Value) throws -> String {
+        String(decoding: try JSONCoding.encoder().encode(value), as: UTF8.self)
+    }
+
+    private static func decoded<Value: Decodable>(_ type: Value.Type, from json: String) throws -> Value {
+        try JSONCoding.decoder().decode(type, from: Data(json.utf8))
+    }
+
+    @Test func anAcquireEncodesItsLaneAndRoundTrips() throws {
         let acquire = BudgetAcquireParams(
             checkout: "/Users/me/code/app",
             kind: "test",
             label: "pnpm test",
-            memoryMb: 6_000,
-            pid: 4_242,
-            scale: BudgetWorkerScale(extraMb: 1_200, maxWorkers: 6, minWorkers: 2))
-        let acquireJson = String(decoding: try JSONCoding.encoder().encode(acquire), as: UTF8.self)
+            pid: 4_242)
+        let json = try Self.encoded(acquire)
         #expect(
-            acquireJson
-                == #"{"checkout":"/Users/me/code/app","kind":"test","label":"pnpm test","memoryMb":6000,"pid":4242,"scale":{"extraMb":1200,"maxWorkers":6,"minWorkers":2}}"#
+            json
+                == #"{"checkout":"/Users/me/code/app","kind":"test","label":"pnpm test","lane":"default","pid":4242}"#
         )
+        #expect(try Self.decoded(BudgetAcquireParams.self, from: json) == acquire)
+    }
 
-        /** `holderPid` is append-only: present, it sorts between `checkout`
-            and `kind`; absent (an older client), the frame is unchanged and
-            still decodes. */
-        let acquireWithHolder = BudgetAcquireParams(
+    @Test func anAcquiresHolderPidSortsBetweenCheckoutAndKind() throws {
+        let acquire = BudgetAcquireParams(
             checkout: "/Users/me/code/app",
             holderPid: 9_876,
             kind: "test",
-            label: "pnpm test",
-            memoryMb: 6_000,
-            pid: 4_242,
-            scale: BudgetWorkerScale(extraMb: 1_200, maxWorkers: 6, minWorkers: 2))
-        let acquireWithHolderJson = String(
-            decoding: try JSONCoding.encoder().encode(acquireWithHolder), as: UTF8.self)
-        #expect(
-            acquireWithHolderJson
-                == #"{"checkout":"/Users/me/code/app","holderPid":9876,"kind":"test","label":"pnpm test","memoryMb":6000,"pid":4242,"scale":{"extraMb":1200,"maxWorkers":6,"minWorkers":2}}"#
-        )
-        #expect(
-            try JSONCoding.decoder().decode(BudgetAcquireParams.self, from: Data(acquireWithHolderJson.utf8))
-                == acquireWithHolder)
-        #expect(try JSONCoding.decoder().decode(BudgetAcquireParams.self, from: Data(acquireJson.utf8)) == acquire)
-
-        let acquireWithPriority = BudgetAcquireParams(
-            checkout: "/Users/me/code/app",
-            kind: "test",
             label: "quick",
-            memoryMb: 6_000,
-            pid: 4_242,
-            priority: .fast)
-        let acquireWithPriorityJson = String(
-            decoding: try JSONCoding.encoder().encode(acquireWithPriority), as: UTF8.self)
+            lane: .fast,
+            pid: 4_242)
+        let json = try Self.encoded(acquire)
         #expect(
-            acquireWithPriorityJson
-                == #"{"checkout":"/Users/me/code/app","kind":"test","label":"quick","memoryMb":6000,"pid":4242,"priority":"fast"}"#
+            json
+                == #"{"checkout":"/Users/me/code/app","holderPid":9876,"kind":"test","label":"quick","lane":"fast","pid":4242}"#
         )
-        #expect(
-            try JSONCoding.decoder().decode(
-                BudgetAcquireParams.self, from: Data(acquireWithPriorityJson.utf8))
-                == acquireWithPriority)
+        #expect(try Self.decoded(BudgetAcquireParams.self, from: json) == acquire)
+    }
 
-        let result = BudgetAcquireResult(
-            backfill: false, budgetMb: 24_576, leaseId: "lease-1", memoryMb: 7_200, workers: 3)
-        let resultJson = String(decoding: try JSONCoding.encoder().encode(result), as: UTF8.self)
+    @Test func anAcquireReadsItsLaneAndRunsAnOlderClientsInTheDefaultLane() throws {
         #expect(
-            resultJson
-                == #"{"backfill":false,"budgetMb":24576,"leaseId":"lease-1","memoryMb":7200,"workers":3}"#
+            try Self.decoded(
+                BudgetAcquireParams.self, from: #"{"checkout":"/c","kind":"build","label":"b","lane":"idle","pid":7}"#)
+                == BudgetAcquireParams(checkout: "/c", kind: "build", label: "b", lane: .idle, pid: 7))
+        let olderClientJson =
+            #"{"checkout":"/c","kind":"test","label":"x","memoryMb":6000,"pid":4242,"priority":"fast","scale":{"extraMb":1200,"maxWorkers":6,"minWorkers":2}}"#
+        #expect(
+            try Self.decoded(BudgetAcquireParams.self, from: olderClientJson)
+                == BudgetAcquireParams(checkout: "/c", kind: "test", label: "x", pid: 4_242))
+        #expect(throws: DecodingError.self) {
+            try Self.decoded(
+                BudgetAcquireParams.self, from: #"{"checkout":"/c","kind":"test","label":"x","lane":"turbo","pid":4242}"#
+            )
+        }
+    }
+
+    @Test func anAcquireResultEncodesItsLaneAndAnyJoinedAncestor() throws {
+        #expect(
+            try Self.encoded(BudgetAcquireResult(lane: .fast, leaseId: "lease-1"))
+                == #"{"lane":"fast","leaseId":"lease-1"}"#)
+        let joined = BudgetAcquireResult(joinedAncestorPid: 77, lane: .default, leaseId: "lease-2")
+        let joinedJson = try Self.encoded(joined)
+        #expect(joinedJson == #"{"joinedAncestorPid":77,"lane":"default","leaseId":"lease-2"}"#)
+        #expect(try Self.decoded(BudgetAcquireResult.self, from: joinedJson) == joined)
+    }
+
+    @Test func everyWaitReasonEncodesItsReadingsAndRoundTrips() throws {
+        let reasons: [(BudgetWaitReason, String)] = [
+            (
+                BudgetWaitReason(pressureLevel: 4, reason: .critical, swapMbPerSecond: 180.5),
+                #"{"pressureLevel":4,"reason":"critical","swapMbPerSecond":180.5}"#
+            ),
+            (BudgetWaitReason(freeDiskMb: 9_216, reason: .diskLow), #"{"freeDiskMb":9216,"reason":"disk-low"}"#),
+            (BudgetWaitReason(reason: .room, roomMb: 952), #"{"reason":"room","roomMb":952}"#),
+            (
+                BudgetWaitReason(reason: .swapping, swapMbPerSecond: 35.5),
+                #"{"reason":"swapping","swapMbPerSecond":35.5}"#
+            ),
+            (
+                BudgetWaitReason(cpuIdlePercent: 12.5, reason: .cpuBusy),
+                #"{"cpuIdlePercent":12.5,"reason":"cpu-busy"}"#
+            ),
+            (BudgetWaitReason(reason: .turn), #"{"reason":"turn"}"#),
+        ]
+        for (reason, json) in reasons {
+            #expect(try Self.encoded(reason) == json)
+            #expect(try Self.decoded(BudgetWaitReason.self, from: json) == reason)
+        }
+    }
+
+    @Test func aLeaseEncodesItsChargeAndWhetherItIsStillWarming() throws {
+        #expect(try Self.encoded(Self.lease) == Self.leaseJson)
+
+        let warmingLease = BudgetLeaseInfo(
+            chargeMb: 2_048, checkout: "/c", kind: "lint", label: "l", lane: .fast, leaseId: "l2", pid: 9,
+            startedAt: Self.t0, warming: true)
+        #expect(
+            try Self.encoded(warmingLease)
+                == #"{"chargeMb":2048,"checkout":"/c","kind":"lint","label":"l","lane":"fast","leaseId":"l2","pid":9,"startedAt":"2025-07-18T19:46:40.000Z","warming":true}"#
         )
+    }
 
+    @Test func aWaiterEncodesItsLaneAndWhetherItIsTheStoppedHead() throws {
+        #expect(try Self.encoded(Self.waiter) == Self.waiterJson)
+    }
+
+    @Test func aWaitingEventEncodesItsHeadLeasesAndReason() throws {
+        let waiting = BudgetWaitingEvent(
+            head: Self.waiter,
+            lane: .idle,
+            leases: [Self.lease],
+            now: Self.t0.addingTimeInterval(30),
+            registeredCheckout: true,
+            why: BudgetWaitReason(cpuIdlePercent: 12.5, reason: .cpuBusy))
+        let waitingJson = try Self.encoded(waiting)
+        #expect(
+            waitingJson
+                == #"{"head":\#(Self.waiterJson),"lane":"idle","leases":[\#(Self.leaseJson)],"now":"2025-07-18T19:47:10.000Z","registeredCheckout":true,"why":{"cpuIdlePercent":12.5,"reason":"cpu-busy"}}"#
+        )
+        #expect(try Self.decoded(BudgetWaitingEvent.self, from: waitingJson) == waiting)
+    }
+
+    @Test func aStatusEncodesEveryReadingAndOmitsTheOnesTheDaemonCouldNotTake() throws {
         let status = BudgetStatusResult(
-            budgetMb: 23_000,
-            devServerRssMb: 1_576,
+            cpuIdlePercent: 62.5,
+            cpuSpare: true,
+            critical: false,
+            devServerMb: 1_576,
             freeDiskMb: 85_000,
-            freeMb: 17_000,
-            leasedMb: 6_000,
-            leases: [
-                BudgetLeaseInfo(
-                    backfill: false,
-                    checkout: "/Users/me/code/app",
-                    kind: "test",
-                    label: "pnpm test",
-                    leaseId: "lease-1",
-                    memoryMb: 6_000,
-                    pid: 4_242,
-                    startedAt: t0,
-                    workers: 3)
-            ],
-            levelPercent: 62,
-            physicalMemoryMb: 32_768,
-            queue: [],
-            usableCores: 9,
-            usablePercent: 75)
-        let statusJson = String(decoding: try JSONCoding.encoder().encode(status), as: UTF8.self)
+            governedMb: 7_576,
+            headroomMb: 9_000,
+            leases: [Self.lease],
+            occupiedMb: 21_000,
+            pendingMb: 800,
+            physicalMb: 32_768,
+            pressureLevel: 2,
+            queue: [Self.waiter],
+            roomMb: 9_000,
+            sampledAt: Self.t0,
+            sharePercent: 75,
+            swapMbPerSecond: 3.5,
+            swapping: false,
+            thresholdMb: 24_576)
+        let statusJson = try Self.encoded(status)
         #expect(
             statusJson
-                == #"{"budgetMb":23000,"devServerRssMb":1576,"freeDiskMb":85000,"freeMb":17000,"leasedMb":6000,"leases":[{"backfill":false,"checkout":"/Users/me/code/app","kind":"test","label":"pnpm test","leaseId":"lease-1","memoryMb":6000,"pid":4242,"startedAt":"2025-07-18T19:46:40.000Z","workers":3}],"levelPercent":62,"physicalMemoryMb":32768,"queue":[],"usableCores":9,"usablePercent":75}"#
+                == #"{"cpuIdlePercent":62.5,"cpuSpare":true,"critical":false,"devServerMb":1576,"freeDiskMb":85000,"governedMb":7576,"headroomMb":9000,"leases":[\#(Self.leaseJson)],"occupiedMb":21000,"pendingMb":800,"physicalMb":32768,"pressureLevel":2,"queue":[\#(Self.waiterJson)],"roomMb":9000,"sampledAt":"2025-07-18T19:46:40.000Z","sharePercent":75,"swapMbPerSecond":3.5,"swapping":false,"thresholdMb":24576}"#
         )
+        #expect(try Self.decoded(BudgetStatusResult.self, from: statusJson) == status)
 
-        // Untrusted input validation
+        let bareStatus = BudgetStatusResult(
+            cpuSpare: true,
+            critical: false,
+            devServerMb: 0,
+            governedMb: 0,
+            leases: [],
+            pendingMb: 0,
+            physicalMb: 32_768,
+            queue: [],
+            roomMb: 24_576,
+            sampledAt: Self.t0,
+            sharePercent: 75,
+            swapping: false,
+            thresholdMb: 24_576)
         #expect(
-            BudgetAcquireParams(
-                checkout: "/tmp", kind: "test", label: "x", memoryMb: 1_000, pid: Int(Int32.max) + 1
-            ).refusal()?.code == .usage)
-        /** Pid 1 is launchd, which never exits, so it can never bound a lease. */
-        for refused in [Int(Int32.min), -1, 0, 1, Int(Int32.max) + 1] {
-            #expect(
-                BudgetAcquireParams(
-                    checkout: "/tmp", holderPid: refused, kind: "test", label: "x", memoryMb: 1_000, pid: 10
-                ).refusal()
-                    == WireError(
-                        code: .usage,
-                        message:
-                            "holderPid must be between 2 and \(Int32.max) (pid 1 is launchd, which never exits), got \(refused)"
-                    ))
-        }
-        for accepted in [2, Int(Int32.max)] {
-            #expect(
-                BudgetAcquireParams(
-                    checkout: "/tmp", holderPid: accepted, kind: "test", label: "x", memoryMb: 1_000, pid: 10
-                ).refusal() == nil)
-        }
+            try Self.encoded(bareStatus)
+                == #"{"cpuSpare":true,"critical":false,"devServerMb":0,"governedMb":0,"leases":[],"pendingMb":0,"physicalMb":32768,"queue":[],"roomMb":24576,"sampledAt":"2025-07-18T19:46:40.000Z","sharePercent":75,"swapping":false,"thresholdMb":24576}"#
+        )
+    }
+
+    @Test func aConfigureRequestAlsoSendsTheShareUnderTheKeyAnOlderDaemonReads() throws {
         #expect(
-            BudgetAcquireParams(
-                checkout: "/tmp", kind: "test", label: "x", memoryMb: 0, pid: 10
-            ).refusal()?.code == .usage)
+            try Self.encoded(BudgetConfigureParams(sharePercent: 60))
+                == #"{"sharePercent":60,"usablePercent":60}"#)
+        #expect(try Self.encoded(BudgetConfigureParams()) == "{}")
+    }
+
+    @Test(arguments: [Int(Int32.min), -1, 0, Int(Int32.max) + 1])
+    func anAcquireWhosePidIsOutOfRangeIsRefused(pid: Int) {
         #expect(
-            BudgetWorkerScale(extraMb: 0, maxWorkers: 4, minWorkers: 2).refusal()?.code == .usage)
-        #expect(BudgetConfigureParams(usablePercent: 5).refusal()?.code == .usage)
-        #expect(BudgetConfigureParams(usablePercent: 96).refusal()?.code == .usage)
-        #expect(BudgetConfigureParams(usablePercent: 75).refusal() == nil)
-        #expect(BudgetConfigureParams(usablePercent: nil).refusal() == nil)
-        #expect(BudgetWorkerScale(extraMb: 0, maxWorkers: 2, minWorkers: 2).refusal() == nil)
-        #expect(BudgetWorkerScale(extraMb: 100, maxWorkers: 1, minWorkers: 2).refusal()?.code == .usage)
+            BudgetAcquireParams(checkout: "/tmp", kind: "test", label: "x", pid: pid).refusal()
+                == WireError(code: .usage, message: "pid must be between 1 and \(Int32.max), got \(pid)"))
+    }
+
+    @Test(arguments: [1, 10, Int(Int32.max)])
+    func anAcquireWhosePidIsInRangeIsAccepted(pid: Int) {
+        #expect(BudgetAcquireParams(checkout: "/tmp", kind: "test", label: "x", pid: pid).refusal() == nil)
+    }
+
+    @Test(arguments: [Int(Int32.min), -1, 0, 1, Int(Int32.max) + 1])
+    func anAcquireWhoseHolderPidIsOutOfRangeIsRefused(holderPid: Int) {
         #expect(
-            BudgetAcquireParams(
-                checkout: "/tmp", kind: "   ", label: "x", memoryMb: 1_000, pid: 10
-            ).refusal()?.code == .usage)
+            BudgetAcquireParams(checkout: "/tmp", holderPid: holderPid, kind: "test", label: "x", pid: 10).refusal()
+                == WireError(
+                    code: .usage,
+                    message:
+                        "holderPid must be between 2 and \(Int32.max) (pid 1 is launchd, which never exits), got \(holderPid)"
+                ))
+    }
+
+    @Test(arguments: [2, Int(Int32.max)])
+    func anAcquireWhoseHolderPidIsInRangeIsAccepted(holderPid: Int) {
+        #expect(
+            BudgetAcquireParams(checkout: "/tmp", holderPid: holderPid, kind: "test", label: "x", pid: 10).refusal()
+                == nil)
+    }
+
+    @Test func anAcquireNeedsAKindAndALabelWithSomethingInThem() {
+        #expect(
+            BudgetAcquireParams(checkout: "/tmp", kind: "   ", label: "x", pid: 10).refusal()
+                == WireError(code: .usage, message: "kind must not be empty"))
+        #expect(
+            BudgetAcquireParams(checkout: "/tmp", kind: "test", label: "\n", pid: 10).refusal()
+                == WireError(code: .usage, message: "label must not be empty"))
+        #expect(BudgetAcquireParams(checkout: "/tmp", kind: "test", label: "x", pid: 10).refusal() == nil)
+    }
+
+    @Test(arguments: byteLimitCases)
+    func anAcquiresTextFieldsAreCappedInBytesNotCharacters(limitCase: ByteLimitCase) {
+        let refusal = BudgetAcquireParams(
+            checkout: limitCase.checkout, kind: limitCase.kind, label: limitCase.label, pid: 10
+        ).refusal()
+        #expect(refusal == limitCase.refusalMessage.map { WireError(code: .usage, message: $0) })
+    }
+
+    @Test func theByteCapCasesWithMultipleBytesPerCharacterReallyDiffer() {
+        #expect(ByteLimitCase.decomposed.count == 200)
+        #expect(ByteLimitCase.combiningMarks.count == 1)
+    }
+
+    @Test(arguments: [10, 95])
+    func aConfigureRequestWithinTheShareRangeIsAccepted(sharePercent: Int) {
+        #expect(BudgetConfigureParams(sharePercent: sharePercent).refusal() == nil)
+        #expect(BudgetConfigureParams(sharePercent: nil).refusal() == nil)
+    }
+
+    @Test(arguments: [5, 96])
+    func aConfigureRequestOutsideTheShareRangeIsRefusedWithTheDefaultAsTheHint(sharePercent: Int) {
+        #expect(
+            BudgetConfigureParams(sharePercent: sharePercent).refusal()
+                == WireError(
+                    code: .usage,
+                    hint: "run: directa budget set --percent 75",
+                    message: "sharePercent must be between 10 and 95, got \(sharePercent)"))
+    }
+
+    @Test func onlyTheDaemonsReadTimeoutErrorReadsAsATimeout() {
         #expect(WireError(code: .daemonUnreachable, message: WireError.readTimeoutMessage).isReadTimeout)
         #expect(!WireError(code: .daemonUnreachable, message: "daemon closed the connection").isReadTimeout)
     }
 }
+
+struct ByteLimitCase: CustomTestStringConvertible, Sendable {
+    static let decomposed = String(repeating: "e\u{0301}", count: 200)
+    static let combiningMarks = "e" + String(repeating: "\u{0301}", count: 1_000)
+
+    let checkout: String
+    let kind: String
+    let label: String
+    let name: String
+    let refusalMessage: String?
+
+    var testDescription: String { name }
+
+    init(
+        checkout: String = "/tmp", kind: String = "test", label: String = "x", name: String,
+        refusalMessage: String? = nil
+    ) {
+        self.checkout = checkout
+        self.kind = kind
+        self.label = label
+        self.name = name
+        self.refusalMessage = refusalMessage
+    }
+}
+
+let byteLimitCases = [
+    ByteLimitCase(
+        kind: String(repeating: "k", count: 256), label: String(repeating: "k", count: 256),
+        name: "kind and label at the limit"),
+    ByteLimitCase(
+        kind: String(repeating: "k", count: 257), name: "kind one byte over",
+        refusalMessage: "kind must be at most 256 bytes, got 257"),
+    ByteLimitCase(
+        label: String(repeating: "k", count: 257), name: "label one byte over",
+        refusalMessage: "label must be at most 256 bytes, got 257"),
+    ByteLimitCase(
+        kind: String(repeating: " ", count: 300), name: "blank kind over the limit",
+        refusalMessage: "kind must be at most 256 bytes, got 300"),
+    ByteLimitCase(label: String(repeating: "é", count: 128), name: "two-byte label at the limit"),
+    ByteLimitCase(
+        label: String(repeating: "é", count: 128) + "e", name: "two-byte label one byte over",
+        refusalMessage: "label must be at most 256 bytes, got 257"),
+    ByteLimitCase(
+        label: ByteLimitCase.decomposed, name: "200 characters in 600 bytes",
+        refusalMessage: "label must be at most 256 bytes, got 600"),
+    ByteLimitCase(
+        label: ByteLimitCase.combiningMarks, name: "one character in 2001 bytes",
+        refusalMessage: "label must be at most 256 bytes, got 2001"),
+    ByteLimitCase(checkout: "/" + String(repeating: "p", count: 1_023), name: "checkout at the limit"),
+    ByteLimitCase(
+        checkout: "/" + String(repeating: "p", count: 1_024), name: "checkout one byte over",
+        refusalMessage: "checkout must be at most 1024 bytes, got 1025"),
+    ByteLimitCase(
+        checkout: "/" + String(repeating: "é", count: 512), name: "two-byte checkout over the limit",
+        refusalMessage: "checkout must be at most 1024 bytes, got 1025"),
+]

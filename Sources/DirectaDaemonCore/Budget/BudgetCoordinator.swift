@@ -2,22 +2,71 @@ import DirectaKit
 import Dispatch
 import Foundation
 
-/** One row of `budget-leases.json`: the lease as `budget status` reports it,
-    plus the identity of the process whose life bounds it once no socket does.
-    `holder` is nil when that identity could not be recorded at admission, and
-    the next daemon drops such a row rather than guess. */
-public struct PersistedBudgetLease: Codable, Equatable, Sendable {
-    public var holder: ProcessIdentity?
-    public var lease: BudgetLeaseInfo
+public struct PersistedLeaseDetails: Codable, Equatable, Sendable {
+    public var checkout: String
+    public var kind: String
+    public var label: String
+    public var leaseId: String
+    public var pid: Int
+    public var startedAt: Date
 
-    public init(holder: ProcessIdentity?, lease: BudgetLeaseInfo) {
-        self.holder = holder
-        self.lease = lease
+    public init(checkout: String, kind: String, label: String, leaseId: String, pid: Int, startedAt: Date) {
+        self.checkout = checkout
+        self.kind = kind
+        self.label = label
+        self.leaseId = leaseId
+        self.pid = pid
+        self.startedAt = startedAt
     }
 }
 
-/** The persisted lease table the next daemon restores after a restart,
-    reinstall, or handoff. */
+public struct PersistedBudgetLease: Codable, Equatable, Sendable {
+    public var holder: ProcessIdentity?
+    public var joinedHolders: [ProcessIdentity]?
+    public var lane: BudgetLane
+    public var lease: PersistedLeaseDetails
+    public var peakMb: Int?
+    public var root: ProcessIdentity?
+
+    public var recordedHolders: [ProcessIdentity] {
+        (holder.map { [$0] } ?? []) + (joinedHolders ?? [])
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case holder
+        case joinedHolders
+        case lane
+        case lease
+        case peakMb
+        case root
+    }
+
+    public init(
+        holder: ProcessIdentity?, joinedHolders: [ProcessIdentity]? = nil, lane: BudgetLane = .default,
+        lease: PersistedLeaseDetails, peakMb: Int? = nil, root: ProcessIdentity? = nil
+    ) {
+        self.holder = holder
+        self.joinedHolders = joinedHolders
+        self.lane = lane
+        self.lease = lease
+        self.peakMb = peakMb
+        self.root = root
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let holder = try container.decodeIfPresent(ProcessIdentity.self, forKey: .holder)
+        let storedLane = try container.decodeIfPresent(BudgetLane.self, forKey: .lane)
+        let storedRoot = try container.decodeIfPresent(ProcessIdentity.self, forKey: .root)
+        self.holder = holder
+        self.joinedHolders = try container.decodeIfPresent([ProcessIdentity].self, forKey: .joinedHolders)
+        self.lane = storedLane ?? .default
+        self.lease = try container.decode(PersistedLeaseDetails.self, forKey: .lease)
+        self.peakMb = try container.decodeIfPresent(Int.self, forKey: .peakMb)
+        self.root = storedLane == nil ? storedRoot ?? holder : storedRoot
+    }
+}
+
 public struct BudgetLeasesFile: Codable, Equatable, Sendable {
     public var leases: [PersistedBudgetLease]
 
@@ -26,58 +75,103 @@ public struct BudgetLeasesFile: Codable, Equatable, Sendable {
     }
 }
 
-/** Outcome of `BudgetCoordinator.acquire`. `.disconnected` signals that the
-    client socket closed while waiting so `ControlServer` skips sending a frame
-    onto a cancelled connection rather than synthesizing an `internal-error`. */
 public enum BudgetAcquireOutcome: Sendable, Equatable {
     case admitted(BudgetAcquireResult)
     case disconnected
 }
 
-/** Daemon-side machine budget governor. Owns all live leases, the FIFO wait
-    queue, persisted `usablePercent` (`budget.json`), the persisted lease table
-    (`budget-leases.json`), coalesced probe refreshes, and a zero-idle-CPU
-    ticker that runs only while the wait queue is non-empty. */
 public actor BudgetCoordinator {
+    private enum Warmup {
+        case ended(BudgetWarmupEnd, seconds: Double)
+        case unmeasured
+        case warming(readings: [BudgetFootprintReading], startedAt: Date)
+    }
+
+    private struct LeaseRoot {
+        let pid: pid_t
+        let pids: [pid_t]
+    }
+
     private struct LiveLease {
-        /** nil for a lease restored from the file: no socket owns it until its
-            holder re-acquires, and its holder's exit reclaims it. */
-        var connectionId: UUID?
-        let record: PersistedBudgetLease
+        var connections: Set<UUID> = []
+        var peakMb: Int?
+        var readingMb: Int?
+        var record: PersistedBudgetLease
+        var warmup: Warmup
 
-        var info: BudgetLeaseInfo { record.lease }
+        var chargesPlaceholderOnly: Bool { record.root == nil }
 
-        var scheduled: BudgetScheduledLease {
-            BudgetScheduledLease(backfill: info.backfill, leaseId: info.leaseId, memoryMb: info.memoryMb)
+        var isWarming: Bool {
+            if case .warming = warmup { return true }
+            return false
+        }
+
+        var lane: BudgetLane { record.lane }
+
+        var persisted: PersistedBudgetLease {
+            var row = record
+            row.peakMb = peakMb
+            return row
+        }
+
+        var meter: BudgetLeaseMeter {
+            BudgetLeaseMeter(
+                lane: lane, peakMb: peakMb, readingMb: readingMb, warming: isWarming || chargesPlaceholderOnly)
+        }
+
+        mutating func recordWarmupReading(_ reading: BudgetFootprintReading) {
+            guard case .warming(var readings, let startedAt) = warmup else { return }
+            warmup = .unmeasured
+            readings.append(reading)
+            warmup = .warming(readings: readings, startedAt: startedAt)
+        }
+
+        mutating func advanceWarmup(now: Date) -> Bool {
+            guard case .warming(let readings, let startedAt) = warmup else { return false }
+            if let end = BudgetPolicy.warmupEnd(lane: lane, now: now, readings: readings, startedAt: startedAt) {
+                warmup = .ended(end, seconds: BudgetLogRecord.roundedSeconds(now.timeIntervalSince(startedAt)))
+                return true
+            }
+            warmup = .warming(
+                readings: BudgetPolicy.retainedWarmupReadings(lane: lane, now: now, readings: readings),
+                startedAt: startedAt)
+            return false
+        }
+
+        var info: BudgetLeaseInfo {
+            BudgetLeaseInfo(
+                chargeMb: meter.chargeMb,
+                checkout: record.lease.checkout,
+                kind: record.lease.kind,
+                label: record.lease.label,
+                lane: lane,
+                leaseId: record.lease.leaseId,
+                peakMb: peakMb,
+                pid: record.lease.pid,
+                startedAt: record.lease.startedAt,
+                warming: isWarming)
         }
     }
 
     private struct QueuedWaiter {
-        var bypassCount: Int
         let checkout: String
         let connectionId: UUID
         let continuation: CheckedContinuation<BudgetAcquireOutcome, Never>
-        let holderPid: Int
+        let holderPid: pid_t
         let isClosed: @Sendable () -> Bool
         let kind: String
         let label: String
-        var lastNotifiedAt: Date?
-        let pid: Int
-        let priority: BudgetPriority?
+        let lane: BudgetLane
+        var lastNotifiedAt: Date
         let queuedAt: Date
-        let requestMb: Int
-        let scale: BudgetWorkerScale?
+        let root: LeaseRoot
         let sendEvent: @Sendable (Data) -> Void
         let sequence: UInt64
         let waiterId: String
+        var why: BudgetWaitReason?
 
         var scheduled: BudgetScheduledWaiter {
-            BudgetScheduledWaiter(
-                bypassCount: bypassCount,
-                priority: priority,
-                requestMb: requestMb,
-                scale: scale,
-                waiterId: waiterId)
+            BudgetScheduledWaiter(lane: lane, queuedAt: queuedAt, waiterId: waiterId)
         }
 
         func info(stopped: Bool? = nil) -> BudgetWaiterInfo {
@@ -85,74 +179,73 @@ public actor BudgetCoordinator {
                 checkout: checkout,
                 kind: kind,
                 label: label,
-                memoryMb: requestMb,
-                pid: pid,
-                priority: priority,
+                lane: lane,
+                pid: Int(root.pid),
                 queuedAt: queuedAt,
                 stopped: stopped,
                 waiterId: waiterId)
         }
     }
 
+    private struct CheckedHead {
+        let stopped: Bool
+        let waiter: QueuedWaiter?
+    }
+
+    private struct Observation {
+        let cpuLatch: BudgetCpuLatch
+        let criticalLatch: BudgetCriticalLatch
+        let devServerMb: Int
+        let sample: BudgetMachineSample
+        let signals: BudgetSignals
+        let swapLatch: BudgetSwapLatch
+    }
+
     private let configFile: URL
     private let leasesFile: URL
     private let log: TelemetryLog?
-    private let overrideMb: Int?
     private let probes: BudgetProbes
+    private let statusChanges: StatusChangeSignal?
     private let watchQueue = DispatchQueue(label: "dev.quantizor.directa.budget.holder")
 
-    private var cachedRss: (at: ContinuousClock.Instant, mb: Int)?
-    /** Keyed by lease id, one per restored lease that no connection owns yet.
-        Not `ExitWatcher.shared`, whose slots are keyed by pid and shared with
-        the supervisors. */
-    private var holderWatches: [String: any DispatchSourceProcess] = [:]
-    private var inFlightProbe: (generation: UInt64, task: Task<BudgetSystemSnapshot, Never>)?
-    private var lastSnapshot: BudgetSystemSnapshot?
+    private var daemonAncestors: Set<pid_t>?
+    private var devServerGeneration: UInt64 = 0
+    private var devServerReadings: [pid_t: Int] = [:]
+    private var devServerWatch: Task<Void, Never>?
+    private var holderWatches: [String: [pid_t: any DispatchSourceProcess]] = [:]
+    private var inFlight: (generation: UInt64, id: UInt64, task: Task<Observation, Never>)?
+    private var lastSampleAt: ContinuousClock.Instant?
     private var leases: [LiveLease] = []
+    private var nextPassId: UInt64 = 0
     private var nextSequence: UInt64 = 0
+    private var observation: Observation?
     private var queue: [QueuedWaiter] = []
-    private var rssGeneration: UInt64 = 0
+    private var rateBase: BudgetMachineSample?
+    private var sharePercent: Int
     private var stopped = false
-    private var tickerTask: Task<Void, Never>?
-    private var usablePercent: Int
-    private var warnedDiskUnreadable = false
-    private var warnedMemoryUnreadable = false
+    private var timerGeneration: UInt64 = 0
+    private var timerInterval: Duration?
+    private var timerTask: Task<Void, Never>?
 
     public init(
         configFile: URL,
         leasesFile: URL,
         log: TelemetryLog? = nil,
-        overrideMb: Int? = BudgetCoordinator.environmentOverrideMb(),
-        probes: BudgetProbes
+        probes: BudgetProbes,
+        statusChanges: StatusChangeSignal? = nil
     ) {
         self.configFile = configFile
         self.leasesFile = leasesFile
         self.log = log
-        self.overrideMb = overrideMb.flatMap { $0 > 0 ? $0 : nil }
         self.probes = probes
         let saved = AtomicFile.loadDefensively(BudgetConfigFile.self, from: configFile)
-        self.usablePercent = BudgetPolicy.clampedUsablePercent(saved?.usablePercent)
+        self.sharePercent = BudgetPolicy.clampedSharePercent(saved?.sharePercent)
+        self.statusChanges = statusChanges
     }
 
-    public static func environmentOverrideMb(
-        _ environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> Int? {
-        guard let raw = environment[BudgetPolicy.budgetOverrideEnvironmentKey],
-            let value = Int(raw), value > 0
-        else { return nil }
-        return value
-    }
-
-    /** Seals the coordinator: stops the background waiter ticker and the
-        holder watches, and releases any pending waiters as disconnected (their
-        clients requeue on the next daemon). Every mutation after this is a
-        no-op, so the connection teardown that follows a drain or handoff never
-        rewrites `budget-leases.json`, which keeps the table the next daemon
-        restores. Called on daemon drain/shutdown/handoff and test teardown. */
     public func stop() {
         stopped = true
-        tickerTask?.cancel()
-        tickerTask = nil
+        stopSampling()
         let pending = queue
         queue.removeAll()
         let now = probes.now()
@@ -164,13 +257,6 @@ public actor BudgetCoordinator {
         log?.close()
     }
 
-    /** Restores the lease table a previous daemon persisted, keeping each row
-        whose holder is still the same live process (pid, kernel start time,
-        and unique id all equal) and dropping the rest (a reboot, a holder that
-        exited, a recycled pid). The file is rewritten only when a row is
-        dropped. A file that exists but cannot be read is left untouched and
-        the table starts empty. Idempotent: a lease already in the table is
-        skipped. */
     public func restore() {
         guard !stopped else { return }
         let loaded: BudgetLeasesFile?
@@ -184,55 +270,87 @@ public actor BudgetCoordinator {
         }
         guard let loaded else { return }
 
-        var dropped: [BudgetLeaseInfo] = []
-        for record in loaded.leases {
-            let leaseId = record.lease.leaseId
-            if leases.contains(where: { $0.info.leaseId == leaseId }) {
+        var dropped: [PersistedBudgetLease] = []
+        for row in loaded.leases {
+            let leaseId = row.lease.leaseId
+            if leases.contains(where: { $0.record.lease.leaseId == leaseId }) {
                 continue
             }
-            guard let holder = record.holder, isRecordableHolder(Int(holder.pid)),
-                probes.processIdentity(holder.pid) == holder
-            else {
-                dropped.append(record.lease)
+            var readingHolders: [ProcessIdentity] = []
+            for holder in row.recordedHolders
+            where !readingHolders.contains(holder) && isRecordableHolder(holder.pid)
+                && probes.processIdentity(holder.pid) == holder
+            {
+                readingHolders.append(holder)
+            }
+            guard !readingHolders.isEmpty else {
+                dropped.append(row)
                 continue
             }
-            leases.append(LiveLease(connectionId: nil, record: record))
-            armHolderWatch(leaseId: leaseId, pid: holder.pid)
+            let isMeasured = row.root != nil
+            leases.append(
+                LiveLease(
+                    peakMb: isMeasured ? row.peakMb : nil,
+                    record: PersistedBudgetLease(
+                        holder: row.holder, joinedHolders: row.joinedHolders, lane: row.lane, lease: row.lease,
+                        root: row.root),
+                    warmup: isMeasured ? .warming(readings: [], startedAt: probes.now()) : .unmeasured))
+            for holder in readingHolders {
+                armHolderWatch(leaseId: leaseId, pid: holder.pid)
 
-            /** The holder can exit between the identity read and the watch
-                arming, and a process source armed on a pid that already exited
-                never fires; a second read after arming closes that window. */
-            if probes.processIdentity(holder.pid) == holder {
-                continue
+                let holderOutlivedTheWatchArming = probes.processIdentity(holder.pid) == holder
+                if !holderOutlivedTheWatchArming {
+                    cancelHolderWatch(leaseId: leaseId, pid: holder.pid)
+                }
             }
-            holderWatches.removeValue(forKey: leaseId)?.cancel()
-            leases.removeAll { $0.info.leaseId == leaseId }
-            dropped.append(record.lease)
+            if holderWatches[leaseId] == nil {
+                leases.removeAll { $0.record.lease.leaseId == leaseId }
+                dropped.append(row)
+            }
         }
 
         if !dropped.isEmpty {
             persistLeases()
             let now = probes.now()
-            for info in dropped {
-                logLeaseEnded(info, event: .reclaimed, holdSeconds: nil, reason: .restorePrune, at: now)
+            for row in dropped {
+                logLeaseEnded(
+                    row, event: .reclaimed, peakMb: nil, reason: .restorePrune, warmupEnd: nil,
+                    warmupSeconds: nil, at: now)
             }
         }
+        ensureTimer()
     }
 
-    /** Invalidates the cached dev-server footprint after an explicit
-        `server.stop` or `group.down`, then re-evaluates queued waiters. */
-    public func invalidateDevServerRssCache() {
+    public func devServersChanged() {
         guard !stopped else { return }
-        rssGeneration &+= 1
-        cachedRss = nil
-        guard !queue.isEmpty else { return }
-        Task { [weak self] in
-            await self?.refreshAndSchedule(notifyDueWaiters: false)
+        devServerGeneration &+= 1
+        lastSampleAt = nil
+        if timerTask != nil {
+            cancelTimer()
+            ensureTimer()
         }
     }
 
-    /** Acquires a machine budget lease for `connectionId`, parking until
-        admitted or until `connectionId` closes. */
+    private func followDevServers() {
+        guard devServerWatch == nil, let statusChanges else { return }
+        devServerWatch = Task { [weak self] in
+            await self?.watchDevServerRoots(following: statusChanges)
+        }
+    }
+
+    private func watchDevServerRoots(following changes: StatusChangeSignal) async {
+        var knownRoots: Set<pid_t>?
+        while !Task.isCancelled, !stopped {
+            let token = changes.token
+            let currentRoots = Set(await probes.devServerRootPids())
+            if let knownRoots, knownRoots != currentRoots {
+                devServersChanged()
+            }
+            knownRoots = currentRoots
+            _ = await changes.wait(after: token, timeoutSeconds: StatusChangeSignal.maxWaitSeconds)
+        }
+    }
+
     public func acquire(
         params: BudgetAcquireParams,
         connectionId: UUID,
@@ -244,72 +362,52 @@ public actor BudgetCoordinator {
         }
         guard !stopped, !isClosed() else { return .disconnected }
 
-        /** Assign FIFO arrival sequence synchronously before any `await` so
-            concurrent callers cannot invert arrival order across probe reads. */
         nextSequence += 1
         let arrivalSequence = nextSequence
         let canonicalCheckout = canonicalProjectPath(params.checkout)
         let waiterId = UUID().uuidString.lowercased()
-        let effectiveHolderPid = params.holderPid ?? params.pid
+        let requestedPid = pid_t(clamping: params.pid)
+        let holderPid = params.holderPid.map { pid_t(clamping: $0) } ?? requestedPid
 
-        if let adopted = await adoptRestoredLease(
-            holderPid: effectiveHolderPid, connectionId: connectionId, isClosed: isClosed)
-        {
+        if let adopted = adoptRestoredLease(holderPid: holderPid, connectionId: connectionId) {
             return adopted
         }
 
-        /** Ancestor-lease backstop: when any live lease exists, check whether
-            an ancestor PID already holds one (e.g. a parent stripped
-            `DIRECTA_BUDGET_LEASE`) before admitting or queueing. */
-        var preloadedSnapshot: BudgetSystemSnapshot?
-        if !leases.isEmpty, let narrowPid = ProcessTree.narrowed(params.pid) {
-            let ancestors = await probes.ancestorPids(narrowPid)
-            guard !stopped, !isClosed() else { return .disconnected }
-            let ancestorSet = Set(ancestors.map(Int.init))
-            if leases.contains(where: { ancestorSet.contains($0.info.pid) }) {
-                let snapshot = await readSnapshot()
-                guard !stopped, !isClosed() else { return .disconnected }
-                if let parentLease = leases.first(where: { ancestorSet.contains($0.info.pid) }) {
-                    let budgetMb = effectiveBudgetMb(snapshot)
-                    log?.append(
-                        BudgetLogRecord(
-                            budgetMb: budgetMb,
-                            checkout: canonicalCheckout,
-                            devServerRssMb: snapshot.devServerRssMb,
-                            event: .joinedAncestor,
-                            freeDiskMb: snapshot.freeDiskMb,
-                            joinedAncestorPid: parentLease.info.pid,
-                            kind: params.kind,
-                            label: params.label,
-                            leaseId: parentLease.info.leaseId,
-                            leasedMb: currentLeasedMb(),
-                            levelPercent: snapshot.levelPercent,
-                            memoryMb: 0,
-                            pid: params.pid,
-                            priority: params.priority,
-                            queueDepth: queue.count,
-                            requestMb: params.memoryMb,
-                            time: probes.now()))
-                    return .admitted(
-                        BudgetAcquireResult(
-                            backfill: false,
-                            budgetMb: budgetMb,
-                            joinedAncestorPid: parentLease.info.pid,
-                            leaseId: parentLease.info.leaseId,
-                            memoryMb: 0,
-                            workers: nil))
-                }
-                preloadedSnapshot = snapshot
+        let (root, rootAncestors) = await leaseRoot(requested: requestedPid, holder: holderPid)
+        guard !stopped, !isClosed() else { return .disconnected }
+
+        if let joinable = joinableLease(root: root, ancestors: rootAncestors),
+            let joinedIndex = leases.firstIndex(where: { $0.record.lease.leaseId == joinable.record.lease.leaseId })
+        {
+            leases[joinedIndex].connections.insert(connectionId)
+            if let joinedHolder = recordableHolderIdentity(holderPid),
+                case let record = leases[joinedIndex].record,
+                !record.recordedHolders.contains(joinedHolder)
+            {
+                leases[joinedIndex].record.joinedHolders = (record.joinedHolders ?? []) + [joinedHolder]
+                persistLeases()
             }
+            log?.append(
+                BudgetLogRecord(
+                    checkout: canonicalCheckout,
+                    event: .joinedAncestor,
+                    joinedAncestorPid: joinable.record.lease.pid,
+                    kind: params.kind,
+                    label: params.label,
+                    lane: joinable.lane,
+                    leaseId: joinable.record.lease.leaseId,
+                    pid: params.pid,
+                    queueDepth: queue.count,
+                    time: probes.now()))
+            return .admitted(
+                BudgetAcquireResult(
+                    joinedAncestorPid: joinable.record.lease.pid,
+                    lane: joinable.lane,
+                    leaseId: joinable.record.lease.leaseId))
         }
 
-        let snapshot: BudgetSystemSnapshot
-        if let preloadedSnapshot {
-            snapshot = preloadedSnapshot
-        } else {
-            snapshot = await readSnapshot()
-            guard !stopped, !isClosed() else { return .disconnected }
-        }
+        _ = await observationForScheduling()
+        guard !stopped, !isClosed() else { return .disconnected }
 
         let now = probes.now()
         return await withCheckedContinuation { continuation in
@@ -318,59 +416,51 @@ public actor BudgetCoordinator {
                 return
             }
             let waiter = QueuedWaiter(
-                bypassCount: 0,
                 checkout: canonicalCheckout,
                 connectionId: connectionId,
                 continuation: continuation,
-                holderPid: effectiveHolderPid,
+                holderPid: holderPid,
                 isClosed: isClosed,
                 kind: params.kind,
                 label: params.label,
+                lane: params.lane,
                 lastNotifiedAt: now,
-                pid: params.pid,
-                priority: params.priority,
                 queuedAt: now,
-                requestMb: params.memoryMb,
-                scale: params.scale,
+                root: root,
                 sendEvent: sendEvent,
                 sequence: arrivalSequence,
                 waiterId: waiterId)
 
             insertWaiterInOrder(waiter)
-            scheduleSynchronously(snapshot: snapshot)
+            scheduleSynchronously()
 
             if queue.contains(where: { $0.waiterId == waiterId }) {
-                ensureTickerRunning()
                 Task { [weak self] in
-                    await self?.notifyWaiter(waiterId: waiterId, snapshot: snapshot)
+                    await self?.notifyWaiter(waiterId: waiterId)
                 }
             }
         }
     }
 
-    /** Releases `leaseId` if owned by `connectionId`. Idempotent when the
-        lease is already gone, and a no-op for a restored lease no connection
-        owns (its holder's exit reclaims it); refuses attempts to release
-        another connection's live lease. */
     public func release(leaseId: String, connectionId: UUID) throws {
-        guard !stopped, let index = leases.firstIndex(where: { $0.info.leaseId == leaseId }) else {
+        guard !stopped, let index = leases.firstIndex(where: { $0.record.lease.leaseId == leaseId }) else {
             return
         }
-        guard let ownerId = leases[index].connectionId else { return }
-        guard ownerId == connectionId else {
+        guard !leases[index].connections.isEmpty else { return }
+        guard leases[index].connections.contains(connectionId) else {
             throw WireError(
                 code: .usage,
                 message: "cannot release budget lease \(leaseId): owned by another connection")
         }
+        leases[index].connections.remove(connectionId)
+        guard hasNoHolder(leases[index]) else { return }
+
         let removed = leases.remove(at: index)
         persistLeases()
-        logLeaseEnded(removed.info, event: .released, reason: nil, at: probes.now())
+        logLeaseEnded(removed, event: .released, reason: nil, at: probes.now())
         rescheduleAfterReclaim()
     }
 
-    /** Reclaims every live lease and queued waiter bound to `connectionId`.
-        Once sealed, only that connection's waiters are released: its leases
-        stay in the table the next daemon restores. */
     public func connectionClosed(_ connectionId: UUID) {
         let now = probes.now()
         let removedWaiters = queue.filter { $0.connectionId == connectionId }
@@ -381,41 +471,34 @@ public actor BudgetCoordinator {
         }
         guard !stopped else { return }
 
-        let removedLeases = leases.filter { $0.connectionId == connectionId }
-        leases.removeAll { $0.connectionId == connectionId }
+        var keptLeases: [LiveLease] = []
+        var removedLeases: [LiveLease] = []
+        for var lease in leases {
+            guard lease.connections.remove(connectionId) != nil, hasNoHolder(lease) else {
+                keptLeases.append(lease)
+                continue
+            }
+            removedLeases.append(lease)
+        }
+        leases = keptLeases
         if !removedLeases.isEmpty {
             persistLeases()
             for lease in removedLeases {
-                logLeaseEnded(lease.info, event: .reclaimed, reason: .disconnect, at: now)
+                logLeaseEnded(lease, event: .reclaimed, reason: .disconnect, at: now)
             }
         }
+        guard !removedWaiters.isEmpty || !removedLeases.isEmpty else { return }
 
-        if queue.isEmpty {
-            stopTickerIfEmpty()
-            return
-        }
-
-        if let snapshot = lastSnapshot, (!removedLeases.isEmpty || !removedWaiters.isEmpty) {
-            scheduleSynchronously(snapshot: snapshot)
-        }
-        if !queue.isEmpty {
-            Task { [weak self] in
-                await self?.refreshAndSchedule(notifyDueWaiters: false)
-            }
-        }
+        rescheduleAfterReclaim()
     }
 
-    /** Returns current machine budget capacity, health, live leases, and wait
-        queue (checking whether the head waiter is stopped). */
     public func status() async -> BudgetStatusResult {
-        let snapshot = await readSnapshot()
-        return await status(using: snapshot)
+        let current = await freshObservation()
+        return await status(using: current)
     }
 
-    /** Persists a new `usablePercent` (or resets to default 75% when nil),
-        immediately re-runs the scheduler, and returns the updated status. */
-    public func configure(usablePercent requested: Int?) async throws -> BudgetStatusResult {
-        let params = BudgetConfigureParams(usablePercent: requested)
+    public func configure(sharePercent requested: Int?) async throws -> BudgetStatusResult {
+        let params = BudgetConfigureParams(sharePercent: requested)
         if let error = params.refusal() {
             throw error
         }
@@ -425,148 +508,185 @@ public actor BudgetCoordinator {
                 hint: requested.map { "run: directa budget set --percent \($0)" } ?? "run: directa budget set --reset",
                 message: "the daemon is shutting down, so the machine budget was not changed")
         }
-        let nextPercent = BudgetPolicy.clampedUsablePercent(requested)
-        let fileData = try JSONCoding.fileEncoder().encode(BudgetConfigFile(usablePercent: nextPercent))
+        let nextPercent = BudgetPolicy.clampedSharePercent(requested)
+        let fileData = try JSONCoding.fileEncoder().encode(BudgetConfigFile(sharePercent: nextPercent))
         try AtomicFile.write(fileData, to: configFile)
-        usablePercent = nextPercent
+        sharePercent = nextPercent
 
-        let snapshot = await readSnapshot()
-        scheduleSynchronously(snapshot: snapshot)
-        return await status(using: snapshot)
+        let current = await freshObservation()
+        scheduleSynchronously()
+        return await status(using: current)
     }
 
-    /** A retried acquire from the holder of a restored lease takes that lease
-        over instead of charging the budget twice: the previous daemon
-        persisted the admission and then died before its answer reached the
-        client, which reconnected and asked again. */
-    private func adoptRestoredLease(
-        holderPid: Int,
-        connectionId: UUID,
-        isClosed: @Sendable () -> Bool
-    ) async -> BudgetAcquireOutcome? {
-        guard leases.contains(where: { $0.connectionId == nil }),
+    private func adoptRestoredLease(holderPid: pid_t, connectionId: UUID) -> BudgetAcquireOutcome? {
+        guard !holderWatches.isEmpty,
             let identity = recordableHolderIdentity(holderPid),
-            leases.contains(where: { $0.connectionId == nil && $0.record.holder == identity })
-        else { return nil }
-        let snapshot = await readSnapshot()
-        guard !stopped, !isClosed() else { return .disconnected }
-        guard
             let index = leases.firstIndex(where: {
-                $0.connectionId == nil && $0.record.holder == identity
+                holderWatches[$0.record.lease.leaseId]?[identity.pid] != nil
+                    && $0.record.recordedHolders.contains(identity)
             })
         else { return nil }
-        leases[index].connectionId = connectionId
-        let info = leases[index].info
-        holderWatches.removeValue(forKey: info.leaseId)?.cancel()
+        leases[index].connections.insert(connectionId)
+        let adopted = leases[index]
+        cancelHolderWatch(leaseId: adopted.record.lease.leaseId, pid: identity.pid)
         persistLeases()
-        let budgetMb = effectiveBudgetMb(snapshot)
         log?.append(
             BudgetLogRecord(
-                backfill: info.backfill,
-                budgetMb: budgetMb,
-                checkout: info.checkout,
-                devServerRssMb: snapshot.devServerRssMb,
+                checkout: adopted.record.lease.checkout,
                 event: .adopted,
-                freeDiskMb: snapshot.freeDiskMb,
-                kind: info.kind,
-                label: info.label,
-                leaseId: info.leaseId,
-                leasedMb: currentLeasedMb(),
-                levelPercent: snapshot.levelPercent,
-                memoryMb: info.memoryMb,
-                pid: info.pid,
+                kind: adopted.record.lease.kind,
+                label: adopted.record.lease.label,
+                lane: adopted.lane,
+                leaseId: adopted.record.lease.leaseId,
+                pid: adopted.record.lease.pid,
                 queueDepth: queue.count,
-                time: probes.now(),
-                workers: info.workers))
-        return .admitted(
-            BudgetAcquireResult(
-                backfill: info.backfill,
-                budgetMb: budgetMb,
-                leaseId: info.leaseId,
-                memoryMb: info.memoryMb,
-                workers: info.workers))
+                time: probes.now()))
+        return .admitted(BudgetAcquireResult(lane: adopted.lane, leaseId: adopted.record.lease.leaseId))
     }
 
-    /** Launchd (pid 1) never exits and the daemon is the process being
-        replaced, so a lease naming either stays bound to its socket alone. */
-    private func isRecordableHolder(_ pid: Int) -> Bool {
-        pid > 1 && pid != Int(getpid())
+    private func daemonAncestorSet() async -> Set<pid_t> {
+        if let daemonAncestors { return daemonAncestors }
+        let found = Set(await probes.ancestorPids(probes.daemonPid))
+        daemonAncestors = found
+        return found
     }
 
-    private func recordableHolderIdentity(_ pid: Int) -> ProcessIdentity? {
-        guard isRecordableHolder(pid), let narrowPid = ProcessTree.narrowed(pid) else { return nil }
-        return probes.processIdentity(narrowPid)
+    private func ancestorSet(of pid: pid_t, skippingWhenSameAs other: pid_t? = nil) async -> Set<pid_t> {
+        pid == other ? [] : Set(await probes.ancestorPids(pid))
+    }
+
+    private func leaseRoot(requested: pid_t, holder: pid_t) async -> (root: LeaseRoot, ancestors: Set<pid_t>) {
+        async let daemonAncestors = daemonAncestorSet()
+        async let devServerRootPids = probes.devServerRootPids()
+        async let requestedAncestors = ancestorSet(of: requested)
+        async let holderAncestors = ancestorSet(of: holder, skippingWhenSameAs: requested)
+        let devServerRoots = Set(await devServerRootPids)
+        let daemonAncestorPids = await daemonAncestors
+        let requestedAncestorPids = await requestedAncestors
+        let holderAncestorPids = await holderAncestors
+
+        func isBarred(_ pid: pid_t, ancestors: Set<pid_t>) -> Bool {
+            pid < 2 || pid == probes.daemonPid || daemonAncestorPids.contains(pid) || devServerRoots.contains(pid)
+                || !ancestors.isDisjoint(with: devServerRoots)
+        }
+
+        let requestedBarred = isBarred(requested, ancestors: requestedAncestorPids)
+        let holderBarred = holder == requested ? requestedBarred : isBarred(holder, ancestors: holderAncestorPids)
+        if requestedBarred {
+            return holderBarred
+                ? (LeaseRoot(pid: requested, pids: []), [])
+                : (LeaseRoot(pid: holder, pids: [holder]), holderAncestorPids)
+        }
+        let pids = holderBarred || holder == requested ? [requested] : [requested, holder]
+        return (LeaseRoot(pid: requested, pids: pids), requestedAncestorPids)
+    }
+
+    private func firstIdentity(of pids: [pid_t]) -> ProcessIdentity? {
+        for pid in pids {
+            if let identity = probes.processIdentity(pid) {
+                return identity
+            }
+        }
+        return nil
+    }
+
+    private func joinableLease(root: LeaseRoot, ancestors: Set<pid_t>) -> LiveLease? {
+        guard !leases.isEmpty, let rootPid = root.pids.first else { return nil }
+        let ownIdentity = probes.processIdentity(rootPid)
+        return leases.first { lease in
+            guard let leaseRoot = lease.record.root else { return false }
+            if leaseRoot == ownIdentity { return true }
+            return ancestors.contains(leaseRoot.pid) && probes.processIdentity(leaseRoot.pid) == leaseRoot
+        }
+    }
+
+    private func isRecordableHolder(_ pid: pid_t) -> Bool {
+        pid > 1 && pid != probes.daemonPid
+    }
+
+    private func recordableHolderIdentity(_ pid: pid_t) -> ProcessIdentity? {
+        guard isRecordableHolder(pid) else { return nil }
+        return probes.processIdentity(pid)
     }
 
     private func armHolderWatch(leaseId: String, pid: pid_t) {
         let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: watchQueue)
         source.setEventHandler { [weak self] in
             Task { [weak self] in
-                await self?.holderExited(leaseId: leaseId)
+                await self?.holderExited(leaseId: leaseId, pid: pid)
             }
         }
-        holderWatches[leaseId] = source
+        holderWatches[leaseId, default: [:]][pid] = source
         source.resume()
     }
 
-    private func holderExited(leaseId: String) {
-        holderWatches.removeValue(forKey: leaseId)?.cancel()
+    private func cancelHolderWatch(leaseId: String, pid: pid_t) {
+        guard var watches = holderWatches[leaseId], let source = watches.removeValue(forKey: pid) else { return }
+        source.cancel()
+        holderWatches[leaseId] = watches.isEmpty ? nil : watches
+    }
+
+    private func hasNoHolder(_ lease: LiveLease) -> Bool {
+        lease.connections.isEmpty && holderWatches[lease.record.lease.leaseId] == nil
+    }
+
+    private func holderExited(leaseId: String, pid: pid_t) {
+        cancelHolderWatch(leaseId: leaseId, pid: pid)
         guard !stopped,
-            let index = leases.firstIndex(where: { $0.info.leaseId == leaseId && $0.connectionId == nil })
+            let index = leases.firstIndex(where: { $0.record.lease.leaseId == leaseId && hasNoHolder($0) })
         else { return }
         let removed = leases.remove(at: index)
         persistLeases()
-        logLeaseEnded(removed.info, event: .reclaimed, reason: .holderExit, at: probes.now())
+        logLeaseEnded(removed, event: .reclaimed, reason: .holderExit, at: probes.now())
         rescheduleAfterReclaim()
     }
 
     private func rescheduleAfterReclaim() {
-        if queue.isEmpty {
-            stopTickerIfEmpty()
+        guard !queue.isEmpty else {
+            ensureTimer()
             return
         }
-        if let snapshot = lastSnapshot {
-            scheduleSynchronously(snapshot: snapshot)
-        }
+        scheduleSynchronously()
         if !queue.isEmpty {
             Task { [weak self] in
-                await self?.refreshAndSchedule(notifyDueWaiters: false)
+                _ = await self?.freshObservation()
             }
         }
     }
 
     private func cancelAllHolderWatches() {
-        for source in holderWatches.values {
-            source.cancel()
+        for watches in holderWatches.values {
+            for source in watches.values {
+                source.cancel()
+            }
         }
         holderWatches.removeAll()
     }
 
-    /** A failed write is logged rather than thrown: the in-memory table stays
-        authoritative for this daemon, and only a restart would read the stale
-        file. */
     private func persistLeases() {
         guard !stopped else { return }
         do {
-            let data = try JSONCoding.encoder().encode(BudgetLeasesFile(leases: leases.map(\.record)))
+            let data = try JSONCoding.encoder().encode(BudgetLeasesFile(leases: leases.map(\.persisted)))
             try AtomicFile.write(data, to: leasesFile)
         } catch {
             DirectaLog.daemon.error("budget: failed to persist leases to \(leasesFile.path): \(error)")
         }
     }
 
-    private func status(using snapshot: BudgetSystemSnapshot) async -> BudgetStatusResult {
-        let checked = await checkHeadStopped()
-        let headStopped: Bool?
-        if let head = queue.first {
-            headStopped = (head.waiterId == checked.waiterId) ? checked.stopped : false
-        } else {
-            headStopped = nil
-        }
-        return buildStatus(snapshot: snapshot, headStopped: headStopped)
+    private func status(using observation: Observation) async -> BudgetStatusResult {
+        buildStatus(observation: observation, head: await checkedHead())
     }
 
-    // MARK: - Scheduling & notifications
+    private func nextWaiter() -> QueuedWaiter? {
+        let ifEveryGateWereOpen = BudgetPolicy.schedule(
+            liveLeaseCount: 1,
+            now: probes.now(),
+            queue: queue.map(\.scheduled),
+            signals: BudgetSchedulerSignals(roomMb: Int.max / 2))
+        guard let nextId = ifEveryGateWereOpen.admissions.first?.waiterId else { return nil }
+
+        return queue.first { $0.waiterId == nextId }
+    }
 
     private func insertWaiterInOrder(_ waiter: QueuedWaiter) {
         if let index = queue.firstIndex(where: { $0.sequence > waiter.sequence }) {
@@ -576,16 +696,11 @@ public actor BudgetCoordinator {
         }
     }
 
-    /** Strictly synchronous scheduling pass: prunes closed waiters, computes
-        admissions via `BudgetPolicy.schedule`, mutates `leases`/`queue`, and
-        resumes admitted continuations without crossing any `await`. The table
-        is persisted before any admitted client is answered, so a lease a
-        client holds is always on disk for the next daemon. */
-    private func scheduleSynchronously(snapshot: BudgetSystemSnapshot) {
+    private func scheduleSynchronously() {
         guard !stopped else { return }
         pruneClosedWaiters()
-        guard !queue.isEmpty else {
-            stopTickerIfEmpty()
+        guard !queue.isEmpty, let observation else {
+            ensureTimer()
             return
         }
 
@@ -599,84 +714,66 @@ public actor BudgetCoordinator {
         var skippedClosed = false
 
         while true {
-            let baseMb = baseBudgetMb(snapshot)
-            let budgetMb = effectiveBudgetMb(snapshot)
-            let scheduleResult = BudgetPolicy.schedule(
-                leases: leases.map(\.scheduled),
+            let room = currentRoom(observation)
+            let result = BudgetPolicy.schedule(
+                liveLeaseCount: leases.count,
+                now: now,
                 queue: queue.map(\.scheduled),
-                baseBudgetMb: baseMb,
-                budgetMb: budgetMb,
-                cpuCount: snapshot.cpuCount,
-                usablePercent: usablePercent,
-                levelPercent: snapshot.levelPercent,
-                freeDiskMb: snapshot.freeDiskMb)
-
-            for (waiterId, count) in scheduleResult.bypassCounts {
-                if let index = queue.firstIndex(where: { $0.waiterId == waiterId }) {
-                    queue[index].bypassCount = count
+                signals: BudgetSchedulerSignals(
+                    cpuLatch: observation.cpuLatch, criticalLatch: observation.criticalLatch, room: room,
+                    sample: observation.sample, signals: observation.signals, swapLatch: observation.swapLatch))
+            for index in queue.indices {
+                if let reason = result.waiting[queue[index].waiterId] {
+                    queue[index].why = reason
                 }
             }
 
             skippedClosed = false
-            for admission in scheduleResult.admissions {
+            for admission in result.admissions {
                 guard let index = queue.firstIndex(where: { $0.waiterId == admission.waiterId }) else {
                     continue
                 }
                 let waiter = queue.remove(at: index)
                 if waiter.isClosed() {
-                    stagedLogs.append(abandonedRecord(waiter, reason: .disconnect, snapshot: snapshot, at: now))
+                    stagedLogs.append(abandonedRecord(waiter, reason: .disconnect, at: now))
                     waiter.continuation.resume(returning: .disconnected)
                     skippedClosed = true
                     continue
                 }
                 let leaseId = UUID().uuidString.lowercased()
-                let info = BudgetLeaseInfo(
-                    backfill: admission.backfill,
-                    checkout: waiter.checkout,
-                    kind: waiter.kind,
-                    label: waiter.label,
-                    leaseId: leaseId,
-                    memoryMb: admission.memoryMb,
-                    pid: waiter.pid,
-                    startedAt: now,
-                    workers: admission.workers)
+                let rootIdentity = firstIdentity(of: waiter.root.pids)
+                let leasePid = Int(rootIdentity?.pid ?? waiter.root.pid)
                 leases.append(
                     LiveLease(
-                        connectionId: waiter.connectionId,
+                        connections: [waiter.connectionId],
                         record: PersistedBudgetLease(
-                            holder: recordableHolderIdentity(waiter.holderPid), lease: info)))
-                stagedLogs.append(
-                    BudgetLogRecord(
-                        backfill: admission.backfill,
-                        budgetMb: budgetMb,
-                        bypassCount: waiter.bypassCount > 0 ? waiter.bypassCount : nil,
-                        checkout: waiter.checkout,
-                        devServerRssMb: snapshot.devServerRssMb,
-                        event: .admitted,
-                        freeDiskMb: snapshot.freeDiskMb,
-                        kind: waiter.kind,
-                        label: waiter.label,
-                        leaseId: leaseId,
-                        leasedMb: currentLeasedMb(),
-                        levelPercent: snapshot.levelPercent,
-                        memoryMb: admission.memoryMb,
-                        pid: waiter.pid,
-                        priority: waiter.priority,
-                        queueDepth: queue.count,
-                        requestMb: waiter.requestMb != admission.memoryMb ? waiter.requestMb : nil,
-                        time: now,
-                        waitSeconds: BudgetLogRecord.roundedSeconds(now.timeIntervalSince(waiter.queuedAt)),
-                        workers: admission.workers))
+                            holder: recordableHolderIdentity(waiter.holderPid),
+                            lane: waiter.lane,
+                            lease: PersistedLeaseDetails(
+                                checkout: waiter.checkout,
+                                kind: waiter.kind,
+                                label: waiter.label,
+                                leaseId: leaseId,
+                                pid: leasePid,
+                                startedAt: now),
+                            root: rootIdentity),
+                        warmup: .warming(readings: [], startedAt: now)))
+                var record = BudgetLogRecord(
+                    checkout: waiter.checkout,
+                    event: .admitted,
+                    kind: waiter.kind,
+                    label: waiter.label,
+                    lane: waiter.lane,
+                    leaseId: leaseId,
+                    pid: leasePid,
+                    queueDepth: queue.count,
+                    time: now,
+                    waitReason: waiter.why,
+                    waitSeconds: BudgetLogRecord.roundedSeconds(now.timeIntervalSince(waiter.queuedAt)))
+                applyReadings(to: &record, observation: observation, room: room)
+                stagedLogs.append(record)
                 granted.append(
-                    (
-                        waiter.continuation,
-                        BudgetAcquireResult(
-                            backfill: admission.backfill,
-                            budgetMb: budgetMb,
-                            leaseId: leaseId,
-                            memoryMb: admission.memoryMb,
-                            workers: admission.workers)
-                    ))
+                    (waiter.continuation, BudgetAcquireResult(lane: waiter.lane, leaseId: leaseId)))
             }
 
             if !skippedClosed || queue.isEmpty {
@@ -692,11 +789,10 @@ public actor BudgetCoordinator {
             record.queueDepth = finalQueueDepth
             log?.append(record)
         }
+        ensureTimer()
         for grant in granted {
             grant.continuation.resume(returning: .admitted(grant.result))
         }
-
-        stopTickerIfEmpty()
     }
 
     private func pruneClosedWaiters() {
@@ -713,286 +809,386 @@ public actor BudgetCoordinator {
         }
     }
 
-    private func refreshAndSchedule(notifyDueWaiters: Bool) async {
-        guard !stopped, !queue.isEmpty else {
-            stopTickerIfEmpty()
-            return
-        }
-        let snapshot = await readSnapshot()
+    private func refreshAndSchedule() async {
         guard !stopped else { return }
-        scheduleSynchronously(snapshot: snapshot)
-        guard notifyDueWaiters, !queue.isEmpty else { return }
+        let taken = await sample()
+        if !queue.isEmpty { _ = await secondSampleIfRatesAreMissing(after: taken) }
+        guard !stopped else { return }
+        scheduleSynchronously()
+        await sendDueWaitLines()
+    }
 
+    private func sendDueWaitLines() async {
         let now = probes.now()
-        let dueIds = queue.compactMap { waiter -> String? in
-            guard let last = waiter.lastNotifiedAt else { return waiter.waiterId }
-            return now.timeIntervalSince(last) >= probes.waitLineInterval ? waiter.waiterId : nil
+        var dueIds: [String] = []
+        for index in queue.indices where now.timeIntervalSince(queue[index].lastNotifiedAt) >= probes.waitLineInterval {
+            queue[index].lastNotifiedAt = now
+            dueIds.append(queue[index].waiterId)
         }
         guard !dueIds.isEmpty else { return }
 
-        let checkedHead = await checkHeadStopped()
-        let diskLow = snapshot.freeDiskMb.map { $0 < BudgetPolicy.diskWaitBelowMb } ?? false
-        var registeredById: [String: Bool] = [:]
-        if diskLow {
-            for id in dueIds {
-                if let waiter = queue.first(where: { $0.waiterId == id }) {
-                    registeredById[id] = await probes.isRegisteredProject(waiter.checkout)
-                }
-            }
-        }
+        let head = await checkedHead()
         for id in dueIds {
-            sendWaitingEvent(
-                waiterId: id,
-                snapshot: snapshot,
-                checkedHead: checkedHead,
-                registeredCheckout: registeredById[id] == true)
+            await sendWaitingEvent(waiterId: id, head: head)
         }
     }
 
-    private func notifyWaiter(waiterId: String, snapshot: BudgetSystemSnapshot) async {
+    private func notifyWaiter(waiterId: String) async {
+        guard queue.contains(where: { $0.waiterId == waiterId }) else { return }
+        await sendWaitingEvent(waiterId: waiterId, head: await checkedHead())
+    }
+
+    private func checkedHead() async -> CheckedHead {
+        guard let waiter = nextWaiter() else { return CheckedHead(stopped: false, waiter: nil) }
+        return CheckedHead(stopped: await probes.isProcessStopped(waiter.root.pid), waiter: waiter)
+    }
+
+    private func sendWaitingEvent(waiterId: String, head: CheckedHead) async {
         guard let waiter = queue.first(where: { $0.waiterId == waiterId }) else { return }
-        let checkedHead = await checkHeadStopped()
-        let diskLow = snapshot.freeDiskMb.map { $0 < BudgetPolicy.diskWaitBelowMb } ?? false
-        let registered = diskLow ? await probes.isRegisteredProject(waiter.checkout) : false
-        sendWaitingEvent(
-            waiterId: waiterId,
-            snapshot: snapshot,
-            checkedHead: checkedHead,
-            registeredCheckout: registered)
-    }
+        let why = waiter.why ?? BudgetWaitReason(reason: .turn)
+        let registered = why.reason == .diskLow ? await probes.isRegisteredProject(waiter.checkout) : false
 
-    private func checkHeadStopped() async -> (waiterId: String?, stopped: Bool) {
-        guard let head = queue.first, let pid = ProcessTree.narrowed(head.pid) else {
-            return (nil, false)
-        }
-        let headId = head.waiterId
-        let isStopped = await probes.isProcessStopped(pid)
-        return (headId, isStopped)
-    }
-
-    private func sendWaitingEvent(
-        waiterId: String,
-        snapshot: BudgetSystemSnapshot,
-        checkedHead: (waiterId: String?, stopped: Bool),
-        registeredCheckout: Bool
-    ) {
         guard let index = queue.firstIndex(where: { $0.waiterId == waiterId }) else { return }
         if queue[index].isClosed() {
             let dead = queue.remove(at: index)
             logAbandoned(dead, reason: .disconnect, at: probes.now())
             dead.continuation.resume(returning: .disconnected)
-            stopTickerIfEmpty()
+            ensureTimer()
             return
         }
 
-        let isHead = index == 0
-        let waiter = queue[index]
-        let baseMb = baseBudgetMb(snapshot)
-        let budgetMb = effectiveBudgetMb(snapshot)
-        let why = BudgetPolicy.waitReason(
-            for: waiter.scheduled,
-            isHead: isHead,
-            leases: leases.map(\.scheduled),
-            baseBudgetMb: baseMb,
-            budgetMb: budgetMb,
-            levelPercent: snapshot.levelPercent,
-            freeDiskMb: snapshot.freeDiskMb)
-
-        let headInfo: BudgetWaiterInfo? =
-            isHead
-            ? nil
-            : queue.first.map { head in
-                let isStopped = (head.waiterId == checkedHead.waiterId) ? checkedHead.stopped : false
-                return head.info(stopped: isStopped)
-            }
+        let headInfo = head.waiter.flatMap { $0.waiterId == waiterId ? nil : $0.info(stopped: head.stopped) }
         let now = probes.now()
         let event = BudgetWaitingEvent(
             head: headInfo,
+            lane: queue[index].lane,
             leases: leases.map(\.info),
-            memoryMb: min(waiter.requestMb, baseMb),
             now: now,
-            registeredCheckout: (why.reason == .diskLow && registeredCheckout) ? true : nil,
+            registeredCheckout: (why.reason == .diskLow && registered) ? true : nil,
             why: why)
 
-        queue[index].lastNotifiedAt = now
-        if let frame = try? NDJSON.encodeLine(WireEvent(event: BudgetWireEvent.waiting, params: event)) {
-            waiter.sendEvent(frame)
+        do {
+            let frame = try NDJSON.encodeLine(WireEvent(event: BudgetWireEvent.waiting, params: event))
+            queue[index].sendEvent(frame)
+        } catch {
+            DirectaLog.daemon.error(
+                "budget: waiting event for waiter \(waiterId) could not be encoded and was not sent: \(error)")
         }
     }
 
-    // MARK: - Ticker & coalesced probes
+    private func cadence() -> Duration? {
+        guard !stopped else { return nil }
+        if !queue.isEmpty || leases.contains(where: \.isWarming) { return probes.cadence.warming }
+        return leases.isEmpty ? nil : probes.cadence.steady
+    }
 
-    private func ensureTickerRunning() {
-        guard !stopped, tickerTask == nil, !queue.isEmpty else { return }
-        let interval = probes.tickerInterval
-        tickerTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: interval)
-                guard !Task.isCancelled, let self else { break }
-                await self.refreshAndSchedule(notifyDueWaiters: true)
+    private func ensureTimer() {
+        guard let interval = cadence() else {
+            stopSampling()
+            return
+        }
+        guard timerTask == nil || timerInterval != interval else { return }
+        timerTask?.cancel()
+        timerGeneration &+= 1
+        let generation = timerGeneration
+        timerInterval = interval
+        timerTask = Task { [weak self] in
+            await self?.runTimer(interval: interval, generation: generation)
+        }
+        followDevServers()
+    }
+
+    private func cancelTimer() {
+        timerTask?.cancel()
+        timerTask = nil
+        timerInterval = nil
+    }
+
+    private func stopSampling() {
+        cancelTimer()
+        devServerWatch?.cancel()
+        devServerWatch = nil
+    }
+
+    private func runTimer(interval: Duration, generation: UInt64) async {
+        let clock = ContinuousClock()
+        while !Task.isCancelled, !stopped, cadence() != nil {
+            let due = lastSampleAt.map { $0.advanced(by: interval) } ?? clock.now
+            if due > clock.now {
+                try? await clock.sleep(until: due)
+                continue
             }
+            await refreshAndSchedule()
+        }
+        if timerGeneration == generation {
+            stopSampling()
         }
     }
 
-    private func stopTickerIfEmpty() {
-        guard queue.isEmpty else { return }
-        tickerTask?.cancel()
-        tickerTask = nil
-    }
-
-    private func readSnapshot() async -> BudgetSystemSnapshot {
-        let startGeneration = rssGeneration
-        if let inFlight = inFlightProbe, inFlight.generation == startGeneration {
-            return await inFlight.task.value
-        }
-        let cachedRssValue: Int?
-        if let cached = cachedRss, cached.at.duration(to: .now) < probes.rssCacheTTL {
-            cachedRssValue = cached.mb
+    private func observationForScheduling() async -> Observation {
+        let current: Observation
+        if timerTask != nil, let observation {
+            current = observation
         } else {
-            cachedRssValue = nil
+            current = await freshObservation()
         }
-        let probes = self.probes
-        let task = Task<BudgetSystemSnapshot, Never> {
-            async let level = probes.memoryStatusLevel()
-            async let disk = probes.freeDiskMb()
-            let rss: Int
-            if let cachedRssValue {
-                rss = cachedRssValue
-            } else {
-                rss = await probes.devServerFootprintMb()
-            }
-            return BudgetSystemSnapshot(
-                cpuCount: probes.cpuCount(),
-                devServerRssMb: rss,
-                freeDiskMb: await disk,
-                levelPercent: await level,
-                physicalMemoryBytes: probes.physicalMemoryBytes())
-        }
-        inFlightProbe = (generation: startGeneration, task: task)
-        let snapshot = await task.value
-        if inFlightProbe?.generation == startGeneration {
-            inFlightProbe = nil
-        }
-        if cachedRssValue == nil, rssGeneration == startGeneration {
-            cachedRss = (at: .now, mb: snapshot.devServerRssMb)
-        }
-        if snapshot.levelPercent == nil, !warnedMemoryUnreadable {
-            warnedMemoryUnreadable = true
-            DirectaLog.daemon.error("budget: could not read kern.memorystatus_level; memory floor disabled")
-        }
-        if snapshot.freeDiskMb == nil, !warnedDiskUnreadable {
-            warnedDiskUnreadable = true
-            DirectaLog.daemon.error("budget: could not read free disk space; disk floor disabled")
-        }
-        lastSnapshot = snapshot
-        return snapshot
+        return await secondSampleIfRatesAreMissing(after: current)
     }
 
-    private func currentLeasedMb() -> Int {
-        leases.reduce(0) { $0 + $1.info.memoryMb }
+    private func secondSampleIfRatesAreMissing(after first: Observation) async -> Observation {
+        let ratesCanFollow = !first.signals.hasRates && first.sample.swapTrafficBytes != nil
+        guard ratesCanFollow, !leases.isEmpty else { return first }
+
+        let due = (lastSampleAt ?? .now).advanced(by: .seconds(BudgetPolicy.minRateGapSeconds))
+        do {
+            try await ContinuousClock().sleep(until: due)
+        } catch {
+            return first
+        }
+        guard !stopped else { return first }
+
+        return await sample()
+    }
+
+    private func freshObservation() async -> Observation {
+        if let observation, let lastSampleAt,
+            lastSampleAt.duration(to: .now) < probes.cadence.statusReuse
+        {
+            await sendDueWaitLines()
+            return observation
+        }
+        let taken = await sample()
+        scheduleSynchronously()
+        await sendDueWaitLines()
+        return taken
+    }
+
+    private func sample() async -> Observation {
+        if let inFlight, inFlight.generation == devServerGeneration { return await inFlight.task.value }
+        nextPassId &+= 1
+        let passId = nextPassId
+        let generation = devServerGeneration
+        let task = Task { await self.measure(passId: passId, generation: generation) }
+        inFlight = (generation, passId, task)
+        return await task.value
+    }
+
+    private func measure(passId: UInt64, generation: UInt64) async -> Observation {
+        let measuredLeaseIds = Set(leases.map(\.record.lease.leaseId))
+        let leaseRoots = leases.compactMap(\.record.root?.pid)
+        let devRoots = await probes.devServerRootPids()
+
+        async let machine = probes.machineSample()
+        let footprints =
+            devRoots.isEmpty && leaseRoots.isEmpty
+            ? BudgetFootprints() : await probes.footprints(devRoots, leaseRoots)
+        let sample = await machine
+
+        if inFlight?.id == passId { inFlight = nil }
+        let taken = integrate(
+            sample: sample, footprints: footprints, devRoots: devRoots, measuredLeaseIds: measuredLeaseIds)
+        lastSampleAt = generation == devServerGeneration ? .now : nil
+        return taken
+    }
+
+    private func integrate(
+        sample: BudgetMachineSample,
+        footprints: BudgetFootprints,
+        devRoots: [pid_t],
+        measuredLeaseIds: Set<String>
+    ) -> Observation {
+        if let rateBase, let kept = observation, sample.at < rateBase.at {
+            return kept
+        }
+
+        var devReadings: [pid_t: Int] = [:]
+        for root in devRoots {
+            devReadings[root] = footprints.megabytes[root] ?? devServerReadings[root] ?? 0
+        }
+        devServerReadings = devReadings
+
+        var warmupEnded = false
+        for index in leases.indices where measuredLeaseIds.contains(leases[index].record.lease.leaseId) {
+            let readingMb = leases[index].record.root.flatMap { root in
+                footprints.identities[root.pid] == root ? footprints.megabytes[root.pid] : 0
+            }
+            if let readingMb {
+                leases[index].readingMb = readingMb
+                leases[index].peakMb = max(leases[index].peakMb ?? 0, readingMb)
+                leases[index].recordWarmupReading(BudgetFootprintReading(at: sample.at, mb: readingMb))
+            }
+            if leases[index].advanceWarmup(now: sample.at) {
+                warmupEnded = true
+            }
+        }
+        if warmupEnded {
+            persistLeases()
+        }
+
+        let signals: BudgetSignals
+        let newReadings: BudgetSignals
+        if let rateBase, let carried = observation?.signals,
+            case let gapSeconds = sample.at.timeIntervalSince(rateBase.at),
+            gapSeconds < BudgetPolicy.minRateGapSeconds
+        {
+            signals = carried
+            newReadings = BudgetSignals()
+        } else {
+            signals = BudgetPolicy.signals(previous: rateBase, current: sample)
+            newReadings = signals
+            rateBase = sample
+        }
+        let current = Observation(
+            cpuLatch: (observation?.cpuLatch ?? .initial).advanced(
+                cpuIdlePercent: newReadings.cpuIdlePercent, at: sample.at),
+            criticalLatch: (observation?.criticalLatch ?? .initial).advanced(
+                pressureLevel: sample.pressureLevel, swapMbPerSecond: newReadings.swapMbPerSecond, at: sample.at),
+            devServerMb: devReadings.values.reduce(0, +),
+            sample: sample,
+            signals: signals,
+            swapLatch: (observation?.swapLatch ?? .initial).advanced(
+                swapMbPerSecond: newReadings.swapMbPerSecond, at: sample.at))
+        observation = current
+        return current
+    }
+
+    private func currentRoom(_ observation: Observation) -> BudgetRoom {
+        BudgetPolicy.room(
+            devServerMb: observation.devServerMb,
+            leases: leases.map(\.meter),
+            sample: observation.sample,
+            sharePercent: sharePercent)
+    }
+
+    private func currentGovernedMb() -> Int {
+        leases.reduce(observation?.devServerMb ?? 0) { $0 + $1.meter.chargeMb }
+    }
+
+    private func applyReadings(
+        to record: inout BudgetLogRecord, observation: Observation, room: BudgetRoom
+    ) {
+        record.cpuIdlePercent = observation.signals.cpuIdlePercent
+        record.critical = observation.criticalLatch.isOn
+        record.freeDiskMb = observation.sample.freeDiskMb
+        record.governedMb = room.governedMb
+        record.headroomMb = room.headroomMb
+        record.occupiedMb = observation.sample.occupiedMb
+        record.pressureLevel = observation.sample.pressureLevel
+        record.roomMb = room.roomMb
+        record.swapMbPerSecond = observation.signals.swapMbPerSecond
+        record.swapping = observation.swapLatch.isOn
     }
 
     private func abandonedRecord(
         _ waiter: QueuedWaiter,
         reason: BudgetLogReason,
-        snapshot: BudgetSystemSnapshot?,
         at now: Date
     ) -> BudgetLogRecord {
-        BudgetLogRecord(
-            budgetMb: snapshot.map { effectiveBudgetMb($0) },
-            bypassCount: waiter.bypassCount > 0 ? waiter.bypassCount : nil,
+        var record = BudgetLogRecord(
             checkout: waiter.checkout,
-            devServerRssMb: snapshot?.devServerRssMb,
             event: .abandoned,
-            freeDiskMb: snapshot?.freeDiskMb,
             kind: waiter.kind,
             label: waiter.label,
-            leasedMb: currentLeasedMb(),
-            levelPercent: snapshot?.levelPercent,
-            memoryMb: waiter.requestMb,
-            pid: waiter.pid,
-            priority: waiter.priority,
+            lane: waiter.lane,
+            pid: Int(waiter.root.pid),
             queueDepth: queue.count,
             reason: reason,
             time: now,
+            waitReason: waiter.why,
             waitSeconds: BudgetLogRecord.roundedSeconds(now.timeIntervalSince(waiter.queuedAt)))
+        if let observation {
+            applyReadings(to: &record, observation: observation, room: currentRoom(observation))
+        }
+        return record
     }
 
     private func logAbandoned(_ waiter: QueuedWaiter, reason: BudgetLogReason, at now: Date) {
-        log?.append(abandonedRecord(waiter, reason: reason, snapshot: lastSnapshot, at: now))
+        log?.append(abandonedRecord(waiter, reason: reason, at: now))
     }
 
     private func logLeaseEnded(
-        _ info: BudgetLeaseInfo,
+        _ lease: LiveLease,
         event: BudgetLogEvent,
-        holdSeconds: Double? = nil,
         reason: BudgetLogReason?,
         at now: Date
     ) {
-        let resolvedHold: Double?
-        if let holdSeconds {
-            resolvedHold = holdSeconds
-        } else if reason == .restorePrune {
-            resolvedHold = nil
-        } else {
-            resolvedHold = BudgetLogRecord.roundedSeconds(now.timeIntervalSince(info.startedAt))
-        }
+        let end = endOfWarmup(lease, at: now)
+        logLeaseEnded(
+            lease.record, event: event, peakMb: lease.peakMb, reason: reason, warmupEnd: end.end,
+            warmupSeconds: end.seconds, at: now)
+    }
+
+    private func logLeaseEnded(
+        _ row: PersistedBudgetLease,
+        event: BudgetLogEvent,
+        peakMb: Int?,
+        reason: BudgetLogReason?,
+        warmupEnd: BudgetWarmupEnd?,
+        warmupSeconds: Double?,
+        at now: Date
+    ) {
         log?.append(
             BudgetLogRecord(
-                backfill: info.backfill,
-                checkout: info.checkout,
+                checkout: row.lease.checkout,
                 event: event,
-                holdSeconds: resolvedHold,
-                kind: info.kind,
-                label: info.label,
-                leaseId: info.leaseId,
-                leasedMb: currentLeasedMb(),
-                memoryMb: info.memoryMb,
-                pid: info.pid,
+                governedMb: currentGovernedMb(),
+                holdSeconds: reason == .restorePrune
+                    ? nil : BudgetLogRecord.roundedSeconds(now.timeIntervalSince(row.lease.startedAt)),
+                kind: row.lease.kind,
+                label: row.lease.label,
+                lane: row.lane,
+                leaseId: row.lease.leaseId,
+                peakMb: peakMb,
+                pid: row.lease.pid,
                 queueDepth: queue.count,
                 reason: reason,
                 time: now,
-                workers: info.workers))
+                warmupEnd: warmupEnd,
+                warmupSeconds: warmupSeconds))
     }
 
-    private func baseBudgetMb(_ snapshot: BudgetSystemSnapshot) -> Int {
-        if let overrideMb {
-            return overrideMb
+    private func endOfWarmup(_ lease: LiveLease, at now: Date) -> (end: BudgetWarmupEnd?, seconds: Double?) {
+        switch lease.warmup {
+        case .ended(let end, let seconds):
+            return (end, seconds)
+        case .unmeasured:
+            return (nil, nil)
+        case .warming(let readings, let startedAt):
+            let end =
+                BudgetPolicy.warmupEnd(
+                    lane: lease.lane, leaseEnded: true, now: now, readings: readings, startedAt: startedAt)
+                ?? .ended
+            return (end, BudgetLogRecord.roundedSeconds(now.timeIntervalSince(startedAt)))
         }
-        return BudgetPolicy.baseBudgetMb(
-            physicalMemoryBytes: snapshot.physicalMemoryBytes, usablePercent: usablePercent)
     }
 
-    private func effectiveBudgetMb(_ snapshot: BudgetSystemSnapshot) -> Int {
-        BudgetPolicy.effectiveBudgetMb(
-            physicalMemoryBytes: snapshot.physicalMemoryBytes,
-            usablePercent: usablePercent,
-            devServerRssMb: snapshot.devServerRssMb,
-            overrideMb: overrideMb)
-    }
-
-    private func buildStatus(
-        snapshot: BudgetSystemSnapshot, headStopped: Bool?
-    ) -> BudgetStatusResult {
-        let budgetMb = effectiveBudgetMb(snapshot)
-        let leasedMb = leases.reduce(0) { $0 + $1.info.memoryMb }
-        let queueInfo = queue.enumerated().map { index, waiter in
-            waiter.info(stopped: index == 0 ? headStopped : nil)
+    private func buildStatus(observation: Observation, head: CheckedHead) -> BudgetStatusResult {
+        let room = currentRoom(observation)
+        let queueInfo = queue.map { waiter in
+            waiter.info(stopped: waiter.waiterId == head.waiter?.waiterId ? head.stopped : nil)
         }
+        let gates = BudgetSchedulerSignals(
+            cpuLatch: observation.cpuLatch, criticalLatch: observation.criticalLatch, room: room,
+            sample: observation.sample, signals: observation.signals, swapLatch: observation.swapLatch)
         return BudgetStatusResult(
-            budgetMb: budgetMb,
-            budgetOverrideMb: overrideMb,
-            devServerRssMb: snapshot.devServerRssMb,
-            freeDiskMb: snapshot.freeDiskMb,
-            freeMb: max(0, budgetMb - leasedMb),
-            leasedMb: leasedMb,
+            cpuIdlePercent: observation.signals.cpuIdlePercent,
+            cpuSpare: gates.cpuSpare,
+            critical: gates.critical,
+            devServerMb: observation.devServerMb,
+            freeDiskMb: observation.sample.freeDiskMb,
+            governedMb: room.governedMb,
+            headroomMb: room.headroomMb,
             leases: leases.map(\.info),
-            levelPercent: snapshot.levelPercent,
-            physicalMemoryMb: BudgetPolicy.physicalMemoryMb(
-                physicalMemoryBytes: snapshot.physicalMemoryBytes),
+            occupiedMb: observation.sample.occupiedMb,
+            pendingMb: room.pendingMb,
+            physicalMb: observation.sample.physicalMb,
+            pressureLevel: observation.sample.pressureLevel,
             queue: queueInfo,
-            usableCores: BudgetPolicy.usableCores(
-                cpuCount: snapshot.cpuCount, usablePercent: usablePercent),
-            usablePercent: usablePercent)
+            roomMb: room.roomMb,
+            sampledAt: observation.sample.at,
+            sharePercent: sharePercent,
+            swapMbPerSecond: observation.signals.swapMbPerSecond,
+            swapping: gates.swapping,
+            thresholdMb: room.thresholdMb)
     }
 }

@@ -261,6 +261,7 @@ cat > "$PROJECT3/devservers.json" <<CFG
 }
 CFG
 # restart the smoke daemon (killed above) for the project phase
+rm -f "$DIRECTA_SOCKET"
 "$BIN/ddirecta" --foreground --socket "$DIRECTA_SOCKET" --data-dir "$WORK/data" --logs-dir "$WORK/logs" \
   >>"$DAEMON_LOG" 2>&1 &
 DAEMON_PID=$!
@@ -1064,6 +1065,58 @@ grep -q '"ephemeralMessage"' <<<"$COMPACTED" || fail "antigravity hook was silen
 CHANGED="$(printf '{"conversationId":"smoke","invocationNum":0,"initialNumSteps":6,"workspacePaths":["%s"]}' "$PROJECT" | ag_hook)"
 grep -q '"ephemeralMessage"' <<<"$CHANGED" || fail "antigravity hook was silent after a server was added: $CHANGED"
 pass "antigravity hook injects context once per conversation, again after compaction, and again when the servers change"
+
+budget_cli_through_daemon() { env -u CI -u DIRECTA_BUDGET_LEASE "$DIRECTA" budget "$@" }
+budget_lease_field() {
+  budget_cli_through_daemon status --json | /usr/bin/python3 -c 'import json,sys; print(",".join(str(l[sys.argv[1]]) for l in json.load(sys.stdin)["leases"]))' "$1"
+}
+budget_run_leases_through_daemon_without_warning() {
+  local budget_err
+  budget_err="$(budget_cli_through_daemon run "$@" -- true 2>&1 >/dev/null)" || fail "budget run $* -- true failed: $budget_err"
+  [[ -z "$budget_err" ]] || fail "budget run $* -- true fell back to running directly instead of leasing: $budget_err"
+}
+
+budget_run_leases_through_daemon_without_warning
+budget_run_leases_through_daemon_without_warning --fast
+budget_run_leases_through_daemon_without_warning --idle
+BUDGET_RC=0
+budget_cli_through_daemon run --fast --idle -- true >/dev/null 2>&1 || BUDGET_RC=$?
+[[ "$BUDGET_RC" -eq 2 ]] || fail "--fast with --idle exited $BUDGET_RC, expected the usage exit 2"
+[[ -z "$(budget_lease_field lane)" ]] || fail "leases outlived their budget runs: $(budget_lease_field lane)"
+pass "budget run leases through the daemon in the default, fast, and idle lanes, refuses --fast with --idle, and leaves no lease"
+
+BUDGET_HOLD_IN="$WORK/budget-hold.in"
+BUDGET_HOLD_OUT="$WORK/budget-hold.out"
+BUDGET_HOLD_ERR="$WORK/budget-hold.err"
+mkfifo "$BUDGET_HOLD_IN"
+budget_cli_through_daemon hold --fast --json --label smoke-hold <"$BUDGET_HOLD_IN" >"$BUDGET_HOLD_OUT" 2>"$BUDGET_HOLD_ERR" &
+BUDGET_HOLD_PID=$!
+CLIENT_PIDS+=("$BUDGET_HOLD_PID")
+exec 9>"$BUDGET_HOLD_IN"
+BUDGET_DEADLINE=$((SECONDS + 30))
+until [[ -s "$BUDGET_HOLD_OUT" ]]; do
+  (( SECONDS < BUDGET_DEADLINE )) || fail "budget hold never printed its grant: $(cat "$BUDGET_HOLD_ERR")"
+  sleep 0.1
+done
+[[ ! -s "$BUDGET_HOLD_ERR" ]] || fail "budget hold fell back instead of leasing: $(cat "$BUDGET_HOLD_ERR")"
+BUDGET_GRANT_LANE="$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["lane"])' "$BUDGET_HOLD_OUT")"
+[[ "$BUDGET_GRANT_LANE" == "fast" ]] || fail "budget hold granted lane '$BUDGET_GRANT_LANE', expected fast"
+[[ "$(budget_lease_field lane)" == "fast" ]] || fail "status did not report exactly one fast lease while held: '$(budget_lease_field lane)'"
+[[ "$(budget_lease_field pid)" == "$BUDGET_HOLD_PID" ]] \
+  || fail "status roots the held lease at pid '$(budget_lease_field pid)', expected the hold's own pid $BUDGET_HOLD_PID (this shell is the daemon's ancestor, so the root falls back to the holder)"
+exec 9>&-
+BUDGET_DEADLINE=$((SECONDS + 30))
+while kill -0 "$BUDGET_HOLD_PID" 2>/dev/null; do
+  (( SECONDS < BUDGET_DEADLINE )) || fail "budget hold was still running 30s after its input closed: $(cat "$BUDGET_HOLD_ERR")"
+  sleep 0.1
+done
+wait "$BUDGET_HOLD_PID" || fail "budget hold exited nonzero after its input closed: $(cat "$BUDGET_HOLD_ERR")"
+BUDGET_DEADLINE=$((SECONDS + 30))
+until [[ -z "$(budget_lease_field lane)" ]]; do
+  (( SECONDS < BUDGET_DEADLINE )) || fail "status still reports a lease after budget hold released: '$(budget_lease_field lane)'"
+  sleep 0.1
+done
+pass "budget hold holds a fast-lane lease rooted at its own pid that status reports until stdin closes, then releases it"
 
 # Bundle advertises the custom URL scheme and ships CLI + daemon for first-run.
 # Ad-hoc on purpose: the gate asserts layout and never installs this bundle, so

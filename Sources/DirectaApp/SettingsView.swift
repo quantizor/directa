@@ -34,7 +34,7 @@ struct SettingsView: View {
     @State private var checkForUpdates = UpdatePreference.enabled
     @State private var confirmingUninstall = false
     @State private var budgetStatus: BudgetStatusResult?
-    @State private var budgetPercent = Double(BudgetPolicy.defaultUsablePercent)
+    @State private var budgetPercent = Double(BudgetPolicy.defaultSharePercent)
     @State private var budgetActualPercent: Int?
     @State private var budgetEditing = false
     @State private var budgetSaving = false
@@ -67,8 +67,6 @@ struct SettingsView: View {
             showLaunchAtLogin(actual)
         }
     }
-
-    // MARK: Hooks
 
     private var hooksSection: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -112,15 +110,11 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: Machine budget
-
     private var budgetSection: some View {
         let displayedPercent = Int(budgetPercent.rounded())
         let physicalBytes = ProcessInfo.processInfo.physicalMemory
-        let physicalMb = budgetStatus?.physicalMemoryMb ?? BudgetPolicy.physicalMemoryMb(physicalMemoryBytes: physicalBytes)
-        let previewBaseMb = Int((Double(physicalMb) * Double(displayedPercent) / 100.0).rounded(.down))
-        let previewCores = BudgetPolicy.usableCores(
-            cpuCount: ProcessInfo.processInfo.activeProcessorCount, usablePercent: displayedPercent)
+        let physicalMb = budgetStatus?.physicalMb ?? BudgetPolicy.physicalMemoryMb(physicalMemoryBytes: physicalBytes)
+        let previewBaseMb = BudgetPolicy.thresholdMb(physicalMb: physicalMb, sharePercent: displayedPercent)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 sectionTitle("Machine budget")
@@ -128,7 +122,7 @@ struct SettingsView: View {
                 Text("\(displayedPercent)% · \(BudgetPolicy.formatGb(mb: previewBaseMb)) GB of \(BudgetPolicy.formatGb(mb: physicalMb)) GB")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
-                if displayedPercent != BudgetPolicy.defaultUsablePercent {
+                if displayedPercent != BudgetPolicy.defaultSharePercent {
                     Button("Reset") {
                         commitBudgetPercent(nil)
                     }
@@ -137,7 +131,7 @@ struct SettingsView: View {
                 }
             }
             Text(
-                "Share of this Mac's RAM and CPU cores available to heavy agent runs (`directa budget run`), minus memory held by running dev servers."
+                "Share of this Mac's RAM that directa-run work (dev servers and budgeted runs) may use."
             )
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -145,7 +139,7 @@ struct SettingsView: View {
 
             Slider(
                 value: $budgetPercent,
-                in: Double(BudgetPolicy.minUsablePercent)...Double(BudgetPolicy.maxUsablePercent),
+                in: Double(BudgetPolicy.minSharePercent)...Double(BudgetPolicy.maxSharePercent),
                 step: Double(BudgetPolicy.sliderStepPercent)
             ) {
                 Text("Machine run budget")
@@ -171,14 +165,9 @@ struct SettingsView: View {
             }
 
             if let status = budgetStatus {
-                let detail: String = {
-                    if let overrideMb = status.budgetOverrideMb {
-                        return "Pinned to \(BudgetPolicy.formatGb(mb: overrideMb)) GB by DIRECTA_BUDGET_MB · \(status.leases.count) active, \(status.queue.count) waiting"
-                    }
-                    let availableMb = max(1, previewBaseMb - status.devServerRssMb)
-                    return "\(BudgetPolicy.formatGb(mb: availableMb)) GB available (\(status.devServerRssMb) MB dev servers) · \(previewCores) cores · \(status.leases.count) active, \(status.queue.count) waiting"
-                }()
-                Text(detail)
+                Text(
+                    "Dev servers and budgeted runs use \(BudgetPolicy.formatGb(mb: status.governedMb)) GB of \(BudgetPolicy.formatGb(mb: status.thresholdMb)) GB · \(status.leases.count) active, \(status.queue.count) waiting"
+                )
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -197,8 +186,6 @@ struct SettingsView: View {
             }
         }
     }
-
-    // MARK: General
 
     private var generalSection: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -233,8 +220,6 @@ struct SettingsView: View {
                 }
         }
     }
-
-    // MARK: Uninstall
 
     private var uninstallSection: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -279,8 +264,6 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: Actions
-
     private func sectionTitle(_ text: String) -> some View {
         Text(text)
             .font(.headline)
@@ -296,15 +279,15 @@ struct SettingsView: View {
     private func showBudgetStatus(_ status: BudgetStatusResult) {
         budgetSyncing = true
         budgetStatus = status
-        budgetActualPercent = status.usablePercent
-        budgetPercent = Double(BudgetPolicy.clampedUsablePercent(status.usablePercent))
+        budgetActualPercent = status.sharePercent
+        budgetPercent = Double(BudgetPolicy.clampedSharePercent(status.sharePercent))
         budgetSyncing = false
     }
 
     private func restoreBudgetPercent() {
         guard let actual = budgetActualPercent else { return }
         budgetSyncing = true
-        budgetPercent = Double(BudgetPolicy.clampedUsablePercent(actual))
+        budgetPercent = Double(BudgetPolicy.clampedSharePercent(actual))
         budgetSyncing = false
     }
 
@@ -335,7 +318,7 @@ struct SettingsView: View {
             do {
                 let status = try await client.request(
                     .budgetConfigure,
-                    params: BudgetConfigureParams(usablePercent: requested),
+                    params: BudgetConfigureParams(sharePercent: requested),
                     expecting: BudgetStatusResult.self,
                     responseTimeoutSeconds: 5)
                 showBudgetStatus(status)

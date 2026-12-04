@@ -1520,22 +1520,10 @@ public actor ServerSupervisor {
             expected: expected, generation: generation, owners: answered ?? [], ours: ours)
     }
 
-    /** The managed server whose recorded pid holds one of these listeners, if
-        any. This is what separates "another directa server took the port" from
-        "the listener is simply not my child", which look identical from lsof
-        alone. Returns the server name and its project separately: the internal
-        id is `<project>::<name>`, which is not a string to show a reader. */
     private func managedOwner(among foreign: [Int]) async -> (name: String, project: String)? {
         let candidates = Set(foreign)
         for (id, entry) in await registry.allPersistedState() where id != serverID {
             guard let pid = entry.pid, candidates.contains(pid) else { continue }
-            /** A recorded pid is not an identity: macOS recycles pid numbers, so
-                a stale row left by a killed daemon can name a pid that now
-                belongs to something else entirely. Accusing on the number alone
-                would blame an innocent server and take this one down with it.
-                The recorded server's process must have started no later than the
-                moment directa recorded it starting; a recycled pid was born long
-                after. One second of slack covers the spawn-to-record gap. */
             guard let startedAt = entry.startedAt,
                 let narrowed = ProcessTree.narrowed(pid),
                 let identity = ProcessTree.identity(of: narrowed),

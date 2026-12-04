@@ -48,7 +48,7 @@ cd your-project
 directa register --name myproj --cmd bun --cmd run --cmd dev --port 3000
 directa ensure myproj  # idempotent: healthy is a no-op
 directa why myproj     # root cause when something breaks
-directa hook install   # wires every agent harness this machine has (Antigravity, Claude Code, Cursor, Grok Build, OpenCode) to rediscover servers automatically; pass --harness to install just one
+directa hook install   # wires every agent harness this machine has to rediscover servers automatically; pass --harness to install just one
 ```
 
 Name each server after the project (`myproj`, not a generic `web`) so it is easy to spot in the menu bar and search, and give it a `<project>.localhost` host rather than bare `localhost`: the per-project subdomain keeps browser cookies, storage, and service workers isolated between projects.
@@ -72,10 +72,9 @@ None are needed for everyday use. They point the CLI at a daemon other than the 
 
 With any of them set, the CLI never installs or starts the background daemon on its own, and the commands that manage the background daemon (`directa daemon install`, `start`, `restart`, `uninstall`, and `directa uninstall`) refuse to run, so a test script can never remove or purge your real setup. `directa daemon stop` stops the daemon those variables point at. Details: [docs/cli-contract.md](./docs/cli-contract.md#environment).
 
-Machine budget variables (these do not affect daemon layout or auto-bootstrap):
+Machine budget variable (it does not affect daemon layout or auto-bootstrap):
 
-- `DIRECTA_BUDGET_LEASE` and `DIRECTA_BUDGET_WORKERS`: exported to child commands by `directa budget run` so nested commands bypass re-acquiring a lease and read their granted worker count.
-- `DIRECTA_BUDGET_MB`: optional daemon override pinning the machine run budget to an exact MB value instead of a percentage of physical RAM minus dev-server memory.
+- `DIRECTA_BUDGET_LEASE`: exported to child commands by `directa budget run`, so a nested `directa budget run` or `directa budget hold` runs inside the existing lease instead of acquiring another.
 
 ## Building
 

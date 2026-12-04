@@ -9,10 +9,7 @@ import Testing
     ordinary case for this tool, not an edge one: agents run concurrently, and
     the session-start hook plus a hand-typed command can land together. The
     invariant is that the second caller joins the first spawn rather than racing
-    it, so exactly one process exists and both callers are told the same pid.
-
-    `docs/design.md` promised this as an end-to-end test in a target that only
-    ever held `#expect(Bool(true))`, so the promise outlived the coverage. */
+    it, so exactly one process exists and both callers are told the same pid. */
 @Suite(.serialized, .temporaryTree) struct ConcurrentEnsureTests {
     private func env(port: Int) throws -> (paths: DirectaPaths, project: String) {
         let base = try TemporaryTree.directory(named: "concurrent")
