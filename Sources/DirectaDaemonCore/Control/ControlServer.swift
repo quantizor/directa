@@ -286,24 +286,11 @@ public actor Router {
             case .daemonInfo:
                 return try respond(id: head.id, result: await daemonInfo())
             case .daemonShutdown:
-                /** Lenient on purpose: shutdown is the way out of a wedged
-                    restore, so a frame whose params do not decode is a drain,
-                    never a refusal. */
                 let requestsHandoff =
                     (try? decoder.decode(WireRequest<ShutdownParams>.self, from: line))?.params.handoff == true
-                /** Only launchd child jobs outlive this process to be adopted,
-                    so a daemon that is not the agent drains instead. */
                 if requestsHandoff, agentJobs != nil {
-                    /** Set before the answer goes out: the bounce that follows
-                        sends SIGTERM, and its drain must already know. */
                     handedOff = true
-                    /** Before the answer, for the same reason: the budget
-                        coordinator is sealed so the connection teardown that
-                        follows the exit never rewrites the leases file the
-                        next daemon restores. */
                     await resolvedBudget().stop()
-                    /** Before the answer: the bounce starts when the client
-                        reads it, and the positions must be on disk by then. */
                     await prepareSupervisorsForHandoff()
                     let frame = try respond(id: head.id, result: WireEmpty())
                     Task { [weak self] in
@@ -311,18 +298,12 @@ public actor Router {
                     }
                     return frame
                 }
-                /** Sealed before the answer: the client may close its socket
-                    the moment it reads the frame, and that teardown must not
-                    rewrite the leases file the next daemon restores. */
                 await resolvedBudget().stop()
                 let frame = try respond(id: head.id, result: WireEmpty())
                 let initiator = requestsHandoff ? "daemon.shutdown (handoff)" : "daemon.shutdown"
                 Task { [weak self] in
                     guard let self else { return }
                     await self.drainAll(initiator: initiator)
-                    /** Deliberate shutdown stays down: the intent marker keeps
-                        auto-bootstrap from resurrecting the daemon, and exit 0
-                        satisfies KeepAlive={SuccessfulExit:false}. */
                     try? Data().write(to: self.paths.stoppedIntentFile)
                     self.exitProcess("daemon.shutdown request")
                 }
@@ -335,8 +316,6 @@ public actor Router {
             case .serverRegister:
                 let params = try Self.decodeProjectScoped(RegisterParams.self, from: line, using: decoder)
                 let project = params.project
-                /** register validates like a committed spec: a spec `config check`
-                    would reject must not be spawnable through this seam. */
                 let specErrors = params.spec.validationErrors()
                 guard specErrors.isEmpty else {
                     throw WireError(
@@ -377,8 +356,6 @@ public actor Router {
                     }
                 return try respond(id: head.id, result: ServerResult(server: status))
             case .serverStatus:
-                /** Empty project means machine-wide; do not canonicalize it or it
-                    becomes the daemon cwd and the sweep never runs. */
                 let params = try Self.decodeProjectScoped(
                     ProjectParams.self, from: line, using: decoder, allowEmptyProject: true)
                 return try respond(id: head.id, result: try await statusList(params))
@@ -388,11 +365,6 @@ public actor Router {
                 events.changes.bump()
                 return try respond(id: head.id, result: WireEmpty())
             case .projectForget:
-                /** Canonicalized like every other arm: the recorded key is
-                    already canonical and canonicalizes to itself after its
-                    directory is gone, so the `project` string a prior
-                    `server.status` returned, or any spelling that resolves to
-                    it, reaches every piece of the teardown. */
                 let project = try Self.decodeProjectScoped(
                     ProjectOnlyParams.self, from: line, using: decoder
                 ).project
@@ -457,13 +429,6 @@ public actor Router {
                 let params = try Self.decodeProjectScoped(WriteConfigParams.self, from: line, using: decoder)
                 let project = params.project
                 let url = ProjectConfigLoader.configURL(project: project)
-                /** writeConfig edits a project's committed config in place, so it
-                    may only target a project directa already tracks or one whose
-                    devservers.json already exists. Without this a wire client
-                    could hand any path and AtomicFile.write, which creates
-                    intermediate directories, would drop a devservers.json
-                    anywhere on disk. Creating a config for a brand-new project is
-                    `config init`, not this method. */
                 let known = await registry.project(project) != nil
                 let configExists = FileManager.default.fileExists(atPath: url.path)
                 guard known || configExists else {
@@ -610,8 +575,6 @@ public actor Router {
             case .eventsQuery:
                 let request = try decoder.decode(WireRequest<EventsQueryParams>.self, from: line)
                 if let refusal = request.params.refusal() { throw refusal }
-                /** Empty/nil project means machine-wide; only a real project path
-                    is canonicalized, matching how EventStore.query keys the feed. */
                 let project = request.params.project.map(canonicalProjectPath)
                 var since = request.params.since
                 if let markID = request.params.sinceMark, let project {
@@ -645,15 +608,6 @@ public actor Router {
                 }
                 let specsByName = Dictionary(uniqueKeysWithValues: merged.specs.map { ($0.name, $0) })
                 let paths = self.paths
-                /** One shot at the project's event history, read before the
-                    diagnosis runs rather than from inside a closure `describe`
-                    calls per server: `EventStore.query` is an actor method,
-                    `WhyEngine` stays a plain synchronous rule engine over data
-                    the caller already assembled. Read only when a server
-                    stopped by a signal, the one finding that consults it, since
-                    the query decodes the whole events log. Last write per
-                    server wins, which is the most recent `stopped` event since
-                    `query` returns oldest first. */
                 var lastStoppedDetail: [String: String] = [:]
                 if statuses.values.contains(where: { $0.phase == .stopped && $0.lastExit?.signal != nil }) {
                     for event in await events.query(project: project) where event.kind == .stopped {
@@ -681,19 +635,10 @@ public actor Router {
                     lastStopDetail: { lastStoppedDetail[$0] })
                 return try respond(id: head.id, result: result)
             case .serverUnregister:
-                /** Canonicalized like every other project-scoped method: the
-                    supervisor pool is keyed on canonical paths, so a symlinked
-                    or trailing-slash spelling from the app or a deep link
-                    dropped the registry row and left the supervisor resident. */
                 let target = try Self.decodeProjectScoped(
                     ServerTargetParams.self, from: line, using: decoder)
                 let project = target.project
                 let name = target.name
-                /** A name declared only in the project's committed
-                    devservers.json was never written into the registry, so
-                    unregistering it is not the no-op `Registry.unregister`
-                    makes of it: the caller asked to remove something specific
-                    and nothing by that name is there to remove. */
                 guard await registry.spec(project: project, name: name) != nil else {
                     if (try? loadConfig(project: project))?.specs.contains(where: { $0.name == name }) == true {
                         throw WireError(
@@ -706,21 +651,6 @@ public actor Router {
                 }
                 try await refuseWhileDeferred(project: project, name: name)
                 let id = serverID(project: project, name: name)
-                /** A server still running when it is unregistered must be
-                    stopped through the normal stop path first, awaiting its
-                    actual exit: dropping the supervisor while it keeps running
-                    leaves an unmanaged process alive. `stop()` no-ops
-                    instantly for one already terminal, so this costs nothing
-                    on the common path. Either way the row ends with no boot
-                    intent, or a server also declared in devservers.json comes
-                    back on the next daemon launch: a stop that gave up short
-                    of a terminal phase never reached the `recordOutcome` that
-                    clears it, so its row is retired; a finished one may have
-                    joined a restart's non-deliberate stop, which keeps it, so
-                    it is cleared. The supervisor is dropped before the registry
-                    write, so a failed write still leaves no removed supervisor
-                    resident to answer every later start of this name as
-                    stopped. */
                 let stopGaveUp =
                     await removeSupervisor(
                         id: id, name: name, project: project, reason: RemovalReason.unregistered)
@@ -746,9 +676,6 @@ public actor Router {
                 }
                 try await registry.unregister(project: project, name: name)
                 await events.post(kind: .unregistered, project: project, server: name)
-                /** A stop that gave up may leave the process still writing
-                    into the log directory, so it stays; doctor's leftover-log
-                    finding covers it once nothing claims it. */
                 if !stopGaveUp {
                     await removeLogDirIfProjectIsForgotten(project)
                 }
