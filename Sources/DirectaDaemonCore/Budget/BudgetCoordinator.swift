@@ -997,6 +997,10 @@ public actor BudgetCoordinator {
         devRoots: [pid_t],
         measuredLeaseIds: Set<String>
     ) -> Observation {
+        if let rateBase, let kept = observation, sample.at < rateBase.at {
+            return kept
+        }
+
         var devReadings: [pid_t: Int] = [:]
         for root in devRoots {
             devReadings[root] = footprints.megabytes[root] ?? devServerReadings[root] ?? 0
@@ -1019,10 +1023,6 @@ public actor BudgetCoordinator {
         }
         if warmupEnded {
             persistLeases()
-        }
-
-        if let rateBase, let kept = observation, sample.at < rateBase.at {
-            return kept
         }
 
         let signals: BudgetSignals
