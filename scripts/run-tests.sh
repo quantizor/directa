@@ -91,8 +91,11 @@ helper_on_bundle_logged() {
     helper_on_bundle "$bundle" "$@"
     return
   fi
-  helper_on_bundle "$bundle" "$@" 2>&1 | tee "$bundle_log_dir/${bundle:t}.log"
-  return ${pipestatus[1]}
+  local log="$bundle_log_dir/${bundle:t}.log" helper_status
+  helper_on_bundle "$bundle" "$@" > "$log" 2>&1
+  helper_status=$?
+  cat "$log"
+  return $helper_status
 }
 
 run_bundles() {
