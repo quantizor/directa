@@ -236,6 +236,7 @@ Every `--timeout` and `--acquire-timeout` takes seconds from 0 to 86400. Anythin
   - Only what the file declares is written: effective or rebound ports, materialized urls, absolute icon paths, the injected port and host env keys, and a worktree label host from an older build's state are dropped, so the file stays portable.
   - `lifecycle` cannot be recovered and is named in `notRecovered`.
   - The file is indented, unlike every wire frame.
+- `project.writeConfig` (wire only; the app's config editor; optimistic concurrency: docs/design.md) params `{baselineHash, content, project}` → `{host, servers, warnings}`. It writes only for a project the daemon tracks or whose devservers.json already exists; any other path fails `not-found`, hint `run: directa config init --project '<path>'`, so a wire client cannot create a devservers.json anywhere on disk.
 - `directa doctor [--fix] --json` → `{findings: [{detail, kind, severity}]}`. Without `--fix`, every finding is report-only and names the exact command to run; `--fix` changes only directa's own state, never a file the user owns, and each attempt reports its own `fixed` or `error` finding. Findings:
   - daemon and launchd state, captured-PATH staleness, the host:port signature table with conflicts, and unmanaged listeners on managed ports
   - `port-collision`: two unrelated projects declaring one port (different hostnames, one bind); sibling worktrees are excluded, since they rebind
@@ -307,7 +308,7 @@ Every `--timeout` and `--acquire-timeout` takes seconds from 0 to 86400. Anythin
 - `directa daemon install|start|stop|restart|status`: launchd lifecycle.
   - `stop` drains and writes a deliberate-stop marker that auto-bootstrap honors.
   - `restart` and `install` (upgrade) record running servers, bounce the daemon, and re-ensure them by name. `install` also stages-and-renames the daemon binary and captures the login-shell PATH into the agent plist.
-  - Handoff is `daemon.shutdown` with params `{"handoff": true}` (optional; absent or false drains). A handed-off daemon exits on the SIGTERM that follows without draining. The menu bar app hands off the same way before it re-registers the agent (a daemon older than the app, or one it could not reach).
+  - Handoff is `daemon.shutdown` with params `{"handoff": true}` (optional; absent, false, or params that do not decode drain, since shutdown is the way out of a wedged restore). A handed-off daemon exits on the SIGTERM that follows without draining. The menu bar app hands off the same way before it re-registers the agent (a daemon older than the app, or one it could not reach).
 - When `daemon restart`, `daemon install`, `uninstall --agent-only --upgrade`, or the menu bar app's re-register bounces a daemon that is:
   - the background agent at 3.1.0 or later: it is handed off; its servers keep running, the new daemon adopts them (a `restart` or `install` re-ensure is a no-op for each), and an adopted server's log resumes from the byte the old daemon last read
   - run with `--foreground`: it drains, and its servers stop and come back
