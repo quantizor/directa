@@ -1,5 +1,12 @@
 # Changelog
 
+## 3.3.0
+### Minor Changes
+
+
+
+- [#53](https://github.com/quantizor/directa/pull/53) [`d6db03d`](https://github.com/quantizor/directa/commit/d6db03db1596a544cb81c6f596a353d721c132ef) - Run heavy commands under the machine budget with the shorter `directa run -- <command>`, which takes the same `--fast` and `--idle` flags. `directa budget run` keeps working, so existing scripts need no change.
+
 ## 3.2.0
 ### Minor Changes
 
