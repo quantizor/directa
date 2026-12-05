@@ -15,7 +15,7 @@ struct Directa: AsyncParsableCommand {
         subcommands: [
             BudgetCommand.self, ConfigCommand.self, Context.self, Doctor.self, Down.self, Ensure.self, Events.self,
             HookCommand.self, Link.self, Logs.self, Mark.self, Monitor.self, Open.self, Register.self,
-            Restart.self, Start.self,
+            Restart.self, Run.self, Start.self,
             Lock.self, Statusline.self, Status.self, Stop.self, Switch.self, Trust.self,
             Uninstall.self, Unregister.self, Up.self,
             Wait.self, Why.self, XURL.self, DaemonCommand.self,

@@ -60,7 +60,7 @@ Commit that file where the whole team runs the same servers. Keep it gitignored 
 ## The parts
 
 - `ddirecta`: the daemon. Spool-file output capture (children survive daemon restarts without SIGPIPE), process-group plus descendant-sweep teardown, health-gated phases, crash forensics, structured logs with correlation marks, a unified event feed.
-- `directa`: the CLI. `ensure`, `wait`, `up`/`down`, `logs --since-mark`, `mark`, `events`, `restart`, `why`, `open`, `switch`, `monitor` (stream a server's output into an agent's own streaming tool, Claude Code's Monitor or Grok Build's monitor, with a budget so a flooding or looping server can't fill the agent's context), `lock` (take exclusive access to a resource a server holds while a harness runs, leaving the server up by default or stopping it with `--pause`, and report when a command changed that resource while a server still held it open), `config init`, `doctor`, and launchd management. A server can list the config files it reads at boot and directa restarts it when one changes. Agents are the first-class consumer.
+- `directa`: the CLI. `ensure`, `wait`, `up`/`down`, `logs --since-mark`, `mark`, `events`, `restart`, `why`, `open`, `switch`, `monitor` (stream a server's output into an agent's own streaming tool, Claude Code's Monitor or Grok Build's monitor, with a budget so a flooding or looping server can't fill the agent's context), `lock` (take exclusive access to a resource a server holds while a harness runs, leaving the server up by default or stopping it with `--pause`, and report when a command changed that resource while a server still held it open), `run` (start a heavy command, such as a test suite or a build, once the machine has spare memory and CPU for it, so parallel sessions share one Mac), `config init`, `doctor`, and launchd management. A server can list the config files it reads at boot and directa restarts it when one changes. Agents are the first-class consumer.
 - `directa.app`: the menu bar. Presence dots with counts, per-project rows with click-to-open heads (pinnable), crash notifications, a dashboard with live logs, an event timeline, and a validating config editor.
 
 ## Environment variables
@@ -74,7 +74,7 @@ With any of them set, the CLI never installs or starts the background daemon on 
 
 Machine budget variable (it does not affect daemon layout or auto-bootstrap):
 
-- `DIRECTA_BUDGET_LEASE`: exported to child commands by `directa budget run`, so a nested `directa budget run` or `directa budget hold` runs inside the existing lease instead of acquiring another.
+- `DIRECTA_BUDGET_LEASE`: exported to child commands by `directa run`, so a nested `directa run` or `directa budget hold` runs inside the existing lease instead of acquiring another.
 
 ## Building
 

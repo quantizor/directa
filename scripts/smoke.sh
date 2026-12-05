@@ -1066,30 +1066,31 @@ CHANGED="$(printf '{"conversationId":"smoke","invocationNum":0,"initialNumSteps"
 grep -q '"ephemeralMessage"' <<<"$CHANGED" || fail "antigravity hook was silent after a server was added: $CHANGED"
 pass "antigravity hook injects context once per conversation, again after compaction, and again when the servers change"
 
-budget_cli_through_daemon() { env -u CI -u DIRECTA_BUDGET_LEASE "$DIRECTA" budget "$@" }
+directa_through_daemon() { env -u CI -u DIRECTA_BUDGET_LEASE "$DIRECTA" "$@" }
 budget_lease_field() {
-  budget_cli_through_daemon status --json | /usr/bin/python3 -c 'import json,sys; print(",".join(str(l[sys.argv[1]]) for l in json.load(sys.stdin)["leases"]))' "$1"
+  directa_through_daemon budget status --json | /usr/bin/python3 -c 'import json,sys; print(",".join(str(l[sys.argv[1]]) for l in json.load(sys.stdin)["leases"]))' "$1"
 }
-budget_run_leases_through_daemon_without_warning() {
-  local budget_err
-  budget_err="$(budget_cli_through_daemon run "$@" -- true 2>&1 >/dev/null)" || fail "budget run $* -- true failed: $budget_err"
-  [[ -z "$budget_err" ]] || fail "budget run $* -- true fell back to running directly instead of leasing: $budget_err"
+run_leases_through_daemon_without_warning() {
+  local run_err
+  run_err="$(directa_through_daemon "$@" -- true 2>&1 >/dev/null)" || fail "$* -- true failed: $run_err"
+  [[ -z "$run_err" ]] || fail "$* -- true fell back to running directly instead of leasing: $run_err"
 }
 
-budget_run_leases_through_daemon_without_warning
-budget_run_leases_through_daemon_without_warning --fast
-budget_run_leases_through_daemon_without_warning --idle
-BUDGET_RC=0
-budget_cli_through_daemon run --fast --idle -- true >/dev/null 2>&1 || BUDGET_RC=$?
-[[ "$BUDGET_RC" -eq 2 ]] || fail "--fast with --idle exited $BUDGET_RC, expected the usage exit 2"
-[[ -z "$(budget_lease_field lane)" ]] || fail "leases outlived their budget runs: $(budget_lease_field lane)"
-pass "budget run leases through the daemon in the default, fast, and idle lanes, refuses --fast with --idle, and leaves no lease"
+run_leases_through_daemon_without_warning run
+run_leases_through_daemon_without_warning run --fast
+run_leases_through_daemon_without_warning run --idle
+run_leases_through_daemon_without_warning budget run
+RUN_RC=0
+directa_through_daemon run --fast --idle -- true >/dev/null 2>&1 || RUN_RC=$?
+[[ "$RUN_RC" -eq 2 ]] || fail "--fast with --idle exited $RUN_RC, expected the usage exit 2"
+[[ -z "$(budget_lease_field lane)" ]] || fail "leases outlived their runs: $(budget_lease_field lane)"
+pass "run leases through the daemon in the default, fast, and idle lanes, budget run still leases, --fast with --idle is refused, and no lease remains"
 
 BUDGET_HOLD_IN="$WORK/budget-hold.in"
 BUDGET_HOLD_OUT="$WORK/budget-hold.out"
 BUDGET_HOLD_ERR="$WORK/budget-hold.err"
 mkfifo "$BUDGET_HOLD_IN"
-budget_cli_through_daemon hold --fast --json --label smoke-hold <"$BUDGET_HOLD_IN" >"$BUDGET_HOLD_OUT" 2>"$BUDGET_HOLD_ERR" &
+directa_through_daemon budget hold --fast --json --label smoke-hold <"$BUDGET_HOLD_IN" >"$BUDGET_HOLD_OUT" 2>"$BUDGET_HOLD_ERR" &
 BUDGET_HOLD_PID=$!
 CLIENT_PIDS+=("$BUDGET_HOLD_PID")
 exec 9>"$BUDGET_HOLD_IN"
