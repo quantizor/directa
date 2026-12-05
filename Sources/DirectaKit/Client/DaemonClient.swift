@@ -77,10 +77,6 @@ public actor DaemonClient {
             )
         }
         fd = sock
-        /** Keep the socket owned strictly by this client process: a child
-            spawned by `directa budget run` must never inherit the daemon fd,
-            otherwise SIGKILLing the wrapper would leave the lease open while
-            the child survived. */
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         /** A write to a daemon that died mid-connection must fail with EPIPE
             (which disconnects, so the next request reconnects), not raise

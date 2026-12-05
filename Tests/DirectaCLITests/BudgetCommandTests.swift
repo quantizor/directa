@@ -80,27 +80,71 @@ enum HoldInputKind: CaseIterable, CustomTestStringConvertible, Sendable {
         "--fast and --idle are two different lanes; pass one (the legacy --priority fast counts as --fast)"
     private static let bothLanesError = WireError(
         code: .usage,
-        hint: "run: directa budget run --fast -- <command> or directa budget run --idle -- <command>",
+        hint: "run: directa run --fast -- <command> or directa run --idle -- <command>",
         message: bothLanesMessage)
     private static let bothLanesHoldError = WireError(
         code: .usage,
         hint: "run: directa budget hold --fast or directa budget hold --idle",
         message: bothLanesMessage)
 
-    @Test func parsesBudgetRunOptionsAndVerbatimCommandAfterTerminator() throws {
-        let cmd = try BudgetRun.parse([
-            "--fast",
-            "--kind", "test",
-            "--label", "unit suite",
-            "--checkout", "/tmp/proj",
-            "--",
-            "pnpm", "test", "--", "--reporter=dot",
-        ])
-        #expect(cmd.kind == "test")
-        #expect(cmd.label == "unit suite")
-        #expect(cmd.checkout == "/tmp/proj")
-        #expect(cmd.command == ["pnpm", "test", "--", "--reporter=dot"])
-        #expect(BudgetRun.usageError(kind: cmd.kind, label: cmd.label, command: cmd.command) == nil)
+    @Test(arguments: [["run"], ["budget", "run"]])
+    func topLevelRunAndTheHiddenBudgetRunAliasParseTheSameOptionsAndVerbatimCommand(root: [String]) throws {
+        let parsed = try Directa.parseAsRoot(
+            root + [
+                "--fast",
+                "--kind", "test",
+                "--label", "unit suite",
+                "--checkout", "/tmp/proj",
+                "--",
+                "pnpm", "test", "--", "--reporter=dot",
+            ])
+        let options =
+            root == ["run"]
+            ? try #require(parsed as? Run).options
+            : try #require(parsed as? BudgetRunAlias).options
+
+        #expect(options.kind == "test")
+        #expect(options.label == "unit suite")
+        #expect(options.checkout == "/tmp/proj")
+        #expect(options.command == ["pnpm", "test", "--", "--reporter=dot"])
+        #expect(options.laneOptions.resolvedLane(hint: "") == .success(.fast))
+        #expect(Run.usageError(kind: options.kind, label: options.label, command: options.command) == nil)
+    }
+
+    @Test func anUnknownRunOptionNamesTheCommandPathOnceAtTheTopLevelAndUnderBudget() {
+        func message(_ root: [String]) -> String {
+            do {
+                _ = try Directa.parseAsRoot(root + ["--bogus", "--", "true"])
+                return "parsed"
+            } catch {
+                return Directa.fullMessage(for: error)
+            }
+        }
+
+        func expected(_ path: String) -> String {
+            """
+            Error: Unknown option '--bogus'
+            Usage: \(path) [--json] [--no-bootstrap] [--project <project>] [--fast] [--idle] [--kind <kind>] [--label <label>] [--checkout <checkout>] -- [<command> ...]
+              See '\(path) --help' for more information.
+            """
+        }
+
+        #expect(message(["run"]) == expected("directa run"))
+        #expect(message(["budget", "run"]) == expected("directa budget run"))
+    }
+
+    @Test func budgetHelpListsEverySubcommandButTheHiddenRunAlias() {
+        let lines = BudgetCommand.helpMessage(columns: 80).split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let listed = lines.drop { $0 != "SUBCOMMANDS:" }.dropFirst().prefix { !$0.isEmpty }
+        #expect(
+            Array(listed) == [
+                "  hold                    Acquire a machine budget lease and hold it until",
+                "                          stdin closes or SIGTERM.",
+                "  status (default)        Show machine budget capacity, health floors, live",
+                "                          leases, and wait queue.",
+                "  set                     Configure the machine run budget percentage (default",
+                "                          75%).",
+            ])
     }
 
     @Test(arguments: LaneSubject.allCases, laneCases)
@@ -121,7 +165,7 @@ enum HoldInputKind: CaseIterable, CustomTestStringConvertible, Sendable {
     ) throws -> Result<BudgetLane, WireError> {
         switch subject {
         case .run:
-            try BudgetRun.parse(arguments + ["--", "true"]).laneOptions.resolvedLane(hint: BudgetRun.laneChoiceHint)
+            try Run.parse(arguments + ["--", "true"]).options.laneOptions.resolvedLane(hint: Run.laneChoiceHint)
         case .hold:
             try BudgetHold.parse(arguments).laneOptions.resolvedLane(hint: BudgetHold.laneChoiceHint)
         }
@@ -134,7 +178,7 @@ enum HoldInputKind: CaseIterable, CustomTestStringConvertible, Sendable {
             "  --idle                  Idle lane for background work that can wait for spare",
             "                          CPU.",
         ]
-        for help in [BudgetRun.helpMessage(columns: 80), BudgetHold.helpMessage(columns: 80)] {
+        for help in [Run.helpMessage(columns: 80), BudgetHold.helpMessage(columns: 80)] {
             let lines = help.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             let fromFast = lines.drop { !$0.hasPrefix("  --fast") }
             #expect(Array(fromFast.prefix(4)) == expectedLaneLines)
@@ -145,15 +189,15 @@ enum HoldInputKind: CaseIterable, CustomTestStringConvertible, Sendable {
     }
 
     @Test func rejectsMissingCommandAndBlankKind() throws {
-        let emptyCmd = try #require(BudgetRun.usageError(kind: "run", label: nil, command: []))
+        let emptyCmd = try #require(Run.usageError(kind: "run", label: nil, command: []))
         #expect(
             emptyCmd
                 == WireError(
                     code: .usage,
-                    hint: "run: directa budget run -- <command>",
-                    message: "directa budget run needs a command after `--`; its own options go before it"))
+                    hint: "run: directa run -- <command>",
+                    message: "directa run needs a command after `--`; its own options go before it"))
 
-        let blankKind = try #require(BudgetRun.usageError(kind: "  ", label: nil, command: ["true"]))
+        let blankKind = try #require(Run.usageError(kind: "  ", label: nil, command: ["true"]))
         #expect(blankKind == WireError(code: .usage, message: "kind must not be empty"))
     }
 
@@ -178,7 +222,7 @@ enum HoldInputKind: CaseIterable, CustomTestStringConvertible, Sendable {
         let dir = try TemporaryTree.directory(named: "budget-fallback")
         let missingSocket = dir.appending(path: "missing.sock").path
         let params = BudgetAcquireParams(checkout: dir.path, kind: "test", label: "echo hi", pid: Int(getpid()))
-        let outcome = await BudgetRun.acquireWithFallback(
+        let outcome = await Run.acquireWithFallback(
             params: params, bootstrap: false, socketPath: missingSocket, note: { _ in })
         switch outcome {
         case .fallback(let message):
@@ -228,7 +272,7 @@ enum HoldInputKind: CaseIterable, CustomTestStringConvertible, Sendable {
         let lives = daemon.run(waiting: [], reply: reply)
         let params = BudgetAcquireParams(
             checkout: "/tmp/p", holderPid: Int(getpid()), kind: "test", label: "queued", pid: Int(getpid()))
-        let outcome = await BudgetRun.acquireWithFallback(
+        let outcome = await Run.acquireWithFallback(
             params: params, bootstrap: false, socketPath: daemon.path, note: { _ in })
         for await _ in lives {}
         switch outcome {
@@ -385,9 +429,9 @@ enum HoldInputKind: CaseIterable, CustomTestStringConvertible, Sendable {
         #expect(
             BudgetHold.formatHumanGrant(BudgetAcquireResult(lane: .fast, leaseId: "lease-9"))
                 == "DIRECTA_BUDGET_LEASE=lease-9")
-        #expect(BudgetRun.resolvedLabel(explicit: "   ", command: ["pnpm", "test"]) == "pnpm test")
+        #expect(Run.resolvedLabel(explicit: "   ", command: ["pnpm", "test"]) == "pnpm test")
         #expect(
-            BudgetRun.resolvedLabel(explicit: nil, command: [String(repeating: "a", count: 150)])
+            Run.resolvedLabel(explicit: nil, command: [String(repeating: "a", count: 150)])
                 == String(repeating: "a", count: 119) + "…")
     }
 
@@ -513,12 +557,12 @@ enum HoldInputKind: CaseIterable, CustomTestStringConvertible, Sendable {
         for await _ in lives {}
     }
 
-    @Test func budgetRunNamesThisProcessAsBothHolderAndRoot() throws {
+    @Test func runNamesThisProcessAsBothHolderAndRoot() throws {
         let dir = try TemporaryTree.directory(named: "budget-holder-pid")
         let me = Int(getpid())
 
         #expect(
-            BudgetRun.acquireParams(
+            Run.acquireParams(
                 checkout: dir.path, command: ["echo", "hi"], kind: "test", label: nil, lane: .fast)
                 == BudgetAcquireParams(
                     checkout: canonicalProjectPath(dir.path), holderPid: me, kind: "test", label: "echo hi",
@@ -560,7 +604,7 @@ enum HoldInputKind: CaseIterable, CustomTestStringConvertible, Sendable {
             reply: .answer(answer))
         let notes = OSAllocatedUnfairLock(initialState: [String]())
 
-        let outcome = await BudgetRun.acquireWithFallback(
+        let outcome = await Run.acquireWithFallback(
             params: params, bootstrap: false, socketPath: daemon.path, reconnectBudgetSeconds: 1,
             note: { line in notes.withLock { $0.append(line) } })
 

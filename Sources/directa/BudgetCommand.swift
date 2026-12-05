@@ -60,17 +60,26 @@ struct BudgetCommand: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "budget",
         abstract: "Coordinate heavy commands under a machine-wide RAM share.",
-        subcommands: [BudgetRun.self, BudgetHold.self, BudgetStatus.self, BudgetSet.self],
+        subcommands: [BudgetRunAlias.self, BudgetHold.self, BudgetStatus.self, BudgetSet.self],
         defaultSubcommand: BudgetStatus.self
     )
 }
 
-struct BudgetRun: AsyncParsableCommand {
+struct BudgetRunAlias: AsyncParsableCommand {
     static let configuration = CommandConfiguration(
         commandName: "run",
-        abstract: "Wait for a machine budget lease, run a command, and release on exit."
+        abstract: Run.configuration.abstract,
+        shouldDisplay: false
     )
 
+    @OptionGroup var options: RunOptions
+
+    func run() async throws {
+        try await options.execute()
+    }
+}
+
+struct RunOptions: ParsableArguments {
     @OptionGroup var global: GlobalOptions
 
     @OptionGroup var laneOptions: BudgetLaneOptions
@@ -90,59 +99,11 @@ struct BudgetRun: AsyncParsableCommand {
     )
     var command: [String] = []
 
-    static let laneChoiceHint = "run: directa budget run --fast -- <command> or directa budget run --idle -- <command>"
-    static let maxDefaultLabelLength = 120
-    static let readTimeoutSeconds: Double = 150
-    static let restoreWaitSeconds: Double = 15
-    static let reconnectBudgetSeconds: Double = 10
-
-    static func resolvedLabel(explicit: String?, command: [String]) -> String {
-        if let explicit, !explicit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return explicit
-        }
-        let joined = command.joined(separator: " ")
-        if joined.count <= maxDefaultLabelLength {
-            return joined
-        }
-        return String(joined.prefix(maxDefaultLabelLength - 1)) + "…"
-    }
-
-    static func usageError(kind: String, label: String?, command: [String]) -> WireError? {
-        guard !command.isEmpty else {
-            return WireError(
-                code: .usage,
-                hint: "run: directa budget run -- <command>",
-                message: "directa budget run needs a command after `--`; its own options go before it")
-        }
-        let params = BudgetAcquireParams(
-            checkout: "/",
-            kind: kind,
-            label: resolvedLabel(explicit: label, command: command),
-            pid: 1)
-        return params.refusal()
-    }
-
-    static func acquireParams(
-        checkout: String,
-        command: [String],
-        kind: String,
-        label: String?,
-        lane: BudgetLane
-    ) -> BudgetAcquireParams {
-        BudgetAcquireParams(
-            checkout: canonicalProjectPath(checkout),
-            holderPid: Int(getpid()),
-            kind: kind,
-            label: resolvedLabel(explicit: label, command: command),
-            lane: lane,
-            pid: Int(getpid()))
-    }
-
-    func run() async throws {
-        if let error = Self.usageError(kind: kind, label: label, command: command) {
+    func execute() async throws {
+        if let error = Run.usageError(kind: kind, label: label, command: command) {
             CLIRunner.fail(error, json: global.json)
         }
-        let lane = laneOptions.lane(hint: Self.laneChoiceHint, json: global.json)
+        let lane = laneOptions.lane(hint: Run.laneChoiceHint, json: global.json)
         let callerCwd = FileManager.default.currentDirectoryPath
         guard callerCwd.hasPrefix("/") else {
             CLIRunner.fail(GlobalOptions.goneWorkingDirectory, json: global.json)
@@ -154,14 +115,14 @@ struct BudgetRun: AsyncParsableCommand {
             Foundation.exit(status)
         }
 
-        let params = Self.acquireParams(
+        let params = Run.acquireParams(
             checkout: checkout ?? callerCwd,
             command: command,
             kind: kind,
             label: label,
             lane: lane)
 
-        let outcome = await Self.acquireWithFallback(
+        let outcome = await Run.acquireWithFallback(
             params: params,
             bootstrap: !global.noBootstrap && !DirectaPaths.hasEnvironmentOverride(inherited),
             socketPath: DirectaPaths.fromEnvironment(inherited).socketPath,
@@ -192,6 +153,67 @@ struct BudgetRun: AsyncParsableCommand {
             Foundation.exit(status)
         }
     }
+}
+
+struct Run: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "run",
+        abstract: "Wait for a machine budget lease, run a command, and release on exit."
+    )
+
+    @OptionGroup var options: RunOptions
+
+    static let laneChoiceHint = "run: directa run --fast -- <command> or directa run --idle -- <command>"
+    static let maxDefaultLabelLength = 120
+    static let readTimeoutSeconds: Double = 150
+    static let restoreWaitSeconds: Double = 15
+    static let reconnectBudgetSeconds: Double = 10
+
+    static func resolvedLabel(explicit: String?, command: [String]) -> String {
+        if let explicit, !explicit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return explicit
+        }
+        let joined = command.joined(separator: " ")
+        if joined.count <= maxDefaultLabelLength {
+            return joined
+        }
+        return String(joined.prefix(maxDefaultLabelLength - 1)) + "…"
+    }
+
+    static func usageError(kind: String, label: String?, command: [String]) -> WireError? {
+        guard !command.isEmpty else {
+            return WireError(
+                code: .usage,
+                hint: "run: directa run -- <command>",
+                message: "directa run needs a command after `--`; its own options go before it")
+        }
+        let params = BudgetAcquireParams(
+            checkout: "/",
+            kind: kind,
+            label: resolvedLabel(explicit: label, command: command),
+            pid: 1)
+        return params.refusal()
+    }
+
+    static func acquireParams(
+        checkout: String,
+        command: [String],
+        kind: String,
+        label: String?,
+        lane: BudgetLane
+    ) -> BudgetAcquireParams {
+        BudgetAcquireParams(
+            checkout: canonicalProjectPath(checkout),
+            holderPid: Int(getpid()),
+            kind: kind,
+            label: resolvedLabel(explicit: label, command: command),
+            lane: lane,
+            pid: Int(getpid()))
+    }
+
+    func run() async throws {
+        try await options.execute()
+    }
 
     enum AcquireOutcome {
         case fallback(String)
@@ -202,8 +224,8 @@ struct BudgetRun: AsyncParsableCommand {
         params: BudgetAcquireParams,
         bootstrap: Bool,
         socketPath: String,
-        reconnectBudgetSeconds: Double = BudgetRun.reconnectBudgetSeconds,
-        restoreWaitSeconds: Double = BudgetRun.restoreWaitSeconds,
+        reconnectBudgetSeconds: Double = Run.reconnectBudgetSeconds,
+        restoreWaitSeconds: Double = Run.restoreWaitSeconds,
         note: @escaping @Sendable (String) -> Void
     ) async -> AcquireOutcome {
         var didBootstrap = false
@@ -430,9 +452,9 @@ struct BudgetHold: AsyncParsableCommand {
         input: BudgetHoldInput,
         abandon: @escaping @Sendable () -> Void = { Foundation.exit(0) },
         note: @escaping @Sendable (String) -> Void
-    ) async -> BudgetRun.AcquireOutcome {
+    ) async -> Run.AcquireOutcome {
         input.onClose(abandon)
-        let outcome = await BudgetRun.acquireWithFallback(
+        let outcome = await Run.acquireWithFallback(
             params: params, bootstrap: bootstrap, socketPath: socketPath, note: note)
         input.clearCloseHandler()
         return outcome

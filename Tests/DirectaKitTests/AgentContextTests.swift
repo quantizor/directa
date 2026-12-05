@@ -66,7 +66,7 @@ import Testing
     @Test func budgetDirectiveLimitsEachLaneTellsAQueuedRunToStayAndAHoldToKeepStdinOpen() {
         #expect(
             AgentContext.budgetDirective
-                == "Machine budget: wrap heavy local runs (tests, typecheck, builds, browser suites) with `directa budget run -- <cmd>` so parallel sessions share this Mac's RAM and CPU. Add `--fast` only for short runs (lint, one test file, a typecheck). Add `--idle` only for work that can wait indefinitely for spare CPU, never for work you are waiting on. A `directa budget: waiting to run` line means the run is queued: do not kill it or rerun it unwrapped. Use `directa budget hold --json` for multi-command scripts (keep its stdin open: the lease ends when stdin closes) and `directa budget status --json` to inspect. No size is needed: the daemon measures each run."
+                == "Machine budget: wrap heavy local runs (tests, typecheck, builds, browser suites) with `directa run -- <cmd>` so parallel sessions share this Mac's RAM and CPU. Add `--fast` only for short runs (lint, one test file, a typecheck). Add `--idle` only for work that can wait indefinitely for spare CPU, never for work you are waiting on. A `directa budget: waiting to run` line means the run is queued: do not kill it or rerun it unwrapped. Use `directa budget hold --json` for multi-command scripts (keep its stdin open: the lease ends when stdin closes) and `directa budget status --json` to inspect. No size is needed: the daemon measures each run."
         )
     }
 
