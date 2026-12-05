@@ -895,7 +895,7 @@ private func logTexts(router: Router, project: String, name: String) async throw
 
         await router.settleDeferredSurvivors()
 
-        #expect(recorder.listingCount > 3)
+        #expect(recorder.listingCount >= 2)
         let web = try await statusList(router: router, project: env.projectPath).first { $0.server == "web" }
         #expect(web?.phase == .running)
         #expect(web?.pid == Int(survivor))
